@@ -1,0 +1,252 @@
+-- Judging single programs. The large compiler has not been proved right. But what it has
+-- made of one program can be judged by itself, without asking how it came about. Here is
+-- what some instructions of the machine mean, and a few rules for the judge. (Numbers know
+-- no limit here, and the words of the machine end at 64 bits. That this does no harm is
+-- shown below.)
+
+inductive Ins
+| ldi (d n : Nat)
+| mov (d a : Nat)
+| add (d a b : Nat)
+| mul (d a b : Nat)
+| addi (d a n : Nat)
+| muli (d a n : Nat)
+| shli (d a n : Nat)
+
+-- `s` says what stands in every slot of the frame. Shifting to the left by n places
+-- multiplies by 2 ^ n.
+def Ins.run (s : Nat → Nat) : Ins → (Nat → Nat)
+| ldi d n => poke s d n
+| mov d a => poke s d (s a)
+| add d a b => poke s d (s a + s b)
+| mul d a b => poke s d (s a * s b)
+| addi d a n => poke s d (s a + n)
+| muli d a n => poke s d (s a * n)
+| shli d a n => poke s d (s a * 2 ^ n)
+
+-- what stands in the slots after a whole program
+def after : List Ins → (Nat → Nat) → (Nat → Nat)
+| [], s => s
+| i :: is, s => after is (Ins.run s i)
+
+-- Equal things, put together in the same way, are equal; also if somebody has exchanged the
+-- two sides.
+theorem same_sum {a b c d : Nat} (h : a = c) (k : b = d) : a + b = c + d := by rw [h, k]
+theorem same_product {a b c d : Nat} (h : a = c) (k : b = d) : a * b = c * d := by rw [h, k]
+theorem turned_sum {a b c d : Nat} (h : a = d) (k : b = c) :
+    a + b = c + d := by rw [h, k, Nat.add_comm]
+theorem turned_product {a b c d : Nat} (h : a = d) (k : b = c) :
+    a * b = c * d := by rw [h, k, Nat.mul_comm]
+
+-- An example. Somebody has written  8 * (a + 7),  with a in slot 2, and the large compiler
+-- has made two instructions of it.
+example (s : Nat → Nat) : after [addi 3 2 7, shli 3 3 3] s 3 = 8 * (s 2 + 7) := by
+  show (s 2 + 7) * 2 ^ 3 = 8 * (s 2 + 7)
+  exact turned_product rfl rfl
+
+-- ------------------------------------------------------------------ words have an end
+-- Two numbers leave the same rest when they are divided by N, if they become equal once N
+-- has been added to each of them often enough.
+def same_rest (N a b : Nat) : Prop := ∃ j k, a + j * N = b + k * N
+theorem same_rest.refl (N a : Nat) : same_rest N a a := ⟨0, 0, rfl⟩
+theorem same_rest.symm {N a b : Nat} (h : same_rest N a b) : same_rest N b a := by
+  obtain ⟨j, k, e⟩ := h
+  exact ⟨k, j, e.symm⟩
+theorem same_rest.trans {N a b c : Nat} (h : same_rest N a b) (g : same_rest N b c) :
+    same_rest N a c := by
+  obtain ⟨j, k, e⟩ := h
+  obtain ⟨l, m, f⟩ := g
+  exists j + l
+  exists k + m
+  calc a + (j + l) * N
+      = (a + j * N) + l * N := by ring
+    _ = (b + k * N) + l * N := by rw [e]
+    _ = (b + l * N) + k * N := by ring
+    _ = (c + m * N) + k * N := by rw [f]
+    _ = c + (k + m) * N := by ring
+-- sums and products do not disturb that
+theorem same_rest.sum {N a b c d : Nat} (h : same_rest N a c) (g : same_rest N b d) :
+    same_rest N (a + b) (c + d) := by
+  obtain ⟨j, k, e⟩ := h
+  obtain ⟨l, m, f⟩ := g
+  exists j + l
+  exists k + m
+  calc a + b + (j + l) * N
+      = (a + j * N) + (b + l * N) := by ring
+    _ = (c + k * N) + (d + m * N) := by rw [e, f]
+    _ = c + d + (k + m) * N := by ring
+theorem same_rest.product {N a b c d : Nat} (h : same_rest N a c) (g : same_rest N b d) :
+    same_rest N (a * b) (c * d) := by
+  obtain ⟨j, k, e⟩ := h
+  obtain ⟨l, m, f⟩ := g
+  exists a * l + j * b + j * l * N
+  exists c * m + k * d + k * m * N
+  calc a * b + (a * l + j * b + j * l * N) * N
+      = (a + j * N) * (b + l * N) := by ring
+    _ = (c + k * N) * (d + m * N) := by rw [e, f]
+    _ = c * d + (c * m + k * d + k * m * N) * N := by ring
+
+-- And if both are below N, they are the same number.
+theorem too_large {N a b : Nat} (x : a < N) (e : a = b + N) : False := by
+  obtain ⟨p, hp⟩ := x
+  have z : N + succ (b + p) = N + 0 := by
+    calc N + succ (b + p)
+        = succ (b + N) + p := by ring
+      _ = N + 0 := by rw [← e, hp]
+  exact Nat.succ_ne_zero _ (Nat.add_left_cancel z)
+theorem below_by_steps {N a b : Nat} (x : a < N) (y : b < N) :
+    ∀ j k, a + j * N = b + k * N → a = b := by
+  intro j
+  induction j with
+  | zero =>
+    intro k e
+    cases k with
+    | zero => simp at e; exact e
+    | succ k =>
+      have f : a = b + k * N + N := by
+        calc a = a + 0 * N := by ring
+          _ = b + succ k * N := e
+          _ = b + k * N + N := by ring
+      exact False.elim (too_large x f)
+  | succ j ih =>
+    intro k e
+    cases k with
+    | zero =>
+      have f : b = a + j * N + N := by
+        calc b = b + 0 * N := by ring
+          _ = a + succ j * N := e.symm
+          _ = a + j * N + N := by ring
+      exact False.elim (too_large y f)
+    | succ k =>
+      apply ih k
+      have z : N + (a + j * N) = N + (b + k * N) := by
+        calc N + (a + j * N)
+            = a + succ j * N := by ring
+          _ = b + succ k * N := e
+          _ = N + (b + k * N) := by ring
+      exact Nat.add_left_cancel z
+theorem same_below {N a b : Nat} (h : same_rest N a b) (x : a < N) (y : b < N) : a = b := by
+  obtain ⟨j, k, e⟩ := h
+  exact below_by_steps x y j k e
+
+-- What does not fit into a word is cut off: what remains is below N, and leaves the same
+-- rest. For this machine N is 2 ^ 64.
+structure Cuts (N : Nat) (cut : Nat → Nat) : Prop where
+  rest : ∀ a, same_rest N (cut a) a
+  below : ∀ a, cut a < N
+
+-- There is a way to cut like that, whatever N is, if only it is not 0: count, and begin
+-- again whenever N has been reached.
+def Nat.turn_over (n r : Nat) : Nat := if r.same n then 0 else succ r
+def Nat.rest (n : Nat) : Nat → Nat
+| 0 => 0
+| succ a => Nat.turn_over n (Nat.rest n a)
+#eval List.map (Nat.rest 6) [5, 6, 7, 8, 20]
+theorem rest_cuts (n : Nat) : Cuts (succ n) (Nat.rest n) := by
+  constructor
+  · intro a
+    induction a with
+    | zero => exact same_rest.refl _ _
+    | succ a ih =>
+      obtain ⟨j, k, e⟩ := ih
+      cases h : (Nat.rest n a).same n with
+      | true =>
+        exists succ j
+        exists k
+        simp only [Nat.rest, Nat.turn_over, h]
+        rw [Nat.eq_of_same h] at e
+        calc 0 + succ j * succ n
+            = succ (n + j * succ n) := by ring
+          _ = succ (a + k * succ n) := by rw [e]
+          _ = succ a + k * succ n := by ring
+      | false =>
+        exists j
+        exists k
+        simp only [Nat.rest, Nat.turn_over, h]
+        calc succ (Nat.rest n a) + j * succ n
+            = succ (Nat.rest n a + j * succ n) := by ring
+          _ = succ (a + k * succ n) := by rw [e]
+          _ = succ a + k * succ n := by ring
+  · intro a
+    induction a with
+    | zero => exact ⟨n, by ring⟩
+    | succ a ih =>
+      cases h : (Nat.rest n a).same n with
+      | true => simp only [Nat.rest, Nat.turn_over, h]; exact ⟨n, by ring⟩
+      | false =>
+        simp only [Nat.rest, Nat.turn_over, h]
+        obtain ⟨p, hp⟩ := ih
+        cases p with
+        | zero =>
+          have g : Nat.rest n a = n := Nat.succ_inj hp
+          rw [g, Nat.same_refl] at h
+          contradiction
+        | succ p => exists p; rw [← hp]; ring
+
+-- The same machine as above, but with words that have an end.
+def Ins.run_cut (cut : Nat → Nat) (s : Nat → Nat) : Ins → (Nat → Nat)
+| ldi d n => poke s d (cut n)
+| mov d a => poke s d (s a)
+| add d a b => poke s d (cut (s a + s b))
+| mul d a b => poke s d (cut (s a * s b))
+| addi d a n => poke s d (cut (s a + n))
+| muli d a n => poke s d (cut (s a * n))
+| shli d a n => poke s d (cut (s a * 2 ^ n))
+def after_cut (cut : Nat → Nat) : List Ins → (Nat → Nat) → (Nat → Nat)
+| [], s => s
+| i :: is, s => after_cut cut is (Ins.run_cut cut s i)
+
+-- Step by step both machines keep numbers in their slots that leave the same rest ...
+theorem poke_rest {N : Nat} {s t : Nat → Nat} (d : Nat) {v w : Nat} (h : same_rest N v w)
+    (k : ∀ i, same_rest N (s i) (t i)) (i : Nat) :
+    same_rest N (poke s d v i) (poke t d w i) := by
+  cases e : i.same d with
+  | true => simp [poke, e]; exact h
+  | false => simp [poke, e]; exact k i
+theorem step_rest {N : Nat} {cut : Nat → Nat} (c : Cuts N cut) {s t : Nat → Nat}
+    (k : ∀ i, same_rest N (s i) (t i)) (x : Ins) (i : Nat) :
+    same_rest N (Ins.run_cut cut s x i) (Ins.run t x i) := by
+  cases x with
+  | ldi d n => exact poke_rest d (c.rest n) k i
+  | mov d a => exact poke_rest d (k a) k i
+  | add d a b => exact poke_rest d ((c.rest _).trans ((k a).sum (k b))) k i
+  | mul d a b => exact poke_rest d ((c.rest _).trans ((k a).product (k b))) k i
+  | addi d a n => exact poke_rest d ((c.rest _).trans ((k a).sum (same_rest.refl N n))) k i
+  | muli d a n => exact poke_rest d ((c.rest _).trans ((k a).product (same_rest.refl N n))) k i
+  | shli d a n => exact poke_rest d ((c.rest _).trans ((k a).product (same_rest.refl N _))) k i
+theorem after_rest {N : Nat} {cut : Nat → Nat} (c : Cuts N cut) (is : List Ins) :
+    ∀ s t : Nat → Nat, (∀ i, same_rest N (s i) (t i)) →
+      ∀ i, same_rest N (after_cut cut is s i) (after is t i) := by
+  induction is with
+  | nil => intro s t k i; exact k i
+  | cons x is ih => intro s t k i; exact ih _ _ (step_rest c k x) i
+-- ... and the one whose words have an end never holds a number that is too large.
+theorem poke_below {N : Nat} {s : Nat → Nat} (d : Nat) {v : Nat} (h : v < N)
+    (k : ∀ i, s i < N) (i : Nat) : poke s d v i < N := by
+  cases e : i.same d with
+  | true => simp [poke, e]; exact h
+  | false => simp [poke, e]; exact k i
+theorem step_below {N : Nat} {cut : Nat → Nat} (c : Cuts N cut) {s : Nat → Nat}
+    (k : ∀ i, s i < N) (x : Ins) (i : Nat) : Ins.run_cut cut s x i < N := by
+  cases x with
+  | ldi d n => exact poke_below d (c.below _) k i
+  | mov d a => exact poke_below d (k a) k i
+  | add d a b => exact poke_below d (c.below _) k i
+  | mul d a b => exact poke_below d (c.below _) k i
+  | addi d a n => exact poke_below d (c.below _) k i
+  | muli d a n => exact poke_below d (c.below _) k i
+  | shli d a n => exact poke_below d (c.below _) k i
+theorem after_below {N : Nat} {cut : Nat → Nat} (c : Cuts N cut) (is : List Ins) :
+    ∀ s : Nat → Nat, (∀ i, s i < N) → ∀ i, after_cut cut is s i < N := by
+  induction is with
+  | nil => intro s k i; exact k i
+  | cons x is ih => intro s k i; exact ih _ (step_below c k x) i
+
+-- So it does no harm that words have an end. What such a machine leaves behind is what one
+-- without an end would have left, cut off a single time, at the end.
+theorem cut_once {N : Nat} {cut : Nat → Nat} (c : Cuts N cut) (is : List Ins)
+    (s : Nat → Nat) (k : ∀ i, s i < N) (i : Nat) :
+    after_cut cut is s i = cut (after is s i) := by
+  have r := after_rest c is s s (fun i => same_rest.refl N (s i)) i
+  exact same_below (r.trans (c.rest _).symm) (after_below c is s k i) (c.below _)
+#print cut_once

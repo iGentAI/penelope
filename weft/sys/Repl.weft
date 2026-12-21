@@ -1,0 +1,88 @@
+-- Evaluating program text while the universe runs.
+import Ast (..)
+
+var count = 0
+var picture: Option<Exhibit.Exhibit> = None       -- if the last answer was one
+fn call0(g: Global) -> Int {
+  let c = @new(250, 1); @st64(c, 1, g.gaddr | (g.gword << 32)); let f: fn() -> Int = @cast(c)
+  f()
+}
+
+-- compile and run; (succeeded, what to show)
+fn run(src: String) -> (Bool, String) {
+  Prelude.printed = []; count += 1; picture = None
+  let r = attempt(fn() evaluate(src))
+  let out = List.rev(Prelude.printed); Prelude.printed = []
+  match r {
+    Ok(s) => (true, Str.join(if s == "" then out else List.append(out, [s]), "\n"))
+    Err(e) => (false, Str.join(List.append(out, [tidy(e)]), "\n"))
+  }
+}
+fn tidy(e: String) -> String =
+  Str.replace(Str.replace(e, "Cell:", "line "), "Wrapped:", "line ")
+fn evaluate(src: String) -> String {
+  let whole = match attempt(fn() Parser.parse("Cell", src)) {
+    Ok(items) => !List.is_empty(items), Err(_) => false
+  }
+  let first =
+    List.find(List.map(Str.lines(src), Str.trim), fn(l) l != "" && !Str.starts(l, "--"))
+  let items = whole || (match first {
+    Some(l) => Str.starts(l, "type ") || Str.starts(l, "import "), None => false
+  })
+  Boot.install("Cell", if items then src else Str.concat(["fn main() {\n", src, "\n}"]))
+  let m = unwrap(Dict.get(Boot.world.mods, "Cell"), "the cell vanished")
+  match Dict.get(m.vals, "main") {
+    Some(g) => {
+      let t = match resolve(g.gsch.sty) {
+        TFun([], r) => resolve(r), _ => fail("main must take no arguments")
+      }
+      let v = call0(g)
+      match t {
+        TTup([]) => ""
+        TCon(d, _) if d.tname == "String" => @cast(v)
+        TCon(d, _) if d.tname == "Exhibit.Exhibit" => { picture = Some(@cast(v)); "" }
+        _ => Show.show(t, v)
+      }
+    }
+    None => "defined " ++ Str.join(Dict.keys(m.vals), ", ")
+  }
+}
+
+test "a program knows how to print what it holds" {
+  -- the description of a type is named in the text of the program, and must be found there also
+  -- after the universe has been packed
+  let xs = [(1, Some("a")), (2, None)]
+  assert("${xs}" == "[(1, Some(\"a\")), (2, None)]", "it prints ${xs}")
+  let t: Result<Array<Float>, Bool> = Ok(#[0.5])
+  assert("${t}" == "Ok(#[0.5])", "it prints ${t}")
+}
+type Twig = Bud(Int) | Fork(List<List<Twig>>)
+test "a local function may speak of itself" {
+  -- it finds itself in the second slot of its frame, however it was called
+  fn sum(xs: List<Int>) -> Int = List.fold(xs, 0, fn(a, b) a + b)
+  fn all_(ts: List<Twig>) -> Int =
+    sum(List.map(ts, fn(t) match t { Bud(n) => n, Fork(q) => sum(List.map(q, all_)) }))
+  fn ask(f: fn(Int) -> Int, n: Int) -> Int = f(n)
+  fn down(n: Int) -> Int = if n == 0 then 0 else 1 + ask(down, n - 1)
+  fn even(n: Int) -> Bool = if n == 0 then true else List.all([n - 1], odd)
+  fn odd(n: Int) -> Bool = if n == 0 then false else List.all([n - 1], even)
+  for k in 0..3 {
+    assert(all_([Bud(1), Fork([[Bud(2)], [Fork([[Bud(3 + k)]])]])]) == 6 + k, "twigs")
+    assert(down(20 + k) == 20 + k, "down")
+    assert(even(10 + 2 * k) && odd(7) && !even(9), "even and odd")
+  }
+}
+
+-- the documentation line of a definition
+fn about(name: String) -> String {
+  let i = Str.index(name, '.', 0); if i < 0 { return "" }
+  match Dict.get(Boot.world.mods, Str.sub(name, 0, i)) {
+    Some(m) => match Dict.get(m.vals, Str.from(name, i + 1)) {
+      Some(g) => Str.concat(
+        [name, " : ", show_ty(g.gsch.sty), if g.gdoc == "" then "" else "   " ++ g.gdoc]
+      )
+      None => ""
+    }
+    None => ""
+  }
+}

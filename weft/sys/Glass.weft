@@ -1,0 +1,757 @@
+-- Glass: a program seen from inside, from its letters down to the machine that runs it.
+-- Whatever is typed is really compiled, by the compiler of this universe, and what is shown is
+-- what the compiler has in its hands at each stage.
+import Ast (..)
+import Ui (Ui, px)
+import Edit (Pt)
+
+-- ------------------------------------------------------------------ trees
+-- role as in Code; w: room it needs, x: middle
+type Node = {
+  say: String, role: Int, pos: Int, ty: String, kids: List<Node>, mut w: Float, mut x: Float
+}
+fn node(s: String, role: Int, pos: Int, ty: String, kids: List<Node>) -> Node =
+  Node { say: s, role: role, pos: pos, ty: ty, kids: kids, w: 0.0, x: 0.0 }
+fn type_text(t: Ty) -> String = match t { TNone => "", _ => show_ty(t) }
+fn tree(e: Expr) -> Node {
+  let t = type_text(e.ty)
+  fn n(s, role, kids) = node(s, role, e.pos, t, kids)
+  fn many(xs) = List.map(xs, tree)
+  match e.k {
+    EInt(i) => n(Str.of_int(i), 4, [])
+    EFloat(s) => n(s, 4, [])
+    EBool(b) => n(Str.of_bool(b), 1, [])
+    EStr(s) => n(
+      Str.concat(
+        ["\"", if len(s) > 12 then Str.sub(s, 0, Edit.byte_at(s, 10)) ++ "…" else s, "\""]
+      ),
+      3, []
+    )
+    EInterp(xs) => n("text", 3, many(xs))
+    EVar(m, s) => n(if m == "" then s else Str.concat([m, ".", s]), 0, [])
+    ECtor(m, s) => n(if m == "" then s else Str.concat([m, ".", s]), 2, [])
+    ECall(f, xs) => match f.k {
+      EVar(m, s) => n((if m == "" then s else Str.concat([m, ".", s])) ++ "()", 6, many(xs))
+      ECtor(_, s) => n(s ++ "()", 2, many(xs))
+      _ => n("call", 6, [tree(f), ..many(xs)])
+    }
+    EPrim(s, xs) => n("@" ++ s, 6, many(xs))
+    EBin(o, a, b) => n(o, 7, [tree(a), tree(b)])
+    EUn(o, a) => n(o, 7, [tree(a)])
+    EIf(a, b, c) =>
+      n("if", 1, List.append([tree(a), tree(b)], match c { Some(x) => [tree(x)], None => [] }))
+    EMatch(a, as_) => n("match", 1, [tree(a), ..List.map(as_, fn(m) node(
+      pat(m.pat), 2, m.apos, "",
+      match m.guard { Some(g) => [tree(g), tree(m.body)], None => [tree(m.body)] }
+    ))])
+    EBlock([SExpr(x)]) => tree(x)
+    EBlock(ss) => n("{ }", 1, List.map(ss, stmt))
+    EFn(f) => n("fn", 1, [
+      node(Str.join(List.map(f.params, fn(p) pat(p.ppat)), ", "), 6, f.fnpos, "", []),
+      tree(f.body)
+    ])
+    ETuple(xs) => n("( , )", 7, many(xs))
+    EArr(xs) => n("#[ ]", 7, many(xs))
+    EList(xs, tl) => n("[ ]", 7, List.append(many(xs), match tl {
+      Some(x) => [node("..", 7, x.pos, "", [tree(x)])], None => []
+    }))
+    EField(a, f) => n("." ++ f, 7, [tree(a)])
+    EProj(a, i) => n("." ++ Str.of_int(i), 7, [tree(a)])
+    EIndex(a, i) => n("[i]", 7, [tree(a), tree(i)])
+    ERec(_, s, b, fs) => n(s ++ " { }", 2, List.append(
+      match b { Some(x) => [tree(x)], None => [] },
+      List.map(fs, fn(f) node(fst(f) ++ ":", 0, (snd(f)).pos, "", [tree(snd(f))]))
+    ))
+    EWhile(a, b) => n("while", 1, [tree(a), tree(b)])
+    EFor(p, it, b) => n("for " ++ pat(p), 1, List.append(
+      match it { IRange(a, c, _) => [tree(a), tree(c)], IOver(a) => [tree(a)] }, [tree(b)]
+    ))
+    EAssign(a, b) => n("=", 7, [tree(a), tree(b)])
+    EReturn(a) => n("return", 1, match a { Some(x) => [tree(x)], None => [] })
+    EBreak => n("break", 1, [])
+    EContinue => n("continue", 1, [])
+    EAnn(a, _) => n(":", 7, [tree(a)])
+  }
+}
+fn stmt(s: Stmt) -> Node = match s {
+  SLet(p, q, _, e, m) => node((if m then "var " else "let ") ++ pat(q), 1, p, "", [tree(e)])
+  SFn(p, _, f) => node("fn " ++ f.fnname, 1, p, "", [tree(f.body)])
+  SExpr(e) => tree(e)
+}
+fn pat(p: Pat) -> String = match p.pk {
+  PAny => "_"
+  PVar(s) => s
+  PInt(n) => Str.of_int(n)
+  PBool(b) => Str.of_bool(b)
+  PStr(s) => Str.concat(["\"", s, "\""])
+  PRange(a, b) => Str.concat([Str.of_int(a), "..=", Str.of_int(b)])
+  PAs(s, q) => Str.concat([s, "@", pat(q)])
+  PTuple(ps) => Str.concat(["(", Str.join(List.map(ps, pat), ", "), ")"])
+  PCtor(_, s, None) => s
+  PCtor(_, s, Some(ps)) => Str.concat([s, "(", Str.join(List.map(ps, pat), ", "), ")"])
+  PRec(_, s, fs) => Str.concat([s, " { ", Str.join(List.map(fs, fst), ", "), " }"])
+  PList(ps, tl) => Str.concat([
+    "[",
+    Str.join(
+      List.append(List.map(ps, pat), match tl { Some(q) => [".." ++ pat(q)], None => [] }), ", "
+    ),
+    "]"
+  ])
+  POr(ps) => Str.join(List.map(ps, pat), " | ")
+}
+-- every node gets as much room as it or its children need
+fn measure(u: Ui, n: Node, size: Float, types: Bool) -> Float {
+  let own = fmax(
+    Ui.measure(u, Font.mono, size, n.say),
+    if types && n.ty != "" then Ui.measure(u, Font.italic, size * 0.92, n.ty) else 0.0
+  ) + size * u.k * 1.7
+  let k = List.fold(n.kids, 0.0, fn(s, c) s + measure(u, c, size, types)); n.w = fmax(own, k)
+  n.w
+}
+fn place(n: Node, x: Float) {
+  if List.is_empty(n.kids) { n.x = x + n.w * 0.5; return () }
+  let k = List.fold(n.kids, 0.0, fn(s, c) s + c.w); var cx = x + (n.w - k) * 0.5
+  for c in n.kids { place(c, cx); cx = cx + c.w }
+  n.x = ((List.head(n.kids)).x + (List.last(n.kids)).x) * 0.5
+}
+fn depth(n: Node) -> Int = 1 + List.fold(n.kids, 0, fn(m, c) max(m, depth(c)))
+fn draw_tree(u: Ui, n: Node, x: Float, y: Float, size: Float, dy: Float, types: Bool, hot: Int) {
+  for c in n.kids {
+    Gfx.line(
+      u.s, x + n.x, y + size * u.k * 0.45, x + c.x, y + dy - size * u.k * 0.95, fmax(1.0, u.k),
+      u.t.line, 256
+    )
+    draw_tree(u, c, x, y + dy, size, dy, types, hot)
+  }
+  let c = Code.colour(u.t, n.role)
+  if n.pos == hot {
+    let w = Ui.measure(u, Font.mono, size, n.say) + px(u, 8.0)
+    Ui.fill(u, x + n.x - w * 0.5, y - size * u.k * 0.86, w, size * u.k * 1.25, u.t.sel)
+  }
+  Font.center(u.s, Font.mono, size * u.k, x + n.x, y, n.say, c)
+  if types && n.ty != "" {
+    Font.center(
+      u.s, Font.italic, size * 0.92 * u.k, x + n.x, y + size * u.k * 1.02, n.ty, u.t.murex
+    )
+  }
+}
+
+-- ------------------------------------------------------------------ the core language
+fn op_name(o: Int) -> String = fst(Workshop.ops[o & 255])
+fn inl(c: C) -> String = match c { -- on one line
+  CInt(n) => Str.of_int(n)
+  CBits(lo, hi) => Str.of_float(@unbits(lo | (hi << 32)))
+  CStr(s) => Str.concat(["\"", s, "\""])
+  CPtr(_) => "‹constant›"
+  CLoc(l) => local(l)
+  CGlob(g) => qual(g)
+  CFnV(g) => qual(g)
+  COp(o, xs) => Str.concat([op_name(o), "(", Str.join(List.map(xs, inl), ", "), ")"])
+  COpI(o, a, i) => Str.concat([op_name(o), "(", inl(a), ", ", Str.of_int(i), ")"])
+  CSt(o, a, i, v) =>
+    Str.concat([op_name(o), "(", inl(a), ", ", Str.of_int(i), ") ← ", inl(v)])
+  CStX(o, a, i, v) => Str.concat([op_name(o), "(", inl(a), ", ", inl(i), ") ← ", inl(v)])
+  CCall(g, xs) => Str.concat([qual(g), "(", Str.join(List.map(xs, inl), ", "), ")"])
+  CCallL(f, _, xs) => Str.concat([f.fnname, "(", Str.join(List.map(xs, inl), ", "), ")"])
+  CApp(f, xs) => Str.concat([inl(f), "(", Str.join(List.map(xs, inl), ", "), ")"])
+  CNew(t, xs) =>
+    Str.concat(["NEW ", Str.of_int(t), "(", Str.join(List.map(xs, inl), ", "), ")"])
+  CSet(l, v) => Str.concat([local(l), " ← ", inl(v)])
+  CSetG(g, v) => Str.concat([qual(g), " ← ", inl(v)])
+  CPos(_, a) => inl(a)
+  CRet(a) => "return " ++ inl(a)
+  CBreak => "break"
+  CCont => "continue"
+  CGoto(i) => "go to " ++ Str.of_int(i)
+  CAnd(a, b) => Str.concat([inl(a), " and ", inl(b)])
+  COr(a, b) => Str.concat([inl(a), " or ", inl(b)])
+  CFun(f) => "‹function " ++ f.cname2 ++ "›"
+  CBlk(o, a, b, d) => Str.concat([op_name(o), "(", inl(a), ", ", inl(b), ", ", inl(d), ")"])
+  CSys(_, a) => "SYS " ++ inl(a)
+  CGc(_) => "‹collect›"
+  CFpa => "‹frame›"
+  _ => "…"
+}
+fn local(l: Local) -> String =
+  if l.lname == "" then "t" ++ Str.of_int(l.lid % 1000) else l.lname
+fn qual(g: Global) -> String =
+  if g.gmod == "Glass0" then g.gname else Str.concat([g.gmod, ".", g.gname])
+fn core(c: C) -> String { let b = Buf.new(); lines(b, c, 0); Buf.to_str(b) }
+fn lines(b: Buf.Buf, c: C, ind: Int) {
+  fn put(s) { Buf.str(b, Str.repeat("  ", ind)); Buf.str(b, s); Buf.byte(b, '\n') }
+  match c {
+    CPos(_, a) => lines(b, a, ind)
+    CSeq(CInt(0), y) => lines(b, y, ind)
+    CSeq(x, y) => { lines(b, x, ind); lines(b, y, ind) }
+    CLet(l, a, y) => {
+      if deep(a) { put(Str.concat(["let ", local(l), " ="])); lines(b, a, ind + 1) }
+      else { put(Str.concat(["let ", local(l), " = ", inl(a)])) }
+      lines(b, y, ind)
+    }
+    CVars(ls, y) => { put("var " ++ Str.join(List.map(ls, local), ", ")); lines(b, y, ind) }
+    CSet(l, a) if deep(a) => { put(local(l) ++ " ←"); lines(b, a, ind + 1) }
+    CIf(a, x, y) => {
+      put("if " ++ inl(a)); lines(b, x, ind + 1)
+      match y { CInt(0) => (), _ => { put("else"); lines(b, y, ind + 1) } }
+    }
+    CWhile(a, x, s) => {
+      put("while " ++ inl(a)); lines(b, x, ind + 1)
+      match s { CInt(0) => (), _ => { put("then each time"); lines(b, s, ind + 1) } }
+    }
+    CSwitch(a, cs, d) => {
+      put("switch " ++ inl(a))
+      for (k, x) in cs { put(Str.concat(["= ", Str.of_int(k), ":"])); lines(b, x, ind + 1) }
+      put("otherwise:"); lines(b, d, ind + 1)
+    }
+    CArms(t, cs) => {
+      lines(b, t, ind); for (k, x) in cs { put(Str.of_int(k) ++ ":"); lines(b, x, ind + 1) }
+    }
+    CRecs(fs, y) => {
+      for (_, f) in fs {
+        put(Str.concat(["fn ", f.cname2, "(", Str.join(List.map(f.cparams, local), ", "), ")"]))
+        lines(b, f.cbody, ind + 1)
+      }
+      lines(b, y, ind)
+    }
+    CTry(a, l, h) => {
+      put("try"); lines(b, a, ind + 1); put("if it fails with " ++ local(l))
+      lines(b, h, ind + 1)
+    }
+    CRet(a) if deep(a) => { put("return"); lines(b, a, ind + 1) }
+    _ => put(inl(c))
+  }
+}
+fn deep(c: C) -> Bool = match c {
+  CPos(_, a) => deep(a), CSeq(_, _) => true, CLet(_, _, _) => true, CVars(_, _) => true
+  CIf(_, _, _) => true, CWhile(_, _, _) => true, CSwitch(_, _, _) => true, CArms(_, _) => true
+  CRecs(_, _) => true, CTry(_, _, _) => true, _ => false
+}
+
+-- how many gates of the Loom stand behind an instruction (counted in the circuit itself by
+-- tools/counts.mjs); arithmetic families share theirs
+let gate_table =
+  "HALT:64 MOV:819 LDI:819 LDW:1368 LDC:1919 LEA:1251 ADD:1203 SUB:1331 AND:819 OR:947 XOR:883 SHL:2091 SHR:2091 SAR:2185 EQ:1524 NE:1526 LT:1792 LE:1794 LTU:1784 ADDI:1331 ANDI:819 SHLI:2091 SHRI:2091 SARI:2185 EQI:1652 NEI:1654 LTI:1920 LEI:1922 GTI:1920 GEI:1922 NEG:1267 NOT:883 ISZ:1012 CLZ:5107 CTZ:5107 POPC:3571 FNEG:820 FABS:818 LD8:1316 LD16:1332 LD32:1364 LD32S:1396 LD:1428 ST8:508 ST16:516 ST32:532 ST:563 LDX8:1412 LDX32:1452 LDX:1512 STX8:556 STX32:576 STX:605 AGET:4163 ASET:3062 BGET:4063 BSET:3013 LEN:1336 TAG:1138 NEW:4884 JMP:510 JZ:1278 JNZ:1278 SWITCH:3930 CALL:2558 CALLC:2558 RET:861 TRY:2944 ENDTRY:325 THROW:1643 SYS:258 COPY:8801 FILL32:1531"
+let gates = {
+  let d = Dict.new()
+  for t in Str.words(gate_table) {
+    let i = Str.index(t, ':', 0)
+    Dict.put(d, Str.sub(t, 0, i), or_else(Str.to_int(Str.from(t, i + 1)), 0))
+  }
+  d
+}
+
+-- ------------------------------------------------------------------ a machine under glass
+-- It runs the very code the compiler made, one instruction at a time, but writes into a
+-- notebook instead of the memory of the universe. For everything it overwrites it keeps what
+-- was there before: that is its Cloth, and by it it can go back.
+-- was: address and old word, the last written first
+type Row = { rpc: Int, rfp: Int, was: List<(Int, Int)> }
+type Tiny = {
+  mut pc: Int, mut fp: Int, notes: Ints.Ints<Int>, rows: Vec.Vec<Row>, mut w: List<(Int, Int)>,
+  mut stop: String, mut from: Int
+}
+-- where its frames begin: far above every real frame
+let floor_ = 0x02EC0000
+-- where its new things go: a part of the heap that is hardly ever reached
+let yard = 0x0E000000
+fn tiny(entry: Int) -> Tiny {
+  let t = Tiny {
+    pc: entry, fp: floor_, notes: Ints.new(), rows: Vec.new(), w: [], stop: "", from: entry
+  }
+  Ints.put(t.notes, floor_, 0x20 | (0 << 32)); Ints.put(t.notes, 0x80, yard)
+  Ints.put(t.notes, 0x88, yard + 0x100000); t
+}
+fn rd(t: Tiny, a: Int) -> Int = match Ints.get(t.notes, a) {
+  Some(v) => v
+  None => if a >= floor_ && a < floor_ + 0x40000 || a >= yard && a < yard + 0x100000 then 0
+    else Mem.peek(a)
+}
+fn wr(t: Tiny, a: Int, v: Int) { t.w = [(a, rd(t, a)), ..t.w]; Ints.put(t.notes, a, v) }
+fn part(t: Tiny, a: Int, n: Int) -> Int {
+  let v = rd(t, a & -8) >>> (8 * (a & 7)); if n == 8 then v else v & ((1 << (8 * n)) - 1)
+}
+fn put_part(t: Tiny, a: Int, n: Int, v: Int) {
+  if n == 8 { wr(t, a, v) }
+  else {
+    let sh = 8 * (a & 7); let m = ((1 << (8 * n)) - 1) << sh
+    wr(t, a & -8, (rd(t, a & -8) & ~m) | ((v << sh) & m))
+  }
+}
+fn lo(x: Int) -> Int = x & 0xFFFFFFFF
+fn step(t: Tiny) -> Bool {
+  if t.stop != "" { return false }
+  let pc = t.pc; let fp = t.fp; let w = Mem.peek32(pc); let op = w & 255; let d = (w >> 8) & 255
+  let ai = (w >> 16) & 255; let b = (w >> 24) & 255; let sb = Workshop.sx(b, 8); t.w = []
+  var next = pc + 4
+  fn sl(i) = rd(t, fp + 8 * i)
+  fn set(v) { wr(t, fp + 8 * d, v) }
+  fn f(i) -> Float = @unbits(sl(i))
+  fn setf(v: Float) { set(@bits(v)) }
+  fn yes(x) { set(if x then 1 else 0) }
+  let a = sl(ai); let bv = sl(b)
+  fn go_in(at_) { wr(t, fp + 8 * d, next | (d << 32)); t.fp = fp + 8 * d; next = at_ }
+  fn item(i) -> Bool {
+    let ok = i >= 0 && i < (rd(t, lo(a)) >>> 32); if !ok { t.stop = "index out of range" }; ok
+  }
+  match op {
+    0x00 => { t.stop = "done" }
+    0x01 => set(a)
+    0x02 => set(Workshop.sx(w >> 16, 16))
+    0x03 => { set(Workshop.sx(Mem.peek32(pc + 4), 32)); next = pc + 8 }
+    0x04 => { set(Mem.peek32(pc + 4) | (Mem.peek32(pc + 8) << 32)); next = pc + 12 }
+    0x10 => set(a + bv)
+    0x11 => set(a - bv)
+    0x12 => set(a * bv)
+    0x13 => { if bv == 0 { t.stop = "division by zero" } else { set(a / bv) } }
+    0x14 => { if bv == 0 { t.stop = "division by zero" } else { set(a % bv) } }
+    0x15 => set(a & bv), 0x16 => set(a | bv), 0x17 => set(a ^ bv), 0x18 => set(a << (bv & 63))
+    0x19 => set(a >>> (bv & 63)), 0x1A => set(a >> (bv & 63)), 0x1B => set(@mulhu(a, bv))
+    0x1C => yes(a == bv), 0x1D => yes(a != bv), 0x1E => yes(a < bv), 0x1F => yes(a <= bv)
+    0x20 => yes(@ltu(a, bv))
+    0x28 => set(a + sb), 0x29 => set(a * sb), 0x2A => set(a & sb), 0x2B => set(a << (b & 63))
+    0x2C => set(a >>> (b & 63)), 0x2D => set(a >> (b & 63))
+    0x2E => yes(a == sb), 0x2F => yes(a != sb), 0x30 => yes(a < sb), 0x31 => yes(a <= sb)
+    0x32 => yes(a > sb), 0x33 => yes(a >= sb), 0x38 => set(-a), 0x39 => set(~a)
+    0x3A => yes(a == 0)
+    0x40 => setf(f(ai) + f(b)), 0x41 => setf(f(ai) - f(b)), 0x42 => setf(f(ai) * f(b))
+    0x43 => setf(f(ai) / f(b)), 0x44 => yes(f(ai) == f(b)), 0x45 => yes(f(ai) < f(b))
+    0x46 => yes(f(ai) <= f(b))
+    0x50 => setf(-f(ai)), 0x51 => setf(fabs(f(ai))), 0x52 => setf(sqrt(f(ai)))
+    0x53 => setf(@floor(f(ai))), 0x54 => setf(@ceil(f(ai))), 0x56 => setf(@near(f(ai)))
+    0x57 => setf(float(a)), 0x58 => set(trunc(f(ai)))
+    0x60 => set(part(t, lo(a) + b, 1))
+    0x61 => set(part(t, lo(a) + 2 * b, 2))
+    0x62 => set(part(t, lo(a) + 4 * b, 4))
+    0x63 => set(Workshop.sx(part(t, lo(a) + 4 * b, 4), 32))
+    0x64 => set(rd(t, lo(a) + 8 * b))
+    0x65 => put_part(t, lo(a) + b, 1, sl(d))
+    0x66 => put_part(t, lo(a) + 2 * b, 2, sl(d))
+    0x67 => put_part(t, lo(a) + 4 * b, 4, sl(d))
+    0x68 => wr(t, lo(a) + 8 * b, sl(d))
+    0x69 => set(part(t, lo(a) + lo(bv), 1))
+    0x6A => set(part(t, lo(a) + 4 * lo(bv), 4))
+    0x6B => set(rd(t, lo(a) + 8 * lo(bv)))
+    0x6C => put_part(t, lo(a) + lo(bv), 1, sl(d))
+    0x6D => put_part(t, lo(a) + 4 * lo(bv), 4, sl(d))
+    0x6E => wr(t, lo(a) + 8 * lo(bv), sl(d))
+    0x70 => { if item(bv) { set(rd(t, lo(a) + 8 + 8 * bv)) } }
+    0x71 => { if item(bv) { wr(t, lo(a) + 8 + 8 * bv, sl(d)) } }
+    0x72 => { if item(bv) { set(part(t, lo(a) + 8 + bv, 1)) } }
+    0x73 => { if item(bv) { put_part(t, lo(a) + 8 + bv, 1, sl(d)) } }
+    0x74 => set(rd(t, lo(a)) >>> 32)
+    0x75 => set(if a >>> 48 == 0x7EED then rd(t, lo(a)) & 255 else a)
+    0x76 => {
+      let p = rd(t, 0x80)
+      if p + 8 * (b + 1) > rd(t, 0x88) { t.stop = "the yard is full" }
+      else { wr(t, 0x80, p + 8 * (b + 1)); wr(t, p, ai | (b << 32)); set(p | (0x7EED << 48)) }
+    }
+    0x80 => { next = pc + 4 + 4 * Workshop.sx(w >> 8, 24) }
+    0x81 => { if sl(d) == 0 { next = pc + 4 + 4 * Workshop.sx(w >> 16, 16) } }
+    0x82 => { if sl(d) != 0 { next = pc + 4 + 4 * Workshop.sx(w >> 16, 16) } }
+    0x87 => {
+      let n = w >>> 16; let e = pc + 4 + 4 * n; let v = sl(d)
+      next = if v >= 0 && v < n then e + 4 * Workshop.sx(Mem.peek32(pc + 4 + 4 * v), 32) else e
+    }
+    0x88 => { next = pc + 8; go_in(Mem.peek32(pc + 4)) }, 0x89 => go_in(lo(rd(t, lo(a) + 8)))
+    0x8A => { let link = sl(0); wr(t, fp, a); t.fp = fp - 8 * (link >>> 32); next = lo(link) }
+    _ => { t.stop = "this instruction is not shown here: " ++ op_name(op) }
+  }
+  if t.stop != "" && t.stop != "done" {
+    for (x, v) in t.w { Ints.put(t.notes, x, v) }; return false
+  }
+  if t.fp > floor_ + 0x3F000 { t.stop = "too deep for this glass" }
+  Vec.push(t.rows, Row { rpc: pc, rfp: fp, was: t.w }); t.pc = next; true
+}
+fn unstep(t: Tiny) -> Bool {
+  if Vec.size(t.rows) == 0 { return false }
+  let r = Vec.pop(t.rows)
+  for (a, v) in r.was { Ints.put(t.notes, a, v) }
+  t.pc = r.rpc; t.fp = r.rfp; t.stop = ""; true
+}
+fn word(t: Tiny, v: Int, d: Int) -> String {
+  if v >>> 32 > 0 && v >>> 32 < 256 && lo(v) >= 0x10000 && lo(v) < 0xC00000 {
+    match info_at(lo(v)) { Some(f) => return "the way back to " ++ f.iname, None => () }
+  }
+  if v >>> 48 != 0x7EED {
+    return if v >= -99999999999 && v <= 99999999999 then Str.of_int(v)
+      else {
+        let f: Float = @unbits(v)
+        if fabs(f) > 1.0e-12 && fabs(f) < 1.0e15 then Str.of_float(f) else "0x" ++ Str.hex(v, 1)
+      }
+  }
+  let p = lo(v); let h = rd(t, p); let n = h >>> 32; let k = (h >> 8) & 255
+  if k == 1 {
+    let b = Buf.new(); Buf.byte(b, '"')
+    for i in 0..min(n, 14) { Buf.byte(b, part(t, p + 8 + i, 1)) }
+    Buf.str(b, if n > 14 then "…\"" else "\"")
+    return Buf.to_str(b)
+  }
+  if h & 255 == 250 { return "‹fn›" }
+  if d == 0 || k != 0 || n > 6 { return "•" }
+  Str.concat([
+    "#", Str.of_int(h & 255), "(",
+    Str.join(List.map(List.range(0, n), fn(i) word(t, rd(t, p + 8 + 8 * i), d - 1)), ", "), ")"
+  ])
+}
+fn info_at(pc: Int) -> Option<Infer.FnInfo> {
+  let v = Boot.world.fninfo; var i = Vec.size(v) - 1
+  while i >= 0 {
+    let f = Vec.get(v, i)
+    if pc >= f.iaddr && pc < f.iaddr + 4 * f.isize { return Some(f) }
+    i -= 1
+  }
+  None
+}
+fn names_at(f: Infer.FnInfo, pc: Int) -> Ints.Ints<String> {
+  -- which slot holds which name at this place
+  let r = Ints.new(); let s = f.ivars; var p = 0; let at_ = (pc - f.iaddr) / 4
+  fn num() -> Int {
+    var x = 0; var k = 0
+    loop { let c = s[p]; p += 1; x = x | ((c & 127) << k); k += 7; if c < 128 { return x } }
+  }
+  while p < len(s) {
+    let w = num(); let sl = num(); let n = num()
+    if w <= at_ { Ints.put(r, sl, Str.sub(s, p, n)) }
+    p += n
+  }
+  r
+}
+
+-- ------------------------------------------------------------------ the exhibit
+type Glass = {
+  ed: Edit.Edit, mut seen: Int, mut tab: Int, mut err: String, mut toks: Array<Token>,
+  mut defs: List<(String, Fn)>, mut mod_: Option<Infer.Mod>, mut t: Option<Tiny>, mut run: Bool,
+  mut pace: Float, mut carry: Float, sc: Ui.Scroll
+}
+let first_text =
+  "-- change me\nfn fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2)\n\nfn main() = fib(5)"
+fn look(g: Glass) { -- compile what is there
+  let src = Edit.text(g.ed); g.seen = g.ed.version; g.err = ""; g.ed.hint = []
+  match attempt(fn() {
+    g.toks = Lexer.lex("Glass0", src, 0, len(src)); Boot.install("Glass0", src)
+    let m = unwrap(Dict.get(Boot.world.mods, "Glass0"), "gone"); g.mod_ = Some(m)
+    g.defs =
+      List.filter_map(m.order, fn(d) match d.gdef { DFn(f) => Some((d.gname, f)), _ => None })
+    g.t = match Dict.get(m.vals, "main") {
+      Some(d) if d.gkind == 0 => Some(tiny(d.gaddr)), _ => None
+    }
+    g.run = false
+  }) {
+    Ok(_) => ()
+    Err(e) => {
+      let s = Str.replace(e, "Glass0:", ""); g.err = "line " ++ s
+      match Str.split(s, ':') {
+        [l, ..r] => {
+          g.ed.hint =
+            [(or_else(Str.to_int(l), 1) - 1, Str.trim(Str.join(List.drop(r, 1), ":")), 6)]
+        }
+        _ => ()
+      }
+    }
+  }
+}
+fn chosen(g: Glass) -> Option<(String, Fn)> {
+  let en = Workshop.enclosing(g.ed, g.ed.cur.ln)
+  match List.find(g.defs, fn(d) fst(d) == en) {
+    Some(d) => Some(d), None => match g.defs { [d, .._] => Some(d), [] => None }
+  }
+}
+let tabs = ["words", "tree", "types", "core", "machine code", "run it"]
+let said = [
+  "The text is cut into words.",
+  "The words are put together: every operation holds what it works on.",
+  "Nobody wrote down a type. They follow from how things are used.",
+  "Everything that was only convenient is gone. What is left are the operations of the machine.",
+  "Every line is one instruction. The number on the right counts the gates that it is made of in the Loom.",
+  "The machine, with its frames and its Cloth: what every step has overwritten. That is why it can go back."
+]
+fn body_h(g: Glass) -> Float =
+  match g.tab { 0 => 150.0, 5 => 372.0, 1 => 300.0, 2 => 330.0, _ => 290.0 }
+fn exhibit(args: String) -> Exhibit.Exhibit {
+  let e = Edit.new(if args == "" then first_text else Str.replace(args, "¶", "\n"))
+  e.gutter = false; e.size = 13.5; e.cur = Pt { ln: 1, col: 0 }; e.mark = e.cur
+  let g = Glass {
+    ed: e, seen: -1, tab: 1, err: "", toks: #[], defs: [], mod_: None, t: None, run: false,
+    pace: 0.3, carry: 0.0, sc: Ui.new_scroll()
+  }
+  Exhibit.Exhibit {
+    height: fn(w) 480.0 + float(max(4, Vec.size(g.ed.ls))) * 20.0,
+    view: fn(u, x, y, w, h) view(u, g, x, y, w, h)
+  }
+}
+fn view(u: Ui, g: Glass, x: Float, y: Float, w: Float, h: Float) {
+  if g.seen != g.ed.version { look(g) }
+  let eh = Edit.height(u, g.ed); Ui.fill(u, x, y, w, eh, u.t.panel)
+  Ui.fill(u, x, y, px(u, 2.0), eh, u.t.madder)
+  Edit.view(u, g.ed, x + px(u, 4.0), y, w - px(u, 4.0), eh)
+  let ty = y + eh + px(u, 10.0); let t = Ui.choice(u, x, ty, tabs, g.tab)
+  if t != g.tab { g.tab = t; g.sc.goal = 0.0; g.sc.pos = 0.0; u.again = true }
+  let cy = Desk.prose(
+    u, Font.italic, 14.5, x, ty + px(u, 34.0), w, List.nth(said, g.tab), u.t.soft
+  ) + px(u, 8.0)
+  let bh = y + h - cy
+  if g.err != "" { Desk.prose(u, Font.text, 15.0, x, cy, w, g.err, u.t.madder); return () }
+  let hot = pos_under(g)
+  match g.tab {
+    0 => {
+      let src = Edit.text(g.ed); var cx = x; var ly = cy
+      for i in 0..len(g.toks) - 1 {
+        let k = g.toks[i]; let e = g.toks[i + 1]; ignore(e); let s = Parser.describe(k)
+        let s2 = match k.t { TkOp(o) => o, TkStr(_) => "\"…\"", _ => s }
+        let ww = Ui.measure(u, Font.mono, 13.0, s2) + px(u, 14.0)
+        if cx + ww > x + w || (k.nl && i > 0) { cx = x; ly = ly + px(u, 27.0) }
+        if ly + px(u, 24.0) < y + h {
+          let c = match k.t {
+            TkInt(_) => u.t.weld
+            TkFloat(_) => u.t.weld
+            TkStr(_) => u.t.verdigris
+            TkUp(_) => u.t.indigo
+            TkOp(o) => if Lexer.is_lower(o[0]) then u.t.murex else u.t.soft
+            _ => u.t.ink
+          }
+          Ui.fill(
+            u, cx, ly, ww - px(u, 4.0), px(u, 23.0), if k.pos == hot then u.t.sel else u.t.panel
+          )
+          Font.draw(u.s, Font.mono, 13.0 * u.k, cx + px(u, 5.0), ly + px(u, 16.0), s2, c); ()
+        }
+        cx = cx + ww
+      }
+      ignore(src)
+    }
+    1 | 2 => match chosen(g) { Some((n, f)) => {
+      let types = g.tab == 2; let ps = Str.join(List.map(f.params, fn(p) pat(p.ppat)), ", ")
+      let root = node(
+        Str.concat(["fn ", n, "(", ps, ")"]), 6, f.fnpos,
+        if types then (match g.mod_ {
+          Some(m) => match Dict.get(m.vals, n) { Some(d) => show_ty(d.gsch.sty), None => "" }
+          None => ""
+        })
+        else "",
+        [tree(f.body)]
+      )
+      var size = 14.0; var tw = measure(u, root, size, types)
+      while tw > w && size > 7.0 { size = size - 1.0; tw = measure(u, root, size, types) }
+      place(root, fmax(0.0, (w - tw) * 0.5)); let dp = depth(root)
+      let dy = fmin(
+        size * u.k * (if types then 3.4 else 2.7), (bh - px(u, 24.0)) / float(max(1, dp - 1))
+      )
+      Ui.clip(u, x, cy - px(u, 4.0), w, bh, fn()
+        draw_tree(u, root, x, cy + size * u.k * 1.1, size, dy, types, hot)
+      )
+    }, None => () }
+    3 => match (chosen(g), g.mod_) {
+      (Some((n, _)), Some(m)) => match Dict.get(m.vals, n) {
+        Some(d) => match d.gdef {
+          DFn(f) => {
+            let c = Lower.fnc(Lower.Lx { w: Boot.world, m: m }, f)
+            let s = Str.concat([
+              "fn ", n, "(", Str.join(List.map(c.cparams, local), ", "), ")\n",
+              Str.join(List.map(Str.lines(Str.trim(core(c.cbody))), fn(l) "  " ++ l), "\n")
+            ])
+            Ui.scrolled(u, g.sc, g.ed.id + 9, x, cy, w, bh, fn(top) {
+              let e = Desk.text(u, x, top, w, 13.0, s, false); e - top + px(u, 12.0)
+            })
+          }
+          _ => ()
+        }
+        None => ()
+      }
+      _ => ()
+    }
+    4 => match (chosen(g), g.mod_) {
+      (Some((n, _)), Some(m)) => match Dict.get(m.vals, n) { Some(d) => {
+        let ls = Workshop.listing_of(d); let lh = Math.near(13.0 * u.k * 1.45)
+        let total = List.fold(Arr.to_list(ls), 0, fn(s, l) s + gates_of(fst(l)))
+        Ui.scrolled(u, g.sc, g.ed.id + 9, x, cy, w, bh, fn(top) {
+          for i in 0..len(ls) {
+            let (s, p) = ls[i]; let ly = top + lh * float(i)
+            let (l0, _) = line_col(Edit.text(g.ed), p)
+            if p == hot { Ui.fill(u, x, ly, w, lh, u.t.sel) }
+            Font.draw(
+              u.s, Font.mono, 13.0 * u.k, x + px(u, 6.0), ly + lh * 0.74,
+              Str.replace(s, "Glass0.", ""), u.t.ink
+            )
+            Font.right(
+              u.s, Font.mono, 12.0 * u.k, x + w - px(u, 12.0), ly + lh * 0.74,
+              { let k = gates_of(s); if k == 0 then "shared" else Str.of_int(k) }, u.t.faint
+            )
+            ignore(l0)
+          }
+          let ey = top + lh * float(len(ls))
+          let e2 = Desk.prose(
+            u, Font.text, 14.5, x + px(u, 6.0), ey + px(u, 8.0), w - px(u, 20.0),
+            Str.concat([
+              Str.of_int(len(ls)), if len(ls) == 1 then " instruction, " else " instructions, ",
+              Str.of_int(total),
+              " gates of their own. Besides these the light passes what all instructions share: about ten thousand gates that fetch, read, write and weave the row of the Cloth. Multiplying and dividing have circuits of their own, with 66,413 and 121,166 gates."
+            ]),
+            u.t.soft
+          )
+          e2 - top + px(u, 12.0)
+        })
+      }, None => () }
+      _ => ()
+    }
+    _ => match g.t {
+      Some(t) => machine(u, g, t, x, cy, w, bh)
+      None => {
+        Desk.prose(
+          u, Font.text, 15.0, x, cy, w,
+          "Give it a function called main without arguments, and it can run.", u.t.soft
+        )
+        ()
+      }
+    }
+  }
+}
+fn gates_of(s: String) -> Int {
+  let i = Str.index(s, ' ', 0)
+  or_else(Dict.get(gates, if i < 0 then s else Str.sub(s, 0, i)), 0)
+}
+fn pos_under(g: Glass) -> Int {
+  -- the position of the word under the caret, to find it again in the other pictures
+  let at_ = Edit.offset(g.ed, g.ed.cur); var best = -1
+  for k in g.toks { if k.pos <= at_ { best = k.pos } }
+  best
+}
+fn machine(u: Ui, g: Glass, t: Tiny, x: Float, y: Float, w: Float, h: Float) {
+  -- hands
+  var bx = x
+  fn btn(s, p) -> Bool {
+    let r = Ui.button(u, bx, y, s, p); bx = bx + Ui.button_width(u, s) + px(u, 6.0); r
+  }
+  let done = t.stop != ""
+  if btn(if g.run then "Hold" else "Go", !g.run && !done) {
+    if done { g.t = Some(tiny(t.from)); g.run = true; return () }; g.run = !g.run
+  }
+  if btn("Step", false) { g.run = false; ignore(step(t)) }
+  if btn("Step back", false) { g.run = false; ignore(unstep(t)) }
+  if btn("To the beginning", false) { g.run = false; while unstep(t) { () } }
+  Ui.label(u, Font.text, 13.0, bx + px(u, 4.0), y + px(u, 18.0), "pace", u.t.faint)
+  g.pace =
+    Ui.slider(u, g.ed.id + 11, bx + px(u, 38.0), y + px(u, 4.0), px(u, 110.0), g.pace, 0.0, 1.0)
+  if g.run {
+    u.anim = true
+    if u.kind == 22 {
+      g.carry = g.carry + u.dt * 2.0 * Math.pow(10.0, g.pace * 4.0); var n = 0
+      while g.carry >= 1.0 && n < 3000 {
+        g.carry = g.carry - 1.0; n += 1; if !step(t) { g.run = false; g.carry = 0.0 }
+      }
+    }
+  }
+  let top = y + px(u, 40.0); let hh = h - px(u, 44.0); let lh = Math.near(12.5 * u.k * 1.45)
+  let rows = trunc(hh / lh) - 1; let cw = w * 0.4; let mx = x + cw + px(u, 16.0)
+  let mw = w * 0.25; let rx = mx + mw + px(u, 12.0)
+  fn head(hx, s) { Ui.label(u, Font.italic, 13.5, hx, top + px(u, 10.0), s, u.t.faint) }
+  -- the code around the program counter
+  let fi = info_at(t.pc)
+  head(x, match fi {
+    Some(f) => Str.concat(["code of ", f.iname]), None => "the machine rests"
+  })
+  match fi {
+    Some(f) => {
+      let pcs = Vec.new(); var p = f.iaddr; var at_ = 0
+      while p < f.iaddr + 4 * f.isize {
+        if p == t.pc { at_ = Vec.size(pcs) }
+        Vec.push(pcs, p); let (_, n) = Workshop.instruction(p); p += n
+      }
+      let i0 = clamp(at_ - rows / 2, 0, max(0, Vec.size(pcs) - rows))
+      for i in i0..min(Vec.size(pcs), i0 + rows) {
+        let q = Vec.get(pcs, i); let ly = top + px(u, 16.0) + lh * float(i - i0)
+        if q == t.pc { Ui.fill(u, x, ly, cw, lh, u.t.sel) }
+        let (s, _) = Workshop.instruction(q)
+        Ui.clip(u, x, ly, cw, lh, fn() Font.draw(
+          u.s, Font.mono, 12.5 * u.k, x + px(u, 6.0), ly + lh * 0.74,
+          Str.replace(s, "Glass0.", ""), if q == t.pc then u.t.ink else u.t.soft
+        ))
+        ()
+      }
+    }
+    None => ()
+  }
+  -- the frames, the innermost on top
+  head(mx, "frames"); var ly = top + px(u, 16.0); var fp = t.fp; var pc = t.pc; var n = 0
+  while n < 7 && ly < top + hh - lh && fp >= floor_ {
+    match info_at(pc) {
+      Some(f) => {
+        Ui.label(u, Font.bold, 12.5, mx, ly + lh * 0.74, f.iname, u.t.madder); ly = ly + lh
+        let nm = names_at(f, pc)
+        for s in 2..14 {
+          match Ints.get(nm, s) {
+            Some(v) if v != "" && ly < top + hh - lh => {
+              Ui.clip(u, mx, ly, mw, lh, fn() {
+                let e = Font.draw(
+                  u.s, Font.mono, 12.0 * u.k, mx + px(u, 10.0), ly + lh * 0.74, v ++ " = ",
+                  u.t.soft
+                )
+                Font.draw(
+                  u.s, Font.mono, 12.0 * u.k, e, ly + lh * 0.74, word(t, rd(t, fp + 8 * s), 1),
+                  u.t.ink
+                )
+              })
+              ly = ly + lh
+            }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    let link = rd(t, fp); pc = max(0, lo(link) - 4)
+    if link >>> 32 == 0 { fp = 0 } else { fp = fp - 8 * (link >>> 32) }
+    n += 1
+  }
+  -- the Cloth, the newest row below
+  let nr = Vec.size(t.rows)
+  head(rx, Str.concat(["the Cloth, ", Str.of_int(nr), if nr == 1 then " row" else " rows"]))
+  let k0 = max(0, nr - rows + 1)
+  for k in k0..nr {
+    let r = Vec.get(t.rows, k); let y2 = top + px(u, 16.0) + lh * float(k - k0)
+    let (s, _) = Workshop.instruction(r.rpc); let i = Str.index(s, ' ', 0)
+    Ui.clip(u, rx, y2, x + w - rx, lh, fn() {
+      Font.draw(
+        u.s, Font.mono, 12.0 * u.k, rx, y2 + lh * 0.74, if i < 0 then s else Str.sub(s, 0, i),
+        u.t.verdigris
+      )
+      Font.draw(
+        u.s, Font.mono, 12.0 * u.k, rx + px(u, 56.0), y2 + lh * 0.74,
+        match r.was { [] => "·", [(_, v), .._] => "was " ++ word(t, v, 0) }, u.t.faint
+      )
+    })
+    ()
+  }
+  if done {
+    let say = if t.stop == "done" then "Done. The answer is " ++ word(t, rd(t, floor_), 2)
+      else "Stopped: " ++ t.stop
+    let y3 = top + px(u, 16.0) + lh * float(min(rows - 1, nr - k0))
+    Ui.label(
+      u, Font.bold, 14.0, if t.stop == "done" then x else rx,
+      if t.stop == "done" then top + px(u, 36.0) else y3 + lh, say,
+      if t.stop == "done" then u.t.verdigris else u.t.madder
+    )
+    ()
+  }
+}
+let started = { Exhibit.register("glass", exhibit); true }
+
+test "the machine under glass agrees with the real one, and goes back" {
+  let src =
+    "type T = Leaf | Node(T, Int, T)\nfn put(t, x) = match t { Leaf => Node(Leaf, x, Leaf), Node(l, y, r) => if x < y then Node(put(l, x), y, r) else Node(l, y, put(r, x)) }\nfn sum(t) = match t { Leaf => 0, Node(l, y, r) => sum(l) * 3 + y + sum(r) * 7 }\nfn main() { var t = Leaf; var a = #[5, 3, 8, 1, 4, 7, 9]; for x in a { t = put(t, x) }; var s = 0.5; for i in 0..10 { s = s * 1.5 + float(i) }; sum(t) + trunc(s) }"
+  Boot.install("Glass0", src); let g = Boot.global("Glass0", "main"); let real = Repl.call0(g)
+  let t = tiny(g.gaddr); var n = 0
+  while step(t) { n += 1 }
+  assert(t.stop == "done", t.stop)
+  assert(
+    rd(t, floor_) == real, Str.concat([Str.of_int(rd(t, floor_)), " is not ", Str.of_int(real)])
+  )
+  assert(n > 300, "too short")
+  while unstep(t) { () }
+  assert(t.pc == g.gaddr && t.fp == floor_, "place")
+  Ints.each(t.notes, fn(a, v) {
+    let zero = if a == floor_ then 0x20
+      else if a == 0x80 then yard
+      else if a == 0x88 then yard + 0x100000
+      else 0
+    assert(v == zero, "the notebook still says " ++ Str.of_int(v))
+  })
+}

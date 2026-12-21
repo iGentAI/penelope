@@ -1,0 +1,471 @@
+-- The language of Warp: terms, their values, and when two of them are the same.  Terms are what
+-- is written down; a variable says how many binders lie between it and its own (0 is the
+-- nearest). Values are what terms mean: functions waiting for an argument, or something stuck:
+-- a head with arguments.
+
+-- the name of a binder; may its argument be left out?
+type Bind = { bn: String, bi: Bool }
+type Tm =
+  | V(Int)                                      -- a variable
+  -- a free name; only while types are being put together
+  | F(Int)
+  -- a universe: 0 is Prop, 1 is Type, 2 is Type 1, ...
+  | U(Int)
+  | Pi(Bind, Tm, Tm) | Lam(Bind, Tm, Tm)
+  | App(Tm, Tm, Bool)                           -- true: the argument was left out in writing
+  | Let(Bind, Tm, Tm, Tm)                       -- name, type, value, rest
+  | C(Const) | M(Meta)
+type Kind = KAxiom | KDef | KThm | KInd(Ind) | KCon(Ind, Int) | KRec(Ind)
+type Const = {
+  -- ktv, kdv: the kernel's own values of type and content
+  cn: String, mut ck: Kind, cty: Tm, mut ctv: Option<Val>, cdef: Option<Tm>,
+  mut cdv: Option<Val>, mut ktv: Option<Val>, mut kdv: Option<Val>, ht: Int,
+  -- cno: in the order of their making; cval: the constant itself, as a value; uses: all that
+  -- type and content mention, for those who want to walk from one to the other
+  mut eqs: List<Eqn>, mut narg: Int, mut doc: String, mut src: String, mut spos: Int,
+  mut leans: List<String>, mut uses: List<String>, cno: Int, mut cval: Option<Val>
+}
+-- an inductive type: how many parameters and indices, its universe, constructors, recursor; for
+-- every constructor the number of its fields, which of them are recursive, and the rule by
+-- which the recursor computes; the same rules without their lambdas. back: if its recursive
+-- fields are plain things of the type, `recf` once more, each row from its end
+type Ind = {
+  ind: String, np: Int, ni: Int, isort: Int, mut cons: List<Const>, mut rec: Option<Const>,
+  mut nf: List<Int>, mut recf: List<List<Bool>>, mut rules: List<Tm>, mut bodies: List<Tm>,
+  mut back: Option<List<List<Bool>>>
+}
+-- one line of a function defined by patterns
+type Eqn = { ep: List<Pt>, en: Int, er: Tm }
+type Pt = PtV | PtC(Const, List<Pt>)
+-- a hole: to be filled in by unification or by a tactic
+type Meta = {
+  mid: Int, mname: String, mut sol: Option<Val>, mcx: Cx, mut mty: Val, mpos: Int, mkind: Int
+}
+-- what is known at a place: names with their types and, for `let`, values
+-- limp: it may not be named; lbi: it was bound as { }
+type Loc = { ln: String, lty: Val, lval: Option<Val>, limp: Bool, lbi: Bool }
+type Cx = { locs: List<Loc>, env: List<Val>, n: Int }
+
+-- the last argument first
+type Val =
+  | VU(Int) | VPi(Bind, Val, Clo) | VLam(Bind, Val, Clo) | VN(Head, List<Arg>) | VT(Later)
+  -- a function as it was written, with what its names mean; `force` makes a VLam of it when
+  -- somebody wants to look at it
+  | VF(List<Val>, Tm)
+-- a value that nobody has asked for yet; it is worked out once, when it is needed
+-- lw: how far it reduces, once that is known
+type Later = { mut lenv: List<Val>, mut ltm: Option<Tm>, mut lval_: Val, mut lw: Option<Val> }
+-- a variable counted from the outside, a constant, a hole
+type Head = HV(Int) | HC(Const) | HM(Meta)
+type Arg = { av: Val, ai: Bool }
+type Clo = CT(List<Val>, Tm) | CF(fn(Val) -> Val)
+
+fn same(a: x, b: x) -> Bool { let i: Int = @cast(a); let j: Int = @cast(b); i == j }
+fn var_(l: Int) -> Val = VN(HV(l), [])
+fn con(c: Const) -> Val = match c.cval {
+  Some(v) => v, None => { let v = VN(HC(c), []); c.cval = Some(v); v }
+}
+let nowhere = Cx { locs: [], env: [], n: 0 }
+fn ex(s: String) -> Bind = Bind { bn: s, bi: false }
+
+-- ------------------------------------------------------------------ evaluation
+var steps = 0        -- how much computing has been done
+var limit = 0        -- 0: no limit
+fn tick() {
+  steps += 1
+  if limit > 0 && steps > limit {
+    limit = 0; fail("this takes too long to compute; perhaps it never ends")
+  }
+}
+
+fn inst(c: Clo, v: Val) -> Val = match c { CT(env, t) => eval([v, ..env], t), CF(f) => f(v) }
+fn vapp(f: Val, a: Val, i: Bool) -> Val = match f {
+  VF(env, Lam(_, _, c)) => { tick(); eval([a, ..env], c) }
+  VLam(_, _, c) => { tick(); inst(c, a) }
+  VN(h, sp) => VN(h, [Arg { av: a, ai: i }, ..sp])
+  VT(t) => vapp(now(t), a, i)
+  _ => fail("this is not a function")
+}
+fn now(t: Later) -> Val = match t.ltm {
+  None => t.lval_
+  Some(e) => {
+    let v = match eval(t.lenv, e) { VT(u) => now(u), v => v }; t.ltm = None; t.lenv = []
+    t.lval_ = v; v
+  }
+}
+let unknown_ = VU(-1)
+fn later(env: List<Val>, t: Tm) -> Val = match t {
+  V(i) => List.nth(env, i)
+  U(_) => eval(env, t)
+  C(c) => con(c)
+  M(_) => eval(env, t)
+  Lam(_, _, _) => VF(env, t)
+  Pi(_, _, _) => eval(env, t)
+  _ => VT(Later { lenv: env, ltm: Some(t), lval_: unknown_, lw: None })
+}
+fn vapps(f: Val, sp: List<Arg>) -> Val =
+  match sp { [] => f, [a] => vapp(f, a.av, a.ai), _ => feed(f, List.rev(sp)) }
+-- f with several arguments, the first one first. As many lambdas are taken off at once as there
+-- are arguments for: a function that would live for a moment only is never made
+fn feed(f0: Val, xs0: List<Arg>) -> Val {
+  var f = f0; var xs = xs0
+  loop {
+    match xs {
+      [] => return f
+      [x, ..r] => match f {
+        VF(env, Lam(_, _, t)) => {
+          var e = [x.av, ..env]; var b = t; xs = r; tick()
+          loop {
+            match b {
+              Lam(_, _, c) => match xs {
+                [y, ..q] => { e = [y.av, ..e]; b = c; xs = q }, [] => break
+              }
+              _ => break
+            }
+          }
+          f = eval(e, b)
+        }
+        VN(h, sp) => {
+          var all = sp
+          for y in xs { all = [y, ..all] }
+          return VN(h, all)
+        }
+        _ => { f = vapp(f, x.av, x.ai); xs = r }
+      }
+    }
+  }
+}
+-- the arguments that stand in t, the last one first
+fn spine(env: List<Val>, t: Tm) -> List<Arg> = match t {
+  App(f, a, i) => [Arg { av: later(env, a), ai: i }, ..spine(env, f)], _ => []
+}
+-- the same, the first one first, and `rest` behind them
+fn forward(env: List<Val>, t: Tm, rest: List<Arg>) -> List<Arg> = match t {
+  App(f, a, i) => forward(env, f, [Arg { av: later(env, a), ai: i }, ..rest]), _ => rest
+}
+fn applied(env: List<Val>, t: Tm) -> Val {
+  var h = t
+  loop { match h { App(f, _, _) => { h = f }, _ => break } }
+  match h {
+    C(c) => match con(c) { VN(k, _) => VN(k, spine(env, t)), v => v }
+    _ => feed(eval(env, h), forward(env, t, []))
+  }
+}
+fn eval(env: List<Val>, t: Tm) -> Val = match t {
+  V(i) => List.nth(env, i)
+  U(n) => VU(n)
+  Pi(b, a, c) => VPi(b, later(env, a), CT(env, c))
+  Lam(_, _, _) => VF(env, t)
+  App(_, _, _) => applied(env, t)
+  Let(_, _, a, c) => eval([later(env, a), ..env], c)
+  C(c) => con(c)
+  M(m) => match m.sol { Some(v) => { followed += 1; v }, None => VN(HM(m), []) }
+  F(_) => fail("a free name was evaluated")
+}
+fn type_of(c: Const) -> Val = match (if by_lines then c.ctv else c.ktv) {
+  Some(v) => v
+  None => {
+    let v = eval([], c.cty); if by_lines { c.ctv = Some(v) } else { c.ktv = Some(v) }; v
+  }
+}
+fn body_of(c: Const) -> Option<Val> = match (if by_lines then c.cdv else c.kdv) {
+  Some(v) => Some(v)
+  None => match c.cdef {
+    Some(t) => {
+      let v = eval([], t); if by_lines { c.cdv = Some(v) } else { c.kdv = Some(v) }; Some(v)
+    }
+    None => None
+  }
+}
+-- A rule begins with a lambda for every parameter, for the motive, for every minor and for
+-- every field. It is never used before all of these are there, and so it needs none of them.
+fn bodies_of(i: Ind) -> List<Tm> {
+  if List.is_empty(i.bodies) {
+    let k = i.np + 1 + List.len(i.cons)
+    i.bodies = List.map2(i.rules, i.nf, fn(t, n) under_lams(t, k + n))
+  }
+  i.bodies
+}
+fn under_lams(t: Tm, n: Int) -> Tm = if n == 0 then t
+  else match t { Lam(_, _, c) => under_lams(c, n - 1), _ => fail("a rule lacks an argument") }
+fn values(xs: List<Arg>, rest: List<Val>) -> List<Val> =
+  match xs { [] => rest, [a, ..r] => [a.av, ..values(r, rest)] }
+
+-- Follow filled holes at the head.
+fn force(v: Val) -> Val = match v {
+  VT(t) => force(now(t))
+  VF(env, Lam(b, a, c)) => VLam(b, later(env, a), CT(env, c))
+  VN(HM(m), sp) => match m.sol { Some(s) => { followed += 1; force(vapps(s, sp)) }, None => v }
+  _ => v
+}
+-- what comes out of `force` is never a VF
+fn shut() -> a = fail("a function that has not been opened")
+-- how often a filled hole was followed: what was found that way may have to be forgotten again
+var followed = 0
+
+-- The checking kernel computes with recursors only. Everybody else may use the lines of a
+-- definition directly, which is quicker and keeps names readable. (The two agree; if they did
+-- not, the kernel would refuse the proof.)
+var by_lines = true
+
+type Hit = Hit(List<Val>) | Miss | Stuck
+fn match_pt(p: Pt, v: Val, got: List<Val>) -> Hit = match p {
+  PtV => Hit([v, ..got])
+  PtC(c, ps) => match whnf(v) {
+    VN(HC(d), sp) => match d.ck {
+      KCon(i, _) =>
+        if same(c, d) then match_pts(ps, List.drop(List.rev(sp), i.np), got) else Miss
+      _ => Stuck
+    }
+    _ => Stuck
+  }
+}
+fn match_pts(ps: List<Pt>, vs: List<Arg>, got: List<Val>) -> Hit = match (ps, vs) {
+  ([], _) => Hit(got)
+  ([p, ..pr], [a, ..ar]) =>
+    match match_pt(p, a.av, got) { Hit(g) => match_pts(pr, ar, g), h => h }
+  _ => Stuck
+}
+fn by_line(eqs: List<Eqn>, args: List<Arg>) -> Option<Val> = match eqs {
+  [] => None
+  [e, ..r] => match match_pts(e.ep, args, []) {
+    Hit(g) => Some(eval(g, e.er)), Miss => by_line(r, args), Stuck => None
+  }
+}
+fn split_at(xs: List<a>, n: Int) -> (List<a>, List<a>) = (List.take(xs, n), List.drop(xs, n))
+
+-- One step at the head: unfold a definition or let a recursor meet a constructor. None if
+-- nothing can happen there.
+fn step(v: Val) -> Option<Val> = match v {
+  VT(t) => Some(now(t))
+  VN(HM(m), sp) =>
+    match m.sol { Some(s) => { followed += 1; Some(vapps(s, sp)) }, None => None }
+  VN(HC(c), sp) => match c.ck {
+    KDef => if by_lines && !List.is_empty(c.eqs) {
+      let k = List.len(sp)
+      if k < c.narg { return None }
+      let (more, own) = split_at(sp, k - c.narg); tick()
+      match by_line(c.eqs, List.rev(own)) { Some(r) => Some(vapps(r, more)), None => None }
+    }
+      else { match body_of(c) { Some(b) => { tick(); Some(vapps(b, sp)) }, None => None } }
+    KThm => if by_lines then None
+      else match body_of(c) { Some(b) => Some(vapps(b, sp)), None => None }
+    KRec(i) => recurse(c, i, sp)
+    _ => None
+  }
+  _ => None
+}
+-- arguments of a recursor: parameters, motive, one minor per constructor, indices, the thing
+-- itself
+fn recurse(c: Const, i: Ind, sp: List<Arg>) -> Option<Val> {
+  let nc = List.len(i.cons); let need = i.np + 1 + nc + i.ni + 1; let k = List.len(sp)
+  if k < need { return None }
+  let own = List.drop(sp, k - need)
+  match whnf((List.head(own)).av) {
+    VN(HC(d), dsp) => match d.ck {
+      KCon(_, j) => {
+        tick(); let front = List.drop(own, i.ni + 1); let more = List.take(sp, k - need)
+        match i.back {
+          -- the minor gets the fields, and what the recursor makes of the recursive ones. This
+          -- is what the rule says; nothing has to be looked up for it
+          Some(rows) => {
+            let row = List.nth(rows, j); let h = match con(c) { VN(h, _) => h, _ => HC(c) }
+            Some(feed(
+              (List.nth(front, nc - 1 - j)).av,
+              fields_of(row, dsp, again(h, front, row, dsp, List.rev(more)))
+            ))
+          }
+          None => {
+            let fields = List.take(dsp, List.len(dsp) - i.np)
+            let body = List.nth(bodies_of(i), j)
+            Some(vapps(eval(values(fields, values(front, [])), body), more))
+          }
+        }
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+-- xs are the arguments of a constructor, the last one first, and so is `row`, which has an
+-- entry for every field. What is given back has the first one first, and `rest` behind it
+fn fields_of(row: List<Bool>, xs: List<Arg>, rest: List<Arg>) -> List<Arg> = match row {
+  [] => rest
+  [_, ..q] => {
+    let x = List.head(xs); let y = if x.ai then Arg { av: x.av, ai: false } else x
+    fields_of(q, List.tail(xs), [y, ..rest])
+  }
+}
+fn again(
+  h: Head, front: List<Arg>, row: List<Bool>, xs: List<Arg>, rest: List<Arg>
+) -> List<Arg> =
+  match row {
+    [] => rest
+    [true, ..q] => {
+      let x = VN(h, [Arg { av: (List.head(xs)).av, ai: false }, ..front])
+      again(h, front, q, List.tail(xs), [Arg { av: x, ai: false }, ..rest])
+    }
+    [_, ..q] => again(h, front, q, List.tail(xs), rest)
+  }
+-- Reduce until the head cannot move. A definition whose unfolding only uncovers a stuck
+-- recursor is left as it is.
+fn whnf(v0: Val) -> Val {
+  match v0 { VT(t) => { -- a shared value is reduced once
+    if !by_lines { let w = whnf(now(t)); t.lval_ = w; return w }
+    match t.lw { Some(w) => return w, None => () }
+    let f = followed; let w = whnf(now(t))
+    if f == followed && for_good(w) { t.lw = Some(w) }
+    return w
+  }, _ => () }
+  -- of all the definitions on the way only the last one can be given back, so only that one is
+  -- kept in mind: what has been computed may be long
+  var v = force(v0); var named = None
+  loop {
+    match step(v) {
+      None => return if stuck_rec(v) then or_else(named, v) else v
+      Some(w) => {
+        if is_def(v) { named = Some(v) }
+        match w {
+          VT(_) => { -- a shared value: it shall know what has become of it
+            let r = whnf(w); return if stuck_rec(r) then or_else(named, r) else r
+          }
+          _ => { v = force(w) }
+        }
+      }
+    }
+  }
+}
+-- its head will never change, whatever holes are filled later
+fn for_good(v: Val) -> Bool = match v {
+  VN(HC(c), _) => (match c.ck { KDef => false, KThm => false, KRec(_) => false, _ => true })
+  VN(_, _) => false
+  VT(_) => false
+  _ => true
+}
+fn stuck_rec(v: Val) -> Bool =
+  match v { VN(HC(c), _) => match c.ck { KRec(_) => true, _ => false }, _ => false }
+fn is_def(v: Val) -> Bool =
+  match v { VN(HC(c), _) => match c.ck { KDef => true, _ => false }, _ => false }
+-- the same, but a stuck recursor is shown
+fn whnf_bare(v0: Val) -> Val {
+  let v = if by_lines then force(v0) else whnf(v0)
+  match step(v) { None => v, Some(w) => whnf_bare(w) }
+}
+
+-- ------------------------------------------------------------------ back to terms
+fn head_tm(l: Int, h: Head) -> Tm =
+  match h { HV(i) => V(l - 1 - i), HC(c) => C(c), HM(m) => M(m) }
+fn quote(l: Int, v0: Val) -> Tm = match force(v0) {
+  VT(t) => quote(l, now(t))
+  VU(n) => U(n)
+  VPi(b, a, c) => Pi(b, quote(l, a), quote(l + 1, inst(c, var_(l))))
+  VLam(b, a, c) => Lam(b, quote(l, a), quote(l + 1, inst(c, var_(l))))
+  VF(_, _) => shut()
+  VN(h, sp) => List.foldr(sp, head_tm(l, h), fn(a, f) App(f, quote(l, a.av), a.ai))
+}
+-- everything computed that can be computed
+fn normal(l: Int, v0: Val) -> Tm = match whnf(v0) {
+  VT(t) => normal(l, now(t))
+  VU(n) => U(n)
+  VPi(b, a, c) => Pi(b, normal(l, a), normal(l + 1, inst(c, var_(l))))
+  VLam(b, a, c) => Lam(b, normal(l, a), normal(l + 1, inst(c, var_(l))))
+  VF(_, _) => shut()
+  VN(h, sp) => List.foldr(sp, head_tm(l, h), fn(a, f) App(f, normal(l, a.av), a.ai))
+}
+
+-- ------------------------------------------------------------------ sameness
+-- Two values are the same if they look the same or compute to things that do. `solve` is what
+-- to do when a hole is met; the kernel, which knows no holes, passes a function that always
+-- refuses.
+type Same = fn(Int, Meta, List<Arg>, Val) -> Bool
+fn no_holes(l: Int, m: Meta, sp: List<Arg>, v: Val) -> Bool = false
+
+fn conv(sv: Same, l: Int, a0: Val, b0: Val) -> Bool {
+  if same(a0, b0) { return true }
+  let a = force(a0); let b = force(b0)
+  match (a, b) {
+    (VN(HM(m), sp), VN(HM(k), tp)) if same(m, k) => conv_args(sv, l, sp, tp)
+    (VN(HM(m), sp), _) => sv(l, m, sp, b)
+    (_, VN(HM(m), sp)) => sv(l, m, sp, a)
+    (VU(i), VU(j)) => i == j
+    (VPi(_, s, c), VPi(_, t, d)) => {
+      let x = var_(l); conv(sv, l, s, t) && conv(sv, l + 1, inst(c, x), inst(d, x))
+    }
+    (VLam(_, _, c), VLam(_, _, d)) => {
+      let x = var_(l); conv(sv, l + 1, inst(c, x), inst(d, x))
+    }
+    (VLam(_, _, c), VN(_, _)) => {
+      let x = var_(l); conv(sv, l + 1, inst(c, x), vapp(b, x, false))
+    }
+    (VN(_, _), VLam(_, _, d)) => {
+      let x = var_(l); conv(sv, l + 1, vapp(a, x, false), inst(d, x))
+    }
+    (VN(HV(i), sp), VN(HV(j), tp)) => i == j && conv_args(sv, l, sp, tp)
+    (VN(HC(c), sp), VN(HC(d), tp)) if same(c, d) => if rigid(c) then conv_args(sv, l, sp, tp)
+      else conv_args_try(sv, l, sp, tp) || conv_step(sv, l, a0, b0, a, b)
+    _ => conv_step(sv, l, a0, b0, a, b)
+  }
+}
+fn rigid(c: Const) -> Bool =
+  match c.ck { KDef => false, KThm => by_lines, KRec(_) => false, _ => true }
+-- comparing arguments may fill holes even when it fails in the end; `undo` takes those back
+var trail: List<Meta> = []
+fn conv_args_try(sv: Same, l: Int, sp: List<Arg>, tp: List<Arg>) -> Bool {
+  let mark = trail; if conv_args(sv, l, sp, tp) then true else { undo(mark); false }
+}
+fn undo(mark: List<Meta>) {
+  while !same(trail, mark) {
+    match trail { [m, ..r] => { m.sol = None; trail = r }, [] => return () }
+  }
+}
+fn conv_args(sv: Same, l: Int, sp: List<Arg>, tp: List<Arg>) -> Bool = match (sp, tp) {
+  ([], []) => true
+  ([a, ..r], [b, ..q]) => conv_args(sv, l, r, q) && conv(sv, l, a.av, b.av)
+  _ => false
+}
+-- While a rewriting rule is matched, things are compared as they are written, without
+-- computing.
+var as_written = false
+fn conv_step(sv: Same, l: Int, a0: Val, b0: Val, a: Val, b: Val) -> Bool {
+  -- a0, b0 as they are shared; a, b what they looked like before
+  if as_written { return false }
+  let x = if by_lines then whnf(a0) else whnf_bare(a0)
+  let y = if by_lines then whnf(b0) else whnf_bare(b0)
+  if same(x, a) && same(y, b) { return false }
+  match (x, y) { -- both are as far reduced as they go
+    (VN(HC(c), sp), VN(HC(d), tp)) => same(c, d) && conv_args(sv, l, sp, tp)
+    (VN(HC(_), _), VN(HV(_), _)) => false
+    (VN(HV(_), _), VN(HC(_), _)) => false
+    _ => conv(sv, l, x, y)
+  }
+}
+
+-- ------------------------------------------------------------------ small tools for terms
+fn map_tm(t: Tm, d: Int, f: fn(Tm, Int) -> Option<Tm>) -> Tm = match f(t, d) {
+  Some(r) => r
+  None => match t {
+    Pi(b, a, c) => Pi(b, map_tm(a, d, f), map_tm(c, d + 1, f))
+    Lam(b, a, c) => Lam(b, map_tm(a, d, f), map_tm(c, d + 1, f))
+    App(g, a, i) => App(map_tm(g, d, f), map_tm(a, d, f), i)
+    Let(b, x, a, c) => Let(b, map_tm(x, d, f), map_tm(a, d, f), map_tm(c, d + 1, f))
+    _ => t
+  }
+}
+-- a has no loose variables
+fn open(body: Tm, a: Tm) -> Tm =
+  map_tm(body, 0, fn(t, d) match t { V(i) if i == d => Some(a), _ => None })
+fn close(t: Tm, x: Int) -> Tm =
+  map_tm(t, 0, fn(t, d) match t { F(y) if x == y => Some(V(d)), _ => None })
+fn occurs(t: Tm, p: fn(Tm, Int) -> Bool) -> Bool {
+  var hit = false
+  map_tm(t, 0, fn(x, d) { if !hit && p(x, d) { hit = true }; if hit then Some(x) else None })
+  hit
+}
+fn uses_var(t: Tm, i: Int) -> Bool =
+  occurs(t, fn(x, d) match x { V(j) => j == i + d, _ => false })
+fn apps(f: Tm, xs: List<(Tm, Bool)>) -> Tm =
+  List.fold(xs, f, fn(g, p) { let (a, i) = p; App(g, a, i) })
+fn unapp(t: Tm) -> (Tm, List<(Tm, Bool)>) {
+  var h = t; var xs = []
+  loop { match h { App(f, a, i) => { h = f; xs = [(a, i), ..xs] }, _ => return (h, xs) } }
+}

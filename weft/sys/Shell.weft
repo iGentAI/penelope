@@ -1,0 +1,546 @@
+-- The shell: places to be, ways to get there, and the frame around them.
+import Ui (Ui, px)
+
+-- A place draws itself into a rectangle and reacts to the current event.
+type Place = { title: String, view: fn(Ui, Float, Float, Float, Float) -> () }
+type Entry = { page: String, level: Int, label: String }
+
+let u = Ui.new()
+let pages: Dict.Dict<Doc.Doc> = Dict.new()          -- parsed on first use
+let texts: Dict.Dict<String> = Dict.new()
+var contents: List<Entry> = []
+let worlds: Dict.Dict<fn() -> Place> = Dict.new()    -- full-screen places by name
+let open_places: Dict.Dict<Place> = Dict.new()
+var at_ = "home"
+var back: List<String> = []
+var ahead: List<String> = []
+var frame_no = 0
+-- What has happened here: the kinds of the last 1024 events, and in the last place how many
+-- there have been. This is what the band on the first page is woven of.
+let kinds: Array<Int> = {
+  let a = Arr.raw(1025, 0); Boot.kept("Shell.kinds", @typeof(a), a)
+}
+fn woven() -> Int = kinds[1024]
+fn lived(i: Int) -> Int = kinds[i & 1023]
+-- And the whole visit, as threads: what happened, in which place (their names and titles are in
+-- `spots`), how many times in a row, and how many things had happened before. What goes on
+-- quickly, as a hand that moves, lies in one thread for a while.
+let web: Vec.Vec<Int> = { let v = Vec.new(); Boot.kept("Shell.web", @typeof(v), v) }
+let spots: Vec.Vec<(String, String)> = {
+  let v = Vec.new(); Boot.kept("Shell.spots", @typeof(v), v)
+}
+fn spin(kind: Int, title: String) {
+  var p = Vec.size(spots) - 1
+  while p >= 0 && fst(Vec.get(spots, p)) != at_ { p -= 1 }
+  if p < 0 { p = Vec.size(spots); Vec.push(spots, (at_, if title == "" then at_ else title)) }
+  let n = Vec.size(web)
+  if n > 0 {
+    let t = Vec.get(web, n - 1)
+    let much = match kind { 18 => 6, 22 => 12, 21 => 2, 20 => 9, _ => 1 }
+    if t & 0xFFFFFF == (kind | (p << 8)) && (t >> 24) & 255 < much {
+      Vec.set(web, n - 1, t + (1 << 24)); return ()
+    }
+  }
+  Vec.push(web, kind | (p << 8) | (1 << 24) | ((woven() - 1) << 32))
+}
+var menu = false
+-- whoever has this focus gets every key, also those that mean something to the shell
+var holds = 0
+
+-- pages of other kinds: "warp/law" goes to whoever reads warp
+let readers: Dict.Dict<fn(String, String) -> ()> = Dict.new()
+var warp_cell: fn(Doc.Cell) -> () = fn(c) { c.out = "there is no Warp here" }
+fn add_page(name: String, text: String) {
+  let i = Str.index(name, '/', 0)
+  if i > 0 {
+    match Dict.get(readers, Str.sub(name, 0, i)) {
+      Some(f) => f(Str.from(name, i + 1), text), None => fail("nobody reads " ++ name)
+    }
+    return ()
+  }
+  Dict.put(texts, name, text)
+  if name == "contents" { read_contents(text) } else { forget(name) }
+}
+fn forget(name: String) {
+  let keep = List.filter(Dict.keys(open_places), fn(k) k != name)
+  let ps = List.map(keep, fn(k) (k, unwrap(Dict.get(open_places, k), k))); clear(open_places)
+  for (k, p) in ps { Dict.put(open_places, k, p) }
+}
+fn clear(d: Dict.Dict<a>) {
+  let e: Dict.Dict<a> = Dict.new(); d.n = 0; d.idx = e.idx; d.keys = e.keys; d.vals = e.vals
+}
+-- lines "  page  Label"; indentation gives the level
+fn read_contents(s: String) {
+  contents = List.filter_map(Str.lines(s), fn(l) {
+    if Str.trim(l) == "" { return None }
+    let ind = Edit.indent_of(l) / 2; let t = Str.trim(l); let i = Str.index(t, ' ', 0)
+    if i < 0 then None
+    else Some(Entry { page: Str.sub(t, 0, i), level: ind, label: Str.trim(Str.from(t, i)) })
+  })
+}
+fn register(name: String, make: fn() -> Place) { Dict.put(worlds, name, make) }
+
+-- ------------------------------------------------------------------ pages
+type PageState = { doc: Doc.Doc, sc: Ui.Scroll, mut laid: Option<Doc.Laid>, mut want: String }
+fn page_place(name: String) -> Place {
+  let st = PageState {
+    doc: Doc.parse(or_else(
+      Dict.get(texts, name),
+      "# Not written yet\n\nThere is no page called "
+        ++ name ++ ". You can [write it](own:" ++ name ++ ")."
+    )),
+    sc: Ui.new_scroll(), laid: None, want: ""
+  }
+  Dict.put(anchors, name, st)
+  Place { title: st.doc.title, view: fn(u, x, y, w, h) page_view(u, st, name, x, y, w, h) }
+}
+let anchors: Dict.Dict<PageState> = Dict.new()
+fn page_view(u: Ui, st: PageState, name: String, x: Float, y: Float, w: Float, h: Float) {
+  let pad = px(u, if w < px(u, 520.0) then 20.0 else 34.0); let notes = w > px(u, 940.0)
+  let gap = px(u, 44.0)
+  let nw = if notes then fmin(px(u, 230.0), w - px(u, 700.0) - pad) else 0.0
+  let col = fmin(px(u, 680.0), w - 2.0 * pad - (if notes then nw + gap else 0.0))
+  let total = col + (if notes then nw + gap else 0.0)
+  let cx = Math.near(x + (w - total) * 0.5)
+  let laid = match st.laid {
+    Some(l) if l.width == col && l.k == u.k => l
+    _ => { let l = Doc.layout(u, st.doc, col, col + gap, nw); st.laid = Some(l); l }
+  }
+  if st.want != "" {
+    for (_, id, _, hy) in laid.heads {
+      if id == st.want {
+        st.sc.goal = fmax(0.0, hy - px(u, 10.0)); st.sc.pos = st.sc.goal
+        st.sc.size = laid.height + px(u, 240.0)
+      }
+    }
+    st.want = ""
+  }
+  Ui.scrolled(u, st.sc, Ui.ident(name), x, y, w, h, fn(top) {
+    let t0 = top + px(u, 40.0)
+    if Doc.draw(u, laid, cx, t0, go, run_cell) { st.laid = None; u.again = true }
+    let endy = t0 + laid.height + px(u, 20.0); footer(u, name, cx, endy, col)
+    laid.height + px(u, 240.0)
+  })
+  -- keys that scroll
+  if u.kind == 17 && !u.used && u.focus == 0 {
+    let step = if u.key == Ui.kDown then px(u, 60.0)
+      else if u.key == Ui.kUp then -px(u, 60.0)
+      else if u.key == Ui.kPgDn || u.text == " " then h * 0.85
+      else if u.key == Ui.kPgUp then -h * 0.85
+      else if u.key == Ui.kEnd then 1.0e9
+      else if u.key == Ui.kHome then -1.0e9
+      else 0.0
+    if step != 0.0 { st.sc.goal = st.sc.goal + step; u.anim = true; u.used = true }
+  }
+}
+fn neighbours(name: String) -> (Option<Entry>, Option<Entry>) {
+  let es = List.filter(contents, fn(e) e.page != "-"); var prev = None; var last = None
+  var found = false
+  for e in es {
+    if found { return (prev, Some(e)) }
+    if e.page == name { found = true; prev = last } else { last = Some(e) }
+  }
+  (prev, None)
+}
+fn footer(u: Ui, name: String, x: Float, y: Float, w: Float) {
+  let (p, n) = neighbours(name)
+  if is_some(p) || is_some(n) { Ui.hline(u, x, y, w, u.t.line) }
+  match p {
+    Some(e) => {
+      Ui.label(u, Font.text, 13.0, x, y + px(u, 28.0), "Before", u.t.faint)
+      if Ui.link(u, Font.text, 18.0, x, y + px(u, 52.0), e.label, u.t.ink) { go(e.page) }
+    }
+    None => ()
+  }
+  match n {
+    Some(e) => {
+      let lw = Ui.measure(u, Font.text, 18.0, e.label)
+      Font.right(u.s, Font.text, 13.0 * u.k, x + w, y + px(u, 28.0), "Next", u.t.faint)
+      if Ui.link(
+        u, Font.text, 18.0, x + w - lw, y + px(u, 52.0), e.label, u.t.ink
+      ) { go(e.page) }
+    }
+    None => ()
+  }
+  if Dict.has(texts, name) && Dict.has(worlds, "own") {
+    let s = "Change this page"
+    if Ui.link(
+      u, Font.text, 13.0, x + (w - Ui.measure(u, Font.text, 13.0, s)) * 0.5, y + px(u, 92.0), s,
+      u.t.faint
+    ) { go("own:" ++ name) }
+  }
+}
+-- to be done when the current event is over, by whoever changes the ground it stands on
+var after: Option<fn() -> ()> = None
+-- what a place other than a page does with "#there"
+var landing: fn(String, String) -> () = fn(p, l) ()
+-- a new shell begins where the old one was
+fn take_over(at: String, night: Bool) {
+  at_ = at; u.t = if night then Ui.dark else Ui.day; clear(open_places)
+}
+fn run_cell(c: Doc.Cell) {
+  if c.ed.warp { let f = warp_cell; f(c) }
+  else {
+    let (ok, s) = Repl.run(Edit.text(c.ed)); c.bad = !ok; c.pic = Repl.picture
+    c.out = if s == "" then (if is_some(c.pic) then "" else "✓") else s
+  }
+  Out.tell(if c.out == "" then "done" else c.out)
+}
+
+-- ------------------------------------------------------------------ going places
+-- targets: "page", "page#section", "world:Name", "src:Module.name", "lens:law"
+let visited: Dict.Dict<Float> = Dict.new()        -- when a place was last left
+fn go(target: String) {
+  if Str.starts(target, "lens:") { Out.lens(Str.from(target, 5)); return () }
+  if Str.starts(target, "#") { jump(at_, Str.from(target, 1)); return () }
+  let i = Str.index(target, '#', 0); let base = if i < 0 then target else Str.sub(target, 0, i)
+  Dict.put(visited, at_, u.time)
+  if base != at_ { back = [at_, ..back]; ahead = []; at_ = base }
+  u.focus = 0; u.tab = 0; menu = false; ignore(place(base)); u.again = true
+  if i >= 0 {
+    let l = Str.from(target, i + 1)
+    if Str.index(base, ':', 0) >= 0 { let f = landing; f(base, l) } else { jump(base, l) }
+  }
+}
+fn jump(page: String, id: String) {
+  match Dict.get(anchors, page) { Some(st) => { st.want = id; u.again = true }, None => () }
+}
+fn go_back() {
+  Dict.put(visited, at_, u.time)
+  match back {
+    [p, ..r] => { ahead = [at_, ..ahead]; back = r; at_ = p; u.again = true; u.focus = 0 }
+    [] => ()
+  }
+}
+fn go_ahead() {
+  match ahead {
+    [p, ..r] => { back = [at_, ..back]; ahead = r; at_ = p; u.again = true; u.focus = 0 }
+    [] => ()
+  }
+}
+fn place(name: String) -> Place = match Dict.get(open_places, name) {
+  Some(p) => p
+  None => {
+    let i = Str.index(name, ':', 0)
+    let p = if i < 0 { page_place(name) } else {
+      let kind = Str.sub(name, 0, i); let rest = Str.from(name, i + 1)
+      match Dict.get(worlds, if kind == "world" then rest else kind) {
+        Some(f) => { arg = rest; f() }, None => page_place(name)
+      }
+    }
+    Dict.put(open_places, name, p); p
+  }
+}
+var arg = "" -- what follows the colon, for places that take one
+
+-- ------------------------------------------------------------------ the frame
+let bar_h = 46.0
+fn bar(u: Ui, title: String) {
+  let h = px(u, bar_h); let b = px(u, 29.0); let tight = u.w < px(u, 640.0)
+  Ui.fill(u, 0.0, 0.0, u.w, h, u.t.paper); Ui.hline(u, 0.0, h - 1.0, u.w, u.t.line)
+  var x = px(u, 20.0)
+  if Ui.link(u, Font.light, 20.0, x, b, "Penelope", u.t.ink) { go("home") }
+  x = x + Ui.measure(u, Font.light, 20.0, "Penelope") + px(u, 22.0)
+  fn arrow(s, name, on) -> Bool {
+    let c = if on then u.t.soft else u.t.line; Ui.label(u, Font.text, 17.0, x, b, s, c)
+    u.name = name; let hit = Ui.click(u, Ui.ident(s), x - px(u, 4.0), 0.0, px(u, 24.0), h)
+    x = x + px(u, 24.0); hit && on
+  }
+  if arrow("←", "back", !List.is_empty(back)) { go_back() }
+  if arrow("→", "forward", !List.is_empty(ahead)) { go_ahead() }
+  x = x + px(u, 14.0)
+  var rx = u.w - px(u, 20.0)
+  fn item(s, target) {
+    let w = Ui.measure(u, Font.text, 14.5, s); rx = rx - w
+    let on = at_ == target || (
+      Str.starts(target, "src:") && Str.starts(at_, "src:")
+    ) || (Str.starts(target, "warp:") && Str.starts(at_, "warp:"))
+    if Ui.link(u, Font.text, 14.5, rx, b, s, if on then u.t.madder else u.t.ink) { go(target) }
+    rx = rx - px(u, 22.0)
+  }
+  let sw = px(u, 16.0); rx = rx - sw
+  if tight { -- where there is no room for the links they are found behind three lines
+    let c = if menu then u.t.madder else u.t.ink
+    for i in 0..3 {
+      Ui.fill(u, rx, h * 0.5 + px(u, float(i - 1) * 5.0) - px(u, 0.8), sw, px(u, 1.7), c)
+    }
+    u.name = "menu"
+    if Ui.click(u, 77779, rx - px(u, 8.0), 0.0, sw + px(u, 28.0), h) {
+      menu = !menu; menu_sc.pos = 0.0; menu_sc.goal = 0.0; u.again = true
+    }
+    rx = rx - px(u, 24.0) - sw
+  }
+  Gfx.disc(u.s, rx + sw * 0.5, h * 0.5, sw * 0.42, u.t.ink, 256)
+  Gfx.disc(
+    u.s, rx + sw * 0.5 + (if u.t.night then sw * 0.16 else 0.0),
+    h * 0.5 - (if u.t.night then sw * 0.1 else 0.0), sw * (if u.t.night then 0.36 else 0.2),
+    u.t.paper, 256
+  )
+  u.name = if u.t.night then "day" else "night"
+  if Ui.click(u, 77777, rx - px(u, 6.0), 0.0, sw + px(u, 12.0), h) {
+    u.t = if u.t.night then Ui.day else Ui.dark; u.again = true
+  }
+  -- a glass, for finding things
+  rx = rx - px(u, 22.0) - sw
+  let gc =
+    if at_ == "world:Find" || Ui.over(u, rx - px(u, 6.0), 0.0, sw + px(u, 12.0), h) then
+      u.t.madder
+    else u.t.ink
+  Gfx.ring(u.s, rx + sw * 0.42, h * 0.5 - sw * 0.08, sw * 0.31, fmax(1.2, px(u, 1.6)), gc, 256)
+  Gfx.line(
+    u.s, rx + sw * 0.66, h * 0.5 + sw * 0.16, rx + sw * 0.95, h * 0.5 + sw * 0.45, px(u, 2.0),
+    gc, 256
+  )
+  u.name = "find"
+  if Ui.click(u, 77778, rx - px(u, 6.0), 0.0, sw + px(u, 12.0), h) { go("world:Find") }
+  rx = rx - px(u, 22.0)
+  if !tight { for (s, t) in links { item(s, t) } }
+  if at_ != "home" && !menu && x + Ui.measure(u, Font.text, 14.5, title) < rx {
+    Ui.label(u, Font.text, 14.5, x, b, title, u.t.soft); ()
+  }
+}
+let links = [
+  ("Worlds", "worlds"), ("Proofs", "warp:law"), ("Workshop", "src:Ui"),
+  ("Book", "home#the-book")
+]
+let menu_sc = Ui.new_scroll()
+fn menu_view(u: Ui, x: Float, y: Float, w: Float, h: Float) {
+  -- all there is, one below the other, for thumbs
+  Ui.scrolled(u, menu_sc, 77780, x, y, w, h, fn(top) {
+    var cy = top + px(u, 12.0); let rh = px(u, 42.0)
+    fn row(s: String, to: String, f: Font.Face) {
+      let on = to == at_
+      if Ui.over(u, x, cy, w, rh) { Ui.fill(u, x, cy, w, rh, u.t.panel) }
+      Ui.label(
+        u, f, 18.0, x + px(u, 22.0), cy + px(u, 27.0), s, if on then u.t.madder else u.t.ink
+      )
+      u.name = s
+      if Ui.click(u, Ui.ident(to) + 9, x, cy, w, rh) { menu = false; go(to) }
+      cy = cy + rh
+    }
+    for (s, t) in List.rev(List.filter(links, fn(l) fst(l) != "Book")) { row(s, t, Font.bold) }
+    cy = cy + px(u, 8.0); Ui.hline(u, x + px(u, 22.0), cy, w - px(u, 44.0), u.t.line)
+    cy = cy + px(u, 8.0)
+    for e in contents {
+      if e.page != "-" && e.page != "worlds" { row(e.label, e.page, Font.text) }
+    }
+    cy - top + px(u, 40.0)
+  })
+}
+
+-- --------------------------------------------------------- without a pointer, and without eyes
+-- Tab goes from one thing that can be pressed to the next. A link of several words is one
+-- thing. What is not on the screen is not drawn and so not known; therefore a text is moved on,
+-- as long as there is more of it, until something new appears. Into another text one comes from
+-- above, or, going back, from below.
+fn step_tab(back: Bool) {
+  var from = u.tab; var text = None; var id = 0; var tries = 0
+  -- it begins with what is to be seen
+  match current(from) {
+    Some((i, j)) => { text = (Vec.get(u.stops, i)).within }
+    None => {
+      let n = Vec.size(u.stops)
+      if n > 0 { id = (Vec.get(u.stops, if back then n - 1 else 0)).id }
+    }
+  }
+  while id == 0 && tries < 80 {
+    tries += 1; let n = Vec.size(u.stops)
+    if n == 0 { return () }
+    let k = match current(from) {
+      Some((i, j)) => if back then i - 1 else j + 1, None => edge(text, back)
+    }
+    if k >= 0 && k < n && same_text((Vec.get(u.stops, k)).within, text) {
+      id = (Vec.get(u.stops, k)).id
+    }
+    else if turn_page(text, if back then -0.7 else 0.7) { draw() }
+    else { -- there is no more of this text: on to what else there is
+      let q = if k >= 0 && k < n then k else if back then n - 1 else 0
+      let t = (Vec.get(u.stops, q)).within
+      if turn_page(t, if back then 1.0e6 else -1.0e6) { from = 0; text = t; draw() }
+      else { id = (Vec.get(u.stops, q)).id }
+    }
+  }
+  if id == 0 { return () }; u.tab = id; u.seek = id; u.again = true
+  match current(id) {
+    Some((i, j)) =>
+      Out.tell(Str.join(List.map(List.range(i, j + 1), fn(k) (Vec.get(u.stops, k)).name), " "))
+    None => ()
+  }
+}
+-- from where to where in the row of things
+fn current(id: Int) -> Option<(Int, Int)> {
+  var i = -1; var j = -1
+  for k in 0..Vec.size(u.stops) {
+    if (Vec.get(u.stops, k)).id == id { if i < 0 { i = k; j = k } else if j == k - 1 { j = k } }
+  }
+  if i < 0 then None else Some((i, j))
+}
+fn same_text(a: Option<Ui.Region>, b: Option<Ui.Region>) -> Bool = match (a, b) {
+  (Some(p), Some(q)) => Mem.addr(p.sc) == Mem.addr(q.sc), (None, None) => true, _ => false
+}
+-- the first, or the last, thing of a text that is to be seen
+fn edge(t: Option<Ui.Region>, back: Bool) -> Int {
+  var r = -1
+  for k in 0..Vec.size(u.stops) {
+    if same_text((Vec.get(u.stops, k)).within, t) && (r < 0 || back) { r = k }
+  }
+  r
+}
+fn turn_page(t: Option<Ui.Region>, by: Float) -> Bool = match t {
+  -- so many windows further; false if it was at its end already
+  None => false
+  Some(r) => {
+    let to_ = fclamp(r.sc.pos + by * r.h, 0.0, fmax(0.0, r.sc.size - r.h))
+    if fabs(to_ - r.sc.pos) < 1.0 { return false }
+    r.sc.pos = to_; r.sc.goal = to_; true
+  }
+}
+fn ring() { -- a frame around it, one on every line
+  if u.tab == 0 { return () }; var x0 = 0.0; var x1 = -1.0; var y0 = 0.0; var h = 0.0
+  fn put() {
+    if x1 > x0 {
+      for d in [2.0, 3.0] {
+        Ui.rounded_frame(
+          u, x0 - px(u, d), y0 - px(u, d), x1 - x0 + px(u, 2.0 * d), h + px(u, 2.0 * d),
+          px(u, 4.0), u.t.madder
+        )
+      }
+    }
+  }
+  for k in 0..Vec.size(u.stops) {
+    let s = Vec.get(u.stops, k)
+    if s.id == u.tab {
+      if x1 > x0 && fabs(s.y - y0) < 1.0 && s.x >= x0 { x1 = s.x + s.w }
+      else { put(); x0 = s.x; x1 = s.x + s.w; y0 = s.y; h = s.h }
+    }
+  }
+  put()
+}
+-- what stands here, said to the world outside whenever one has come to another place
+var told = ""
+-- a sentence about a place that is not a page
+var describe: fn(String) -> String = fn(p) ""
+fn speak() {
+  told = at_
+  Out.words(Str.concat([at_, "\n", match Dict.get(anchors, at_) {
+    Some(st) if Str.index(at_, ':', 0) < 0 => Doc.spoken(st.doc)
+    _ => { let f = describe; Str.concat(["1", (place(at_)).title, "\np", f(at_), "\n"]) }
+  }]))
+}
+
+fn draw() {
+  let s = u.s; s.cx0 = 0; s.cy0 = 0; s.cx1 = s.w; s.cy1 = s.h
+  u.overlay = None; u.base = 0.0; u.within = None; Vec.clear(u.stops)
+  let p = place(at_); let h = px(u, bar_h)
+  Ui.fill(u, 0.0, h, u.w, u.h - h, u.t.paper); if menu && u.w >= px(u, 640.0) { menu = false }
+  match attempt(fn() {
+    let f = if menu then menu_view else p.view
+    Ui.clip(u, 0.0, h, u.w, u.h - h, fn() f(u, 0.0, h, u.w, u.h - h))
+  }) {
+    Ok(_) => ()
+    Err(e) => {
+      s.cx0 = 0; s.cy0 = 0; s.cx1 = s.w; s.cy1 = s.h
+      Ui.label(
+        u, Font.mono, 14.0, px(u, 30.0), h + px(u, 40.0), "This place failed: " ++ e, u.t.madder
+      )
+      ()
+    }
+  }
+  bar(u, p.title); ring()
+  match u.overlay {
+    Some(f) => { s.cx0 = 0; s.cy0 = 0; s.cx1 = s.w; s.cy1 = s.h; f() }, None => ()
+  }
+}
+fn text_in() -> String = Boot.inbox(0, Mem.peek(0x148))
+fn arg_n(i: Int) -> Int = Mem.peek(0x108 + 8 * i)
+
+fn handle(kind: Int) {
+  u.kind = kind; u.pressed = false; u.released = false; u.wheel = 0.0; u.key = 0; u.text = ""
+  u.dt = 0.0; u.used = false; u.anim = false; u.cursor = 0; u.again = false
+  -- first of all: a link from outside may already ask for something
+  if kind != 30 { Out.begin() }
+  match kind {
+    16 => {
+      u.s = Gfx.screen(); u.w = float(u.s.w); u.h = float(u.s.h)
+      u.k = float(Mem.peek(0x210)) / 256.0
+    }
+    17 => { u.key = arg_n(0); u.mods = arg_n(1); u.text = text_in() }
+    18 => { u.mx = float(arg_n(0)); u.my = float(arg_n(1)) }
+    19 => {
+      u.mx = float(arg_n(0)); u.my = float(arg_n(1)); u.button = arg_n(2); u.mods = arg_n(3)
+      u.clicks = arg_n(4); u.down = true; u.pressed = true
+    }
+    20 => { u.mx = float(arg_n(0)); u.my = float(arg_n(1)); u.down = false; u.released = true }
+    21 => {
+      u.mx = float(arg_n(0)); u.my = float(arg_n(1)); u.wheel = float(arg_n(2))
+      u.mods = arg_n(3)
+    }
+    22 => {
+      u.dt = fmin(0.1, float(arg_n(0)) * 1.0e-6); u.time = u.time + u.dt; u.now = arg_n(1)
+      u.cost = float(arg_n(2)) * 1.0e-6
+    }
+    23 => { u.text = text_in() }
+    32 => go(text_in()) -- a link from outside
+    30 => {
+      let n = arg_n(0); let all = Boot.inbox(0, n + arg_n(1))
+      add_page(Str.sub(all, 0, n), Str.from(all, n))
+      return ()
+    }
+    _ => ()
+  }
+  kinds[kinds[1024] & 1023] = kind; kinds[1024] = kinds[1024] + 1
+  frame_no += 1; let own = u.focus != 0 && u.focus == holds
+  if kind == 17 && !own && u.mods & Ui.mAlt != 0 {
+    if u.key == Ui.kLeft { go_back(); u.used = true }
+    else if u.key == Ui.kRight { go_ahead(); u.used = true }
+  }
+  if kind == 17 && !own && u.mods & Ui.mCtrl != 0 && Str.lower(u.text) == "k" {
+    go("world:Find"); u.used = true
+  }
+  if u.pressed { u.tab = 0 }
+  if kind == 17
+    && u.focus == 0 && !u.used && u.key == Ui.kEnter && u.mods & (Ui.mCtrl | Ui.mAlt) == 0
+    && u.tab != 0 { u.hit = u.tab; u.used = true }
+  if u.pressed { let f = u.focus; draw(); if !u.used { u.focus = 0 }; ignore(f) }
+  else { draw() }
+  if kind == 17 && u.focus == 0 && !u.used {
+    if u.key == Ui.kTab { step_tab(u.mods & Ui.mShift != 0) }
+    else if u.key == Ui.kEsc && u.tab != 0 { u.tab = 0; u.again = true }
+  }
+  u.hit = 0
+  if u.released { u.active = 0 }
+  var guard = 0
+  while u.again && guard < 3 {
+    u.again = false; u.pressed = false; u.released = false; u.wheel = 0.0; u.used = true
+    guard += 1; draw()
+  }
+  Out.frames(u.anim || (kind == 16)); Out.cursor(u.cursor); spin(kind, (place(at_)).title)
+  if at_ != told || kind == 16 { speak() }
+  match after { Some(f) => { after = None; f() }, None => () }
+}
+test "the keyboard comes to everything on a page, and back" {
+  let at0 = at_; let back0 = back; let s0 = u.s; let (w0, h0, k0) = (u.w, u.h, u.k)
+  u.s = Gfx.surf(Gfx.screen_base, 4096, 900, 600); u.w = 900.0; u.h = 600.0; u.k = 1.0
+  u.kind = 17; u.focus = 0; u.tab = 0; u.dt = 0.0; Out.begin()
+  add_page("tabbed", Str.concat(["# Tabbed\n\n", Str.concat(List.map(List.range(0, 12), fn(i)
+    "A [link of words](law), number ${i}.\n\n" ++ Str.repeat("Many words. ", 90) ++ "\n\n"
+  ))]))
+  at_ = "tabbed"; draw(); let seen = Vec.new()
+  fn step(b: Bool) { step_tab(b); draw(); Vec.push(seen, u.tab) }
+  fn same_(a: Int, b: Int) -> Bool = Vec.get(seen, a) == Vec.get(seen, b)
+  -- after the links come the foot of the page and the bar, and then the first link once more
+  for _ in 0..12 { step(false) }
+  for i in 0..12 { for j in 0..i { assert(!same_(i, j), "number ${i} is number ${j}") } }
+  let n = 12; var k = 0
+  while k < 30 && Vec.top(seen) != Vec.get(seen, 0) || k == 0 { step(false); k += 1 }
+  assert(k < 30, "it does not begin again")
+  for _ in 0..k { step(true) }
+  assert(Vec.top(seen) == Vec.get(seen, n - 1), "it is not on the last link again")
+  for i in 0..n - 1 {
+    step(true); assert(Vec.top(seen) == Vec.get(seen, n - 2 - i), "another way back at ${i}")
+  }
+  u.s = s0; u.w = w0; u.h = h0; u.k = k0; u.tab = 0; at_ = at0; back = back0
+  Dict.put(texts, "tabbed", ""); clear(open_places)
+}
+fn start() { Boot.handler = handle }
+let started = { start(); true }

@@ -1,0 +1,121 @@
+-- The first thing alive: receives source text as events, compiles it into the running universe.
+import Infer (World)
+
+fn first_world() -> World {
+  let w = Infer.new_world(); w.data = Mem.peek(0x68); w.nfun = max(1, Mem.peek(0x70)); w
+}
+var world = first_world()
+var handler: fn(Int) -> () = fn(kind) { () }   -- everything that is not a boot event goes here
+var failures = 0
+
+fn log(s: String) { @sys(1, s) }
+
+fn run_word(word: Int) { -- call a function given its function word
+  let c = @new(250, 1); @st64(c, 1, word)
+  let f: fn() -> () = @cast(c)
+  f()
+}
+fn inbox(from: Int, n: Int) -> String {
+  let b = Str.bytes(n); @copy(Mem.addr(b) + 8, 0x00C00000 + from, n); Str.unsafe_of_bytes(b)
+}
+
+-- What shall outlive its module. When a module is woven anew its variables begin again from
+-- nothing; what has been kept here under a name is found again by the one that comes after. The
+-- shape of its type belongs to the name: whoever changes the type begins anew.
+let keepsakes: Dict.Dict<Int> = Dict.new()
+fn kept(name: String, t: Ast.Ty, v: a) -> a {
+  let key = Str.concat([name, " ", shape(t)])
+  match Dict.get(keepsakes, key) {
+    Some(x) => @cast(x), None => { Dict.put(keepsakes, key, @cast(v)); v }
+  }
+}
+-- a type with all that it consists of, every part told once
+fn shape(whole: Ast.Ty) -> String {
+  var told = []
+  fn all(ts: List<Ast.Ty>) -> String = Str.join(List.map(ts, one), ",")
+  fn one(t: Ast.Ty) -> String = match Ast.resolve(t) {
+    Ast.TCon(d, ts) => {
+      let name = Str.concat([d.tname, "<", all(ts), ">"])
+      if List.contains(told, d.tid) { return name }
+      told = [d.tid, ..told]
+      match d.tk {
+        Ast.KRec(fs) => Str.concat([
+          name, "{", Str.join(List.map(fs, fn(f) Str.concat([f.fname, ":", one(f.fty)])), ";"),
+          "}"
+        ])
+        Ast.KAdt(cs) => Str.concat([
+          name, "{",
+          Str.join(List.map(cs, fn(c) Str.concat([c.cname, "(", all(c.cargs), ")"])), "|"),
+          "}"
+        ])
+        _ => name
+      }
+    }
+    Ast.TTup(ts) => Str.concat(["(", all(ts), ")"])
+    Ast.TFun(ps, r) => Str.concat(["fn(", all(ps), ")", one(r)])
+    Ast.TGen(i) => "#" ++ Str.of_int(i)
+    _ => "?"
+  }
+  one(whole)
+}
+
+-- compile one module and run its initialisers
+fn install(name: String, src: String) {
+  for w in Compiler.compile(world, name, src) { run_word(w) }
+}
+
+fn global(m: String, n: String) -> Ast.Global {
+  let md = unwrap(Dict.get(world.mods, m), "no module " ++ m)
+  unwrap(Dict.get(md.vals, n), Str.concat(["no definition ", m, ".", n]))
+}
+-- Hand the universe over to a freshly compiled copy of this very system.
+fn succeed() {
+  fn cell(m, n, v) { Mem.poke((global(m, n)).gaddr, v) }
+  cell("Gc", "allocated", Gc.allocated); cell("Gc", "run_start", Gc.run_start)
+  cell("Gc", "live", Gc.live); cell("Gc", "count", Gc.count); cell("Gc", "deepest", Gc.deepest)
+  -- for the host: names, lines and variables of all functions
+  cell("Boot", "world", @cast(world)); Mem.poke(0x78, @cast(world))
+  cell("Boot", "keepsakes", @cast(keepsakes))
+  fn vector(at, m, n) { let g = global(m, n); Mem.poke(at, g.gaddr | (g.gword << 32)) }
+  vector(0x48, "Gc", "more"); vector(0x50, "Boot", "trap"); vector(0x40, "Boot", "event")
+}
+fn run_tests(m: String) {
+  let md = unwrap(Dict.get(world.mods, m), "no module " ++ m)
+  for (name, g) in md.tests {
+    match attempt(fn() run_word(g.gaddr | (g.gword << 32))) {
+      Ok(_) => log("ok    " ++ m ++ ": " ++ name)
+      Err(e) => { failures += 1; log("FAIL  " ++ m ++ ": " ++ name ++ ": " ++ e) }
+    }
+  }
+}
+
+fn dispatch(kind: Int) {
+  let a = Mem.peek(0x108); let b = Mem.peek(0x110)
+  match kind {
+    1 => install(inbox(0, a), inbox(a, b))
+    2 => succeed()
+    3 => run_tests(inbox(0, a))
+    4 => {
+      let s = inbox(0, a); let i = Str.index(s, '.', 0)
+      let g = global(Str.sub(s, 0, i), Str.from(s, i + 1)); run_word(g.gaddr | (g.gword << 32))
+    }
+    24 => Gc.tidy()
+    _ => handler(kind)
+  }
+}
+fn event() {
+  Gc.rounds = 0
+  match attempt(fn() dispatch(Mem.peek(0x100))) {
+    Ok(_) => (), Err(e) => { failures += 1; log("error: " ++ e) }
+  }
+}
+fn trap(code: Int, pc: Int) {
+  fail(
+    (match code {
+      1 => "index out of range"
+      2 => "division by zero"
+      3 => "too many nested calls (the stack is full)"
+      _ => "trap " ++ Str.of_int(code)
+    }) ++ " at 0x" ++ Str.hex(pc, 1)
+  )
+}

@@ -1,0 +1,4 @@
+# Every file is kept exactly as it is, line ends too: the build has to give the same file everywhere.
+* -text
+# the finished file, made from everything else
+penelope.html -diff linguist-generated

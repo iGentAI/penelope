@@ -1,0 +1,167 @@
+-- Syntax trees, types and symbols. Expressions carry mutable fields that type inference fills
+-- in.
+
+type Part = PText(String) | PCode(Int, Int)
+type Tok =
+  | TkInt(Int) | TkFloat(String) | TkStr(List<Part>) | TkId(String) | TkUp(String)
+  | TkOp(String) | TkEof
+type Token = { t: Tok, pos: Int, nl: Bool, sp: Bool }
+
+-- ------------------------------------------------------------------ types
+type Ty =
+  | TVar(TV)
+  | TCon(TyDef, List<Ty>)
+  | TFun(List<Ty>, Ty)
+  | TTup(List<Ty>)
+  | TGen(Int)
+  | TNone
+-- cls: 0 any, 1 number (Int Float), 2 ordered (Int Float String), 3 sequence (String List)
+type TV = { id: Int, mut link: Ty, mut level: Int, mut cls: Int }
+type Scheme = { nq: Int, sty: Ty }
+type TyDef = { tname: String, tid: Int, nparams: Int, mut tk: TK }
+type TK = KBuiltin | KAlias(Ty) | KAdt(List<Ctor>) | KRec(List<FieldDef>)
+type FieldDef = { fname: String, fmut: Bool, fty: Ty, fidx: Int }
+type Ctor = { cname: String, ctag: Int, carity: Int, cargs: List<Ty>, cdef: TyDef }
+
+type TyE =
+  | ACon(Int, String, String, List<TyE>) | AVar(String) | AFun(List<TyE>, TyE) | ATup(List<TyE>)
+
+-- ------------------------------------------------------------------ symbols
+type Local = {
+  lid: Int, lname: String, mut lty: Ty, lmut: Bool, ldepth: Int, mut boxed: Bool,
+  mut lfn: Option<Fn>, lpos: Int
+}
+-- gkind: 0 function, 1 value. gstate: 0 untouched, 1 being inferred, 2 done
+type Global = {
+  gmod: String, gname: String, gkind: Int, gmut: Bool, gpos: Int, mut gdef: Def,
+  mut gsch: Scheme, mut gty: Ty,
+  mut gstate: Int, mut gidx: Int, mut glow: Int, mut gaddr: Int, mut gclo: Int, mut gword: Int,
+  mut ginl: Inl, mut gdoc: String, mut gend: Int
+}
+type Def = DNone | DFn(Fn) | DVal(Option<TyE>, Expr)
+type Inl = INone | IBody(List<Local>, C)
+type Ref = RNone | RLocal(Local) | RGlobal(Global) | RCtor(Ctor) | RIdx(Int) | RCls(Int)
+
+-- ------------------------------------------------------------------ expressions
+type Expr = { pos: Int, k: EK, mut ty: Ty, mut r: Ref }
+type EK =
+  | EInt(Int) | EFloat(String) | EBool(Bool) | EStr(String) | EInterp(List<Expr>)
+  | EVar(String, String) | ECtor(String, String)
+  | ECall(Expr, List<Expr>) | EPrim(String, List<Expr>)
+  | EBin(String, Expr, Expr) | EUn(String, Expr)
+  | EIf(Expr, Expr, Option<Expr>) | EMatch(Expr, List<Arm>) | EBlock(List<Stmt>)
+  | EFn(Fn) | ETuple(List<Expr>) | EArr(List<Expr>) | EList(List<Expr>, Option<Expr>)
+  | EField(Expr, String) | EProj(Expr, Int) | EIndex(Expr, Expr)
+  | ERec(String, String, Option<Expr>, List<(String, Expr)>)
+  | EWhile(Expr, Expr) | EFor(Pat, Iter, Expr)
+  | EAssign(Expr, Expr) | EReturn(Option<Expr>) | EBreak | EContinue | EAnn(Expr, TyE)
+type Iter = IRange(Expr, Expr, Bool) | IOver(Expr)
+type Arm = { apos: Int, pat: Pat, guard: Option<Expr>, body: Expr }
+type Stmt = SLet(Int, Pat, Option<TyE>, Expr, Bool) | SFn(Int, Pat, Fn) | SExpr(Expr)
+type Param = { ppat: Pat, pann: Option<TyE> }
+-- fvalue: somebody hands this local function on, or keeps it, instead of only calling it
+type Fn = {
+  fnpos: Int, fnname: String, params: List<Param>, ret: Option<TyE>, body: Expr,
+  mut caps: List<Local>, mut fdepth: Int, mut selfl: Option<Local>, mut fslot: Int,
+  mut fvalue: Bool
+}
+
+type Pat = { ppos: Int, pk: PK, mut pty: Ty, mut pr: Ref }
+type PK =
+  | PAny | PVar(String) | PInt(Int) | PBool(Bool) | PStr(String) | PRange(Int, Int)
+  | PAs(String, Pat) | PTuple(List<Pat>) | PCtor(String, String, Option<List<Pat>>)
+  | PRec(String, String, List<(String, Pat)>) | PList(List<Pat>, Option<Pat>) | POr(List<Pat>)
+
+type Item =
+  | MImport(Int, String, List<String>, Bool)
+  | MRec(Int, String, List<String>, List<(String, Bool, TyE)>)
+  | MAdt(Int, String, List<String>, List<(String, List<TyE>)>)
+  | MAlias(Int, String, List<String>, TyE)
+  | MLet(Int, String, Option<TyE>, Expr, Bool, Int)
+  | MFn(Int, String, Fn, Int)
+  | MTest(Int, String, Expr)
+
+-- -------------------------------------------------------- core language (after type inference)
+type C =
+  | CInt(Int)                      -- a word
+  | CBits(Int, Int)                -- a word given as low and high halves
+  | CStr(String)
+  | CPtr(Int)                      -- address-like constant of a compile-time object
+  | CLoc(Local)
+  | CGlob(Global)                  -- contents of a global cell
+  | CFnV(Global)                   -- a global function as a value
+  | COp(Int, List<C>)              -- machine operation d <- op(a) or op(a, b)
+  | COpI(Int, C, Int)              -- with an immediate b (also loads: base, offset index)
+  | CSt(Int, C, Int, C)            -- store op, base, offset index, value
+  | CStX(Int, C, C, C)             -- indexed store op, base, index, value
+  | CCall(Global, List<C>)
+  | CCallL(Fn, C, List<C>)         -- known local function: code, closure, arguments
+  | CApp(C, List<C>)
+  | CLet(Local, C, C)
+  | CVars(List<Local>, C)          -- slots for names assigned later
+  | CSeq(C, C)
+  | CSet(Local, C)
+  | CSetG(Global, C)
+  | CIf(C, C, C)
+  | CWhile(C, C, C)                -- condition, body, step
+  | CSwitch(C, List<(Int, C)>, C)
+  | CNew(Int, List<C>)             -- tag, fields
+  | CFun(FnC)                      -- make a closure
+  | CRecs(List<(Local, FnC)>, C)   -- mutually recursive local functions
+  | CRet(C) | CBreak | CCont
+  | CArms(C, List<(Int, C)>)       -- a decision tree whose leaves CGoto a numbered arm
+  | CGoto(Int)
+  | CPos(Int, C)                   -- source position of what follows
+  | CTry(C, Local, C)
+  | CGc(C)                         -- call the collector vector
+  | CFpa
+  | CBlk(Int, C, C, C)             -- block operation op, d, a, b
+  | CSys(Int, C)
+  | CAnd(C, C) | COr(C, C)
+type FnC = {
+  cfn: Fn, cname2: String, cparams: List<Local>, cbody: C, ccaps: List<Local>,
+  cself: Option<Local>
+}
+
+fn line_col(src: String, pos: Int) -> (Int, Int) {
+  var line = 1; var col = 1; var i = 0
+  while i < pos && i < len(src) {
+    if src[i] == '\n' { line += 1; col = 1 } else { col += 1 }; i += 1
+  }
+  (line, col)
+}
+fn error_at(file: String, src: String, pos: Int, msg: String) -> a {
+  let (l, c) = line_col(src, pos)
+  fail(Str.concat([file, ":", Str.of_int(l), ":", Str.of_int(c), ": ", msg]))
+}
+
+fn mk(pos: Int, k: EK) -> Expr = Expr { pos: pos, k: k, ty: TNone, r: RNone }
+fn mkp(pos: Int, k: PK) -> Pat = Pat { ppos: pos, pk: k, pty: TNone, pr: RNone }
+
+fn resolve(t: Ty) -> Ty = match t {
+  TVar(v) => match v.link { TNone => t, u => { let r = resolve(u); v.link = r; r } }
+  _ => t
+}
+
+fn show_ty(t: Ty) -> String = show_prec(t, false)
+fn show_prec(t0: Ty, arg: Bool) -> String {
+  match resolve(t0) {
+    TVar(v) => (if v.cls == 1 then "num" else if v.cls == 2 then "ord" else "t")
+      ++ Str.of_int(v.id)
+    TGen(i) => if i < 26 then Str.of_byte('a' + i) else "t" ++ Str.of_int(i)
+    TCon(d, []) => short_name(d.tname)
+    TCon(d, args) => Str.concat(
+      [short_name(d.tname), "<", Str.join(List.map(args, fn(x) show_prec(x, false)), ", "), ">"]
+    )
+    TFun(ps, r) => Str.concat([
+      "fn(", Str.join(List.map(ps, fn(x) show_prec(x, false)), ", "), ") -> ",
+      show_prec(r, false)
+    ])
+    TTup([]) => "()"
+    TTup(ts) => Str.concat(["(", Str.join(List.map(ts, fn(x) show_prec(x, false)), ", "), ")"])
+    TNone => "?"
+  }
+}
+fn short_name(s: String) -> String {
+  let i = Str.index(s, '.', 0); if i < 0 then s else Str.from(s, i + 1)
+}

@@ -1,0 +1,892 @@
+-- The dream: a universe inside this one. It begins as a copy of everything there is, and the
+-- program below plays the machine for it, one instruction after the other. What happens in it
+-- happens there only, until one lets it come true.
+import Ui (Ui, px)
+
+-- The memory of the dream lies in pieces all over the memory of this universe. For every page
+-- of it (4096 bytes) two tables say what has to be added to an address in there to get the
+-- place out here: `rt` for reading, `wt` for writing. A page that nobody has written to yet is
+-- read from one empty page that all of them share, and stands in `wt` as 0. The programs and
+-- the stack lie in one piece each, so that the next instruction and the frame it works on are
+-- found without asking the tables.
+type Dream = {
+  rt: Array<Int>, wt: Array<Int>, low: Array<Int>, stack: Array<Int>, none: Array<Int>,
+  mut blocks: List<Array<Int>>, mut free: Int, mut pages: Int,
+  -- where address 0 and the bottom of the stack would lie out here
+  dl: Int, ds: Int,
+  -- on: it is in the middle of a moment
+  mut pc: Int, mut fp: Int, mut picks: Int, mut on: Bool, mut wrong: String, born: Int
+}
+-- room for the programs of the dream, with some to spare for new ones
+let low_size = 0x00400000
+let stack_at = 0x02A00000
+let stack_size = 0x00600000
+-- added to all that stands in `wt`, so that it is never 0; addresses have only 32 bits and do
+-- not mind
+let mark_ = 1 << 40
+
+fn zeros(words: Int) -> Array<Int> {
+  let a: Array<Int> = Mem.alloc((words << 32) | 0x200, 8 * words)
+  @fill32(Mem.addr(a) + 8, 0, 2 * words); a
+}
+-- the first place in it where a page can begin
+fn whole(a: Array<Int>) -> Int = (Mem.addr(a) + 8 + 4095) & -4096
+fn lo(x: Int) -> Int = x & 0xFFFFFFFF
+-- where e lies, for reading
+fn at_(rt: Int, e: Int) -> Int = e + @ld64(rt, (e << 32) >>> 44)
+-- and for writing
+fn to_(d: Dream, wt: Int, e: Int) -> Int {
+  let q = @ld64(wt, (e << 32) >>> 44); if q != 0 then e + q else e + own(d, e)
+}
+fn block(d: Dream) { -- 64 new pages; the free ones hang together, each names the next
+  let b = zeros(65 * 512); d.blocks = [b, ..d.blocks]; let a = whole(b); var i = 63
+  while i >= 0 { @st64(a + 4096 * i, 0, d.free); d.free = a + 4096 * i; i -= 1 }
+  d.pages = d.pages + 64
+}
+fn own(d: Dream, e: Int) -> Int { -- the page of e gets a place of its own
+  let p = lo(e) >> 12
+  if p < 0xC00 { fail("there is no room for more programs in this dream") }
+  if d.free == 0 { block(d) }
+  let q = d.free; d.free = @ld64(q, 0); @st64(q, 0, 0); let k = q - (p << 12) + mark_
+  @st64(Mem.addr(d.rt) + 8, p, k); @st64(Mem.addr(d.wt) + 8, p, k); k
+}
+fn get(d: Dream, a: Int) -> Int = @ld64(at_(Mem.addr(d.rt) + 8, a), 0)
+fn put(d: Dream, a: Int, v: Int) { @st64(to_(d, Mem.addr(d.wt) + 8, a), 0, v) }
+
+-- ------------------------------------------------------------------ the machine
+-- What the words of an instruction name: p is its place, f the frame. a and b are where it
+-- takes from, set where it puts to
+fn a_(f: Int, p: Int) -> Int = @ld64(f, @ld8(p, 2))
+fn b_(f: Int, p: Int) -> Int = @ld64(f, @ld8(p, 3))
+fn d_(f: Int, p: Int) -> Int = @ld64(f, @ld8(p, 1))
+fn fa(f: Int, p: Int) -> Float = @ld64(f, @ld8(p, 2))
+fn fb(f: Int, p: Int) -> Float = @ld64(f, @ld8(p, 3))
+fn set(f: Int, p: Int, v: Int) { @st64(f, @ld8(p, 1), v) }
+fn setf(f: Int, p: Int, v: Float) { @st64(f, @ld8(p, 1), v) }
+fn yes(f: Int, p: Int, v: Bool) { @st64(f, @ld8(p, 1), v) }
+fn im(p: Int) -> Int = @ld32s(p, 0) >> 24          -- the last byte as a number with a sign
+fn trap(low: Int, stk: Int, p: Int, f: Int, code: Int) {
+  let g = stk + 0x02F80000; @st64(g, 2, code); @st64(g, 3, p - low)
+  @st64(g, 0, (p + 4 - low) | (((g - f) >>> 3) << 32))
+}
+fn copy_(d: Dream, dst0: Int, src0: Int, n: Int) {
+  -- page by page, and from the end if it would tread on itself otherwise
+  let rt = Mem.addr(d.rt) + 8; let wt = Mem.addr(d.wt) + 8; let dst = lo(dst0)
+  let src = lo(src0)
+  if src < dst && src + n > dst {
+    var i = n
+    while i > 0 {
+      let k = min(i, min(((src + i - 1) & 4095) + 1, ((dst + i - 1) & 4095) + 1)); i -= k
+      let q = to_(d, wt, dst + i); @copy(q, at_(rt, src + i), k)
+    }
+  }
+  else {
+    var i = 0
+    while i < n {
+      let k = min(n - i, min(4096 - ((src + i) & 4095), 4096 - ((dst + i) & 4095)))
+      let q = to_(d, wt, dst + i); @copy(q, at_(rt, src + i), k); i += k
+    }
+  }
+}
+fn fill_(d: Dream, dst: Int, v: Int, n: Int) {
+  -- an empty page stays an empty page when it is filled with nothing
+  let wt = Mem.addr(d.wt) + 8; var q = lo(dst); let e = q + 4 * n
+  while q < e {
+    let k = min(e - q, 4096 - (q & 4095))
+    if lo(v) != 0 || @ld64(wt, q >> 12) != 0 { @fill32(to_(d, wt, q), v, k >> 2) }
+    q += k
+  }
+}
+-- Go on for about `most` picks, or until the dream waits. Gives back how many it were. While it
+-- is at work its place is known only in here; if this breaks off, because there is no more
+-- memory for new pages, nobody can go on from where it was.
+fn run(d: Dream, most: Int) -> Int {
+  if d.wrong != "" { return 0 }; d.wrong = "there is no more memory for it"
+  -- op_: a word that is no instruction
+  let rt = Mem.addr(d.rt) + 8; let wt = Mem.addr(d.wt) + 8; let low = d.dl; let stk = d.ds
+  var pc = d.pc + low; var fp = d.fp + stk; var t = 0; var op_ = -1
+  while t < most {
+    let p = pc; let f = fp; t += 1
+    match @ld8(p, 0) {
+      0x00 => { t -= 1; d.on = false; break }
+      0x01 => set(f, p, a_(f, p))
+      0x02 => set(f, p, @ld32s(p, 0) >> 16)
+      0x03 => { set(f, p, @ld32s(p, 1)); pc = p + 8; continue }
+      0x04 => { set(f, p, @ld32(p, 1) | (@ld32(p, 2) << 32)); pc = p + 12; continue }
+      0x05 => set(f, p, f - stk + 8 * @ld8(p, 3))
+      0x10 => set(f, p, a_(f, p) + b_(f, p))
+      0x11 => set(f, p, a_(f, p) - b_(f, p))
+      0x12 => set(f, p, a_(f, p) * b_(f, p))
+      0x13 => {
+        let b = b_(f, p)
+        if b == 0 {
+          trap(low, stk, p, f, 2); fp = stk + 0x02F80000; pc = low + lo(@ld64(low, 10)); t += 2
+          continue
+        }
+        set(f, p, a_(f, p) / b)
+      }
+      0x14 => {
+        let b = b_(f, p)
+        if b == 0 {
+          trap(low, stk, p, f, 2); fp = stk + 0x02F80000; pc = low + lo(@ld64(low, 10)); t += 2
+          continue
+        }
+        set(f, p, a_(f, p) % b)
+      }
+      0x15 => set(f, p, a_(f, p) & b_(f, p))
+      0x16 => set(f, p, a_(f, p) | b_(f, p))
+      0x17 => set(f, p, a_(f, p) ^ b_(f, p))
+      0x18 => set(f, p, a_(f, p) << b_(f, p))
+      0x19 => set(f, p, a_(f, p) >>> b_(f, p))
+      0x1A => set(f, p, a_(f, p) >> b_(f, p))
+      0x1B => set(f, p, @mulhu(a_(f, p), b_(f, p)))
+      0x1C => yes(f, p, a_(f, p) == b_(f, p))
+      0x1D => yes(f, p, a_(f, p) != b_(f, p))
+      0x1E => yes(f, p, a_(f, p) < b_(f, p))
+      0x1F => yes(f, p, a_(f, p) <= b_(f, p))
+      0x20 => yes(f, p, @ltu(a_(f, p), b_(f, p)))
+      0x28 => set(f, p, a_(f, p) + im(p))
+      0x29 => set(f, p, a_(f, p) * im(p))
+      0x2A => set(f, p, a_(f, p) & im(p))
+      0x2B => set(f, p, a_(f, p) << @ld8(p, 3))
+      0x2C => set(f, p, a_(f, p) >>> @ld8(p, 3))
+      0x2D => set(f, p, a_(f, p) >> @ld8(p, 3))
+      0x2E => yes(f, p, a_(f, p) == im(p))
+      0x2F => yes(f, p, a_(f, p) != im(p))
+      0x30 => yes(f, p, a_(f, p) < im(p))
+      0x31 => yes(f, p, a_(f, p) <= im(p))
+      0x32 => yes(f, p, a_(f, p) > im(p))
+      0x33 => yes(f, p, a_(f, p) >= im(p))
+      0x38 => set(f, p, -a_(f, p))
+      0x39 => set(f, p, ~a_(f, p))
+      0x3A => yes(f, p, a_(f, p) == 0)
+      0x3B => set(f, p, @clz(a_(f, p)))
+      0x3C => set(f, p, @ctz(a_(f, p)))
+      0x3D => set(f, p, @popc(a_(f, p)))
+      0x40 => setf(f, p, fa(f, p) + fb(f, p))
+      0x41 => setf(f, p, fa(f, p) - fb(f, p))
+      0x42 => setf(f, p, fa(f, p) * fb(f, p))
+      0x43 => setf(f, p, fa(f, p) / fb(f, p))
+      0x44 => yes(f, p, fa(f, p) == fb(f, p))
+      0x45 => yes(f, p, fa(f, p) < fb(f, p))
+      0x46 => yes(f, p, fa(f, p) <= fb(f, p))
+      0x47 => set(f, p, if fa(f, p) < fb(f, p) then a_(f, p) else b_(f, p))
+      0x48 => set(f, p, if fa(f, p) > fb(f, p) then a_(f, p) else b_(f, p))
+      0x50 => setf(f, p, -fa(f, p))
+      0x51 => setf(f, p, @fabs(fa(f, p)))
+      0x52 => setf(f, p, @sqrt(fa(f, p)))
+      0x53 => setf(f, p, @floor(fa(f, p)))
+      0x54 => setf(f, p, @ceil(fa(f, p)))
+      0x55 => setf(f, p, @ftrunc(fa(f, p)))
+      0x56 => setf(f, p, @near(fa(f, p)))
+      0x57 => setf(f, p, @itof(a_(f, p)))
+      0x58 => set(f, p, @ftoi(fa(f, p)))
+      0x60 => set(f, p, @ld8(at_(rt, a_(f, p) + @ld8(p, 3)), 0))
+      0x61 => set(f, p, @ld16(at_(rt, a_(f, p) + 2 * @ld8(p, 3)), 0))
+      0x62 => set(f, p, @ld32(at_(rt, a_(f, p) + 4 * @ld8(p, 3)), 0))
+      0x63 => set(f, p, @ld32s(at_(rt, a_(f, p) + 4 * @ld8(p, 3)), 0))
+      0x64 => set(f, p, @ld64(at_(rt, a_(f, p) + 8 * @ld8(p, 3)), 0))
+      0x65 => { let q = to_(d, wt, a_(f, p) + @ld8(p, 3)); @st8(q, 0, d_(f, p)) }
+      0x66 => { let q = to_(d, wt, a_(f, p) + 2 * @ld8(p, 3)); @st16(q, 0, d_(f, p)) }
+      0x67 => { let q = to_(d, wt, a_(f, p) + 4 * @ld8(p, 3)); @st32(q, 0, d_(f, p)) }
+      0x68 => { let q = to_(d, wt, a_(f, p) + 8 * @ld8(p, 3)); @st64(q, 0, d_(f, p)) }
+      0x69 => set(f, p, @ld8(at_(rt, a_(f, p) + b_(f, p)), 0))
+      0x6A => set(f, p, @ld32(at_(rt, a_(f, p) + 4 * b_(f, p)), 0))
+      0x6B => set(f, p, @ld64(at_(rt, a_(f, p) + 8 * b_(f, p)), 0))
+      0x6C => { let q = to_(d, wt, a_(f, p) + b_(f, p)); @st8(q, 0, d_(f, p)) }
+      0x6D => { let q = to_(d, wt, a_(f, p) + 4 * b_(f, p)); @st32(q, 0, d_(f, p)) }
+      0x6E => { let q = to_(d, wt, a_(f, p) + 8 * b_(f, p)); @st64(q, 0, d_(f, p)) }
+      0x70 => {
+        let a = a_(f, p); let i = b_(f, p)
+        if !@ltu(i, @ld32(at_(rt, a), 1)) {
+          trap(low, stk, p, f, 1); fp = stk + 0x02F80000; pc = low + lo(@ld64(low, 10)); t += 2
+          continue
+        }
+        set(f, p, @ld64(at_(rt, a + 8 + 8 * i), 0))
+      }
+      0x71 => {
+        let a = a_(f, p); let i = b_(f, p)
+        if !@ltu(i, @ld32(at_(rt, a), 1)) {
+          trap(low, stk, p, f, 1); fp = stk + 0x02F80000; pc = low + lo(@ld64(low, 10)); t += 2
+          continue
+        }
+        let q = to_(d, wt, a + 8 + 8 * i); @st64(q, 0, d_(f, p))
+      }
+      0x72 => {
+        let a = a_(f, p); let i = b_(f, p)
+        if !@ltu(i, @ld32(at_(rt, a), 1)) {
+          trap(low, stk, p, f, 1); fp = stk + 0x02F80000; pc = low + lo(@ld64(low, 10)); t += 2
+          continue
+        }
+        set(f, p, @ld8(at_(rt, a + 8 + i), 0))
+      }
+      0x73 => {
+        let a = a_(f, p); let i = b_(f, p)
+        if !@ltu(i, @ld32(at_(rt, a), 1)) {
+          trap(low, stk, p, f, 1); fp = stk + 0x02F80000; pc = low + lo(@ld64(low, 10)); t += 2
+          continue
+        }
+        let q = to_(d, wt, a + 8 + i); @st8(q, 0, d_(f, p))
+      }
+      0x74 => set(f, p, @ld32(at_(rt, a_(f, p)), 1))
+      0x75 => {
+        let a = a_(f, p); set(f, p, if a >>> 48 == 0x7EED then @ld8(at_(rt, a), 0) else a)
+      }
+      0x76 => {
+        -- a new thing, if there is room; otherwise the collector is called, on its own stack,
+        -- and then the same once more
+        let b = @ld8(p, 3); let h = @ld64(low, 16); let q = h + 8 * b + 8
+        if q > @ld64(low, 17) {
+          let g = stk + 0x02FC0000; @st64(g, 2, 8 * b + 8)
+          @st64(g, 0, (p - low) | (((g - f) >>> 3) << 32)); fp = g; pc = low + lo(@ld64(low, 9))
+          t += 1; continue
+        }
+        @st64(low, 16, q); let w = to_(d, wt, h); @st64(w, 0, @ld8(p, 2) | (b << 32))
+        set(f, p, h | 0x7EED000000000000); t += 2
+      }
+      0x80 => { pc = p + 4 + 4 * (@ld32s(p, 0) >> 8); continue }
+      0x81 => { if d_(f, p) == 0 { pc = p + 4 + 4 * (@ld32s(p, 0) >> 16); continue } }
+      0x82 => { if d_(f, p) != 0 { pc = p + 4 + 4 * (@ld32s(p, 0) >> 16); continue } }
+      0x87 => {
+        let n = @ld16(p, 1); let v = d_(f, p); let e = p + 4 + 4 * n
+        pc = if @ltu(v, n) then e + 4 * @ld32s(p + 4 * v, 1) else e; continue
+      }
+      0x88 => {
+        let k = @ld8(p, 1); let g = f + 8 * k
+        if (g - stk) >>> 16 == 0x02F0 {
+          trap(low, stk, p, f, 3); fp = stk + 0x02F80000; pc = low + lo(@ld64(low, 10)); t += 2
+          continue
+        }
+        @st64(g, 0, (p + 8 - low) | (k << 32)); fp = g; pc = low + @ld32(p, 1); continue
+      }
+      0x89 => {
+        let k = @ld8(p, 1); let g = f + 8 * k
+        if (g - stk) >>> 16 == 0x02F0 {
+          trap(low, stk, p, f, 3); fp = stk + 0x02F80000; pc = low + lo(@ld64(low, 10)); t += 2
+          continue
+        }
+        let c = @ld32(at_(rt, a_(f, p) + 8), 0); @st64(g, 0, (p + 4 - low) | (k << 32)); fp = g
+        pc = low + c; continue
+      }
+      0x8A => {
+        let l = @ld64(f, 0); @st64(f, 0, a_(f, p)); fp = f - 8 * (l >>> 32); pc = low + lo(l)
+        continue
+      }
+      0x8B => {
+        let k = @ld8(p, 1); @st64(f, k, @ld64(low, 18))
+        @st64(f, k + 1, (f - stk) | ((p + 4 + 4 * (@ld32s(p, 0) >> 16) - low) << 32))
+        @st64(low, 18, f - stk + 8 * k); t += 2
+      }
+      0x8C => @st64(low, 18, d_(f, p))
+      0x8D => {
+        let h = at_(rt, @ld64(low, 18)); let x = @ld64(h, 1); let v = a_(f, p)
+        @st64(low, 18, @ld64(h, 0)); @st64(h, 0, v); fp = stk + lo(x); pc = low + (x >>> 32)
+        t += 1; continue
+      }
+      -- what it tells the world outside of it is heard by nobody
+      0x90 => ()
+      0x91 => { let n = lo(b_(f, p)); copy_(d, d_(f, p), a_(f, p), n); t += n >> 3 }
+      0x92 => { let n = lo(b_(f, p)); fill_(d, d_(f, p), a_(f, p), n); t += n >> 1 }
+      x => {
+        d.on = false; op_ = x
+        d.wrong = "it met something that is no instruction: " ++ Str.hex(x, 2); break
+      }
+    }
+    pc = p + 4
+  }
+  d.pc = pc - low; d.fp = fp - stk; d.picks = d.picks + t; if op_ < 0 { d.wrong = "" }; t
+}
+-- something happens in the dream: a kind of event with its numbers and its text
+fn begin(d: Dream, kind: Int, a: Array<Int>, s: String) {
+  let c = d.dl; @st64(c, 32, kind)
+  for i in 0..8 { @st64(c, 33 + i, if i < len(a) then a[i] else 0) }
+  @st64(c, 41, len(s))
+  if len(s) > 0 { bring(d, 0x00C00000, Mem.addr(s) + 8, len(s)) }
+  if kind == 16 { @st64(c, 64, a[0]); @st64(c, 65, a[1]); @st64(c, 66, a[2]) }
+  d.fp = stack_at; @st64(d.ds + stack_at, 0, 0x20); d.pc = lo(@ld64(c, 8)); d.on = true
+}
+-- from out here into the dream
+fn bring(d: Dream, to: Int, from: Int, n: Int) {
+  let wt = Mem.addr(d.wt) + 8; var i = 0
+  while i < n {
+    let k = min(n - i, 4096 - ((to + i) & 4095)); let q = to_(d, wt, to + i)
+    @copy(q, from + i, k); i += k
+  }
+}
+-- and back
+fn fetch(d: Dream, to: Int, from: Int, n: Int) {
+  let rt = Mem.addr(d.rt) + 8; var i = 0
+  while i < n {
+    let k = min(n - i, 4096 - ((from + i) & 4095)); @copy(to + i, at_(rt, from + i), k); i += k
+  }
+}
+fn text_of(d: Dream, a: Int) -> String {
+  let n = get(d, lo(a)) >>> 32; let b = Str.bytes(n); fetch(d, Mem.addr(b) + 8, lo(a) + 8, n)
+  Str.unsafe_of_bytes(b)
+}
+
+-- ------------------------------------------------------------------ falling asleep
+-- Which pages have something in them? The static data, and all things in the heap; but of the
+-- dream's own great pieces only the beginning, for the dream shall not contain itself. This
+-- must not make anything new.
+fn survey(d: Dream, need: Int) -> Int {
+  @fill32(need, 0, 16384); var p = 0x02800000; let top = Mem.peek(0x68)
+  while p < top { @st8(need, p >> 12, 1); p += 4096 }
+  -- what is left of the current hole gets a head for a moment, so that one can walk over it
+  let hp = Mem.peek(0x80); let hl = Mem.peek(0x88)
+  if hl - hp >= 8 { Gc.free_block(hp, hl - hp, 0) }
+  p = Gc.heap_base; let end = Gc.heap_end
+  while p < end {
+    let h = @ld64(p, 0); let n = Gc.size_of(h)
+    let upto = if (h >> 8) & 255 == 3 then p + min(n, 16)
+      else if n > 30000 && mine(d, p) then p + 8
+      else p + n
+    var q = p >> 12; let e = (upto - 1) >> 12
+    while q <= e { @st8(need, q, 1); q += 1 }
+    p += n
+  }
+  if hl - hp >= 8 { @st64(hp, 0, 0); if hl - hp >= 16 { @st64(hp, 1, 0) } }
+  var n = 0; for i in 0..65536 { n += @ld8(need, i) }; n
+}
+fn mine(d: Dream, p: Int) -> Bool {
+  if p == Mem.addr(d.rt)
+    || p == Mem.addr(d.wt) || p == Mem.addr(d.low) || p == Mem.addr(d.stack) { return true }
+  for b in d.blocks { if p == Mem.addr(b) { return true } }
+  false
+}
+fn asleep() -> Dream {
+  Gc.tidy(); let rt = zeros(65536); let wt = zeros(65536); let need = zeros(8192)
+  let none = zeros(1024); let low = zeros((low_size >> 3) + 512)
+  let stack = zeros((stack_size >> 3) + 512)
+  let dl = whole(low); let ds = whole(stack) - stack_at
+  let d = Dream {
+    rt: rt, wt: wt, low: low, stack: stack, none: none, blocks: [], free: 0, pages: 0, dl: dl,
+    ds: ds, pc: 0x20, fp: stack_at, picks: 0, on: false, wrong: "", born: Mem.peek(0x60)
+  }
+  let r = Mem.addr(rt) + 8; let w = Mem.addr(wt) + 8; let ne = Mem.addr(need) + 8
+  let empty = whole(none)
+  for p in 0..65536 { @st64(r, p, empty - (p << 12)) }
+  for p in 0..low_size >> 12 { @st64(r, p, dl + mark_); @st64(w, p, dl + mark_) }
+  for p in stack_at >> 12..(stack_at + stack_size) >> 12 {
+    @st64(r, p, ds + mark_); @st64(w, p, ds + mark_)
+  }
+  let n = survey(d, ne) + 700
+  while d.pages < n { block(d) }
+  let top = Mem.peek(0x60)
+  if top + 4096 > low_size { fail("the programs here have become too many to be dreamt") }
+  -- from here to the end nothing new is made: everything is copied as it is in this one instant
+  if survey(d, ne) > d.pages { fail("something grew while one fell asleep") }
+  @copy(dl, 0, (top + 7) & -8)
+  for p in 0x2800..0xF800 {
+    if @ld8(ne, p) != 0 { let q = own(d, p << 12); @copy((p << 12) + q, p << 12, 4096) }
+  }
+  -- there it is at rest: nothing to be caught, nothing asked for
+  @st64(dl, 18, 0); @st64(dl, 72, 0); @st64(dl, 73, 0); @st64(dl, 74, 0)
+  @st64(dl, 79, 0)
+  -- the collector comes sooner in there, so that the dream does not swell
+  put(d, (Boot.global("Gc", "budget")).gaddr, 6000000); d
+}
+
+-- ------------------------------------------------------------------ the gate of horn
+-- The dream becomes what there is: every page of it is put where it belongs out here. Pages of
+-- the dream may lie just where others of them have to go, so it is done along chains, and rings
+-- are opened with a spare page. While this goes on there is no heap to be relied on. The plan
+-- stands in the workspace of the collector, which is empty between collections, and all else in
+-- the frame.
+fn come_true(d: Dream) {
+  -- all that are waiting for this to return must be programs that the dream has too; others
+  -- would be swept away under their own feet
+  var g = @fp()
+  loop {
+    let l = @ld64(g, 0)
+    if lo(l) == 0x20 { break }
+    if lo(l) >= d.born {
+      fail("this was asked for by a program that is younger than the dream")
+    }
+    g -= 8 * (l >>> 32)
+  }
+  if d.on || d.wrong != "" { fail("the dream is in the middle of something") }
+  let from = 0x0F800000; let into = 0x0F880000; let spare = 0x0F900000
+  let w = Mem.addr(d.wt) + 8; let dl = d.dl; let top = lo(@ld64(dl, 12))
+  let old_top = Mem.peek(0x60)
+  let ww = Mem.peek(0x200); let hh = Mem.peek(0x208); let kk = Mem.peek(0x210)
+  let hd = Mem.peek(0x90)
+  for p in 0..(top + 4095) >> 12 {
+    let s = (dl >> 12) + p; @st64(from, p, s); @st64(into, s, p + 1)
+  }
+  for p in 0x2800..0xF800 {
+    let q = @ld64(w, p)
+    if q != 0 && !(p >= 0x2A00 && p < 0x3000) {
+      let s = lo((p << 12) + q) >> 12; @st64(from, p, s); @st64(into, s, p + 1)
+    }
+    else { @st64(from, p, 0) }
+  }
+  move(from, into, spare)
+  -- what the dream has never touched is empty there, and has to be so here
+  var p = (top + 4095) >> 12; while p <= old_top >> 12 { @fill32(p << 12, 0, 1024); p += 1 }
+  p = 0x2800
+  while p < 0xF800 {
+    if @ld64(into + 0x100000, p) == 0 && !(p >= 0x2A00 && p < 0x3000) {
+      @fill32(p << 12, 0, 1024)
+    }
+    p += 1
+  }
+  @fill32(from, 0, 0x90000); Mem.poke(0x90, hd); Mem.poke(0x200, ww); Mem.poke(0x208, hh)
+  Mem.poke(0x210, kk); Mem.poke(0x148, 0); Mem.poke(0x100, 16); Mem.poke(0x108, ww)
+  Mem.poke(0x110, hh); Mem.poke(0x118, kk)
+  @sys(2, 0) -- for whoever translates programs out there: they are others now
+  -- and the first thing that happens in it is that it gets this window. The closure for the
+  -- call stands in the empty workspace too, so that nothing is added to what was dreamt
+  @st64(from, 0, 0x1000000FA); @st64(from, 1, Mem.peek(0x40))
+  let f: fn() -> () = @cast(@ptr(from)); f(); @st64(from, 0, 0); @st64(from, 1, 0)
+}
+fn move(from: Int, into: Int, spare: Int) { -- `into` + 1 MB: which pages were filled
+  let done = into + 0x100000; var i = 0
+  while i < 65536 {
+    -- a page that holds nothing still needed can be written at once; then the one it came from
+    -- is free
+    var p = i
+    while @ld64(from, p) != 0 && @ld64(into, p) == 0 {
+      let s = @ld64(from, p); @copy(p << 12, s << 12, 4096); @st64(from, p, 0)
+      @st64(into, s, 0); @st64(done, p, 1); p = s
+    }
+    i += 1
+  }
+  i = 0
+  while i < 65536 { -- what is left goes round in rings
+    if @ld64(from, i) != 0 {
+      @copy(spare, i << 12, 4096); var p = i
+      loop {
+        let s = @ld64(from, p); @st64(from, p, 0); @st64(into, s, 0); @st64(done, p, 1)
+        if s == i { @copy(p << 12, spare, 4096); break }
+        @copy(p << 12, s << 12, 4096); p = s
+      }
+    }
+    i += 1
+  }
+}
+
+-- ------------------------------------------------------------------ the bed
+type Ev = { k: Int, a: Array<Int>, s: String }
+type Bed = {
+  mut d: Option<Dream>, q: Vec.Vec<Ev>, mut frame: Int, mut iw: Int, mut ih: Int,
+  mut shown: Array<Int>, mut clock: Float, mut since: Float, mut cursor: Int, mut inside: Bool,
+  mut moments: Int,
+  mut give: Int, mut pace: Float, mut carry: Float, mut speed: Float, mut busy: Int,
+  mut said: String, sc: Ui.Scroll, mut noise: Array<Int>, mut spent: Int, mut new: Bool,
+  mut waking: Bool, mut took: Float, mut types: Bool,
+  -- how many things had happened out here when one fell asleep, and at the end of every moment
+  -- of the dream
+  mut first: Int, ends: Vec.Vec<Int>
+}
+let bed = Bed {
+  d: None, q: Vec.new(), frame: -1, iw: 0, ih: 0, shown: #[], clock: 0.0, since: 0.0, cursor: 0,
+  inside: false, moments: 0, give: 1500000, pace: 1.0, carry: 0.0, speed: 0.0, busy: 0,
+  said: "", sc: Ui.new_scroll(), noise: #[], spent: 0, new: false, waking: false, took: 0.0,
+  types: false, first: 0, ends: Vec.new()
+}
+-- while the photographs for the doors are taken it falls asleep by itself
+var posing = true
+let me = 7171
+fn tell(b: Bed, k: Int, a: Array<Int>, s: String) {
+  if k == 18 && Vec.size(b.q) > 0 { if (Vec.top(b.q)).k == 18 { Vec.pop(b.q); () } }
+  Vec.push(b.q, Ev { k: k, a: a, s: s })
+}
+fn window(b: Bed, w: Int, h: Int, k: Float) {
+  b.iw = w; b.ih = h; b.shown = Arr.raw(w * h / 2 + 1, 0xFF1F1310FF1F1310)
+  tell(b, 16, #[w, h, round(k * 256.0)], "")
+}
+-- a moment of the dream is over: take a picture of it, and pass on what it asked the world
+-- outside for
+fn over_(b: Bed, d: Dream) {
+  b.moments = b.moments + 1; let to = Mem.addr(b.shown) + 8; let kind = @ld64(d.dl, 32)
+  if kind >= 16 && kind != 24 && kind != 30 { Vec.push(b.ends, Shell.woven()) }
+  for j in 0..b.ih { fetch(d, to + 4 * j * b.iw, 0x01000000 + 16384 * j, 4 * b.iw) }
+  b.cursor = @ld64(d.dl, 73); b.types = @ld64(d.dl, 74) != 0
+  for i in 0..@ld64(d.dl, 79) {
+    let p = 0x280 + 48 * i; let c = get(d, p); let x = get(d, p + 8); let y = get(d, p + 16)
+    let z = get(d, p + 24); let t = get(d, p + 32)
+    let s = if lo(t) == 0 then "" else text_of(d, t)
+    match c {
+      6 => {
+        b.noise = Arr.raw(y / 2 + 1, 0); fetch(d, Mem.addr(b.noise) + 8, x, 4 * y)
+        Out.sound(Mem.addr(b.noise) + 8, y, z)
+      }
+      -- a vane of the dream stands somewhere out here, too
+      9 => Out.vane(to_(d, Mem.addr(d.wt) + 8, x), y)
+      12 => Out.back(Shell.woven() - when(b, x))
+      13 => hand_on(d, x, y & 0xFFFF, y >> 16, z, s)
+      _ => Out.send(c, x, y, z, s)
+    }
+  }
+}
+-- Back to where only n things less had happened in the dream: for that, time has to go back out
+-- here. How many things had happened here by then? What happened before one fell asleep has
+-- happened to both.
+fn when(b: Bed, n: Int) -> Int {
+  let i = Vec.size(b.ends) - n; if i > 0 then Vec.get(b.ends, i - 1) else b.first + i
+}
+-- a picture that somebody in the dream wants to keep
+fn hand_on(d: Dream, from: Int, w: Int, h: Int, stride: Int, name: String) {
+  let to = Gfx.screen_base + 4 * 2048; if w > 2048 || h > 1536 { return () }
+  for j in 0..h { fetch(d, to + 16384 * j, from + 4 * stride * j, 4 * w) }
+  Out.picture(to, w, h, 4096, name)
+  Out.afterwards = Some(fn() { for j in 0..h { @fill32(to + 16384 * j, 0, w) } })
+}
+fn rate(b: Bed) -> Float = 1000.0 * Math.pow(10.0, b.pace * 5.3)
+fn live_on(u: Ui, b: Bed, d: Dream) { -- as much as can be done without holding up this universe
+  if d.wrong != "" { return () }
+  if b.spent * 10 >= b.give * 9 {
+    let k = if u.cost > 0.0 then fclamp(0.012 / u.cost, 0.6, 1.3)
+      else if u.dt > 0.03 then 0.8
+      else 1.1
+    b.give = clamp(trunc(float(b.give) * k), 400000, 8000000)
+  }
+  var left = b.give
+  if b.pace < 0.995 {
+    b.carry = fmin(b.carry + rate(b) * u.dt, float(b.give)); left = trunc(b.carry)
+    b.carry = b.carry - float(left)
+  }
+  var spent = 0
+  while left > 0 {
+    if !d.on {
+      if Vec.size(b.q) > 0 { let e = Vec.remove(b.q, 0); begin(d, e.k, e.a, e.s) }
+      else if b.waking { b.waking = false; open_horn(d); break }
+      else if @ld64(d.dl, 72) != 0 && u.time - b.clock > 0.012 {
+        begin(
+          d, 22,
+          #[round(fmin(0.1, u.time - b.clock) * 1.0e6), u.now, round(
+            fmax(0.002, b.took) * 1.0e6
+          )],
+          ""
+        )
+        if !b.new { b.clock = u.time }
+      }
+      else { break }
+      b.since = u.time
+    }
+    -- the collector is nothing to be watched slowly
+    let n = match attempt(fn() run(d, left)) { Ok(n) => n, Err(_) => 0 }; left -= n; spent += n
+    if b.pace < 0.995 {
+      var k = 0; while d.on && d.fp >= 0x02FC0000 && k < 4000000 { k += run(d, 3000) }
+    }
+    if d.wrong != "" {
+      d.on = false
+      b.said =
+        Str.concat(["The dream broke off: ", d.wrong, ". Let it go by the gate of ivory."])
+      return ()
+    }
+    if !d.on { b.took = u.time - b.since; over_(b, d) }
+  }
+  b.spent = spent; if u.dt > 0.0 { b.speed = b.speed + (float(spent) / u.dt - b.speed) * 0.06 }
+}
+fn fall(b: Bed) {
+  -- in the dream nobody poses, or there would be no end of dreams
+  b.said = ""; let was = posing; posing = false; let r = attempt(asleep); posing = was
+  match r {
+    Ok(d) => {
+      b.d = Some(d); b.moments = 0; Vec.clear(b.q); b.clock = Shell.u.time; b.iw = 0
+      Vec.clear(b.ends); b.first = Shell.woven()
+      b.new = true
+    }
+    Err(e) => { b.said = Str.concat(["It is not possible to fall asleep here: ", e, "."]) }
+  }
+}
+fn open_horn(d: Dream) {
+  Shell.after = Some(fn() { come_true(d); Out.flag("a dream came true") })
+}
+fn wake(b: Bed) {
+  b.d = None; b.waking = false; Vec.clear(b.q); b.shown = #[]; b.noise = #[]; b.iw = 0
+  if Shell.u.focus == me { Shell.u.focus = 0 }
+  b.inside = false
+}
+-- where it is at work just now, the innermost first
+fn doing(d: Dream) -> List<String> {
+  var r = []; var pc = d.pc; var fp = d.fp; var n = 0
+  while n < 6 {
+    match Glass.info_at(pc) {
+      Some(f) => {
+        r = [Str.concat([f.imodn, ".", f.iname]), ..r]; let l = @ld64(d.ds + fp, 0)
+        pc = lo(l) - 4
+        if l >>> 32 == 0 || pc < 0x10000 { n = 99 }
+        fp -= 8 * (l >>> 32)
+      }
+      None => { r = ["a program that is only there", ..r]; n = 99 }
+    }
+    n += 1
+  }
+  List.rev(r)
+}
+
+-- ------------------------------------------------------------------ what one sees
+fn arch(x: Float, y: Float, w: Float, h: Float) -> Array<Float> {
+  let v = Vec.new(); let r = w * 0.5; Vec.push(v, x); Vec.push(v, y + h)
+  Gfx.arc_points(v, x + r, y + r, r, Math.pi, Math.tau); Vec.push(v, x + w); Vec.push(v, y + h)
+  Vec.to_array(v)
+}
+fn gate(u: Ui, x: Float, y: Float, w: Float, h: Float, horn: Bool, lit: Bool) {
+  let stone = if horn then 0x7A4E24 else 0xE9DFC8
+  let edge = if horn then 0x4E3015 else 0xB9AB8C; let t = w * 0.14
+  Gfx.poly(u.s, arch(x, y, w, h), edge, 256)
+  Gfx.poly(u.s, arch(x + w * 0.02, y + w * 0.02, w * 0.96, h - w * 0.02), stone, 256)
+  for i in 0..5 {
+    let k = float(i) * 0.02
+    Gfx.poly(
+      u.s,
+      arch(
+        x + t + w * k * 0.9, y + t + w * k * 0.9, w - 2.0 * (t + w * k * 0.9),
+        h - t - w * k * 0.9
+      ),
+      if horn then Gfx.mix(0xB9732A, 0xFFE2A0, i * (if lit then 62 else 44))
+      else Gfx.mix(0xCFC4AC, 0xF7F3E8, i * (if lit then 62 else 40)),
+      256
+    )
+  }
+  -- the wings: polished horn lets the light through, ivory shows the marks of the saw
+  let cx = x + w * 0.5; Gfx.line(u.s, cx, y + t, cx, y + h, fmax(1.0, w * 0.018), edge, 256)
+  let n = if horn then 5 else 13
+  for i in 1..n {
+    let ly = y + t + (h - t) * float(i) / float(n)
+    let half =
+      if ly < y + w * 0.5 then
+        @sqrt(fmax(0.0, Math.sq(w * 0.5 - t) - Math.sq(y + w * 0.5 - ly)))
+      else w * 0.5 - t
+    Gfx.line(
+      u.s, cx - half, ly, cx + half,
+      ly + (if horn then 0.0 else w * 0.02 * Math.sin(float(i) * 2.4)),
+      fmax(0.7, w * (if horn then 0.016 else 0.007)), edge, if horn then 230 else 130
+    )
+  }
+}
+fn poem(u: Ui, x: Float, y: Float, w: Float) -> Float { -- lines in the middle
+  var cy = y
+  for (f, size, s, c) in [
+    (
+      Font.text, 21.0,
+      "δοιαὶ γάρ τε πύλαι ἀμενηνῶν εἰσὶν ὀνείρων·",
+      u.t.ink
+    ),
+    (
+      Font.text, 21.0,
+      "αἱ μὲν γὰρ κεράεσσι τετεύχαται, αἱ δ’ ἐλέφαντι.",
+      u.t.ink
+    ),
+    (Font.italic, 16.0, "For there are two gates of the strengthless dreams:", u.t.soft),
+    (Font.italic, 16.0, "one is made of horn, and one of ivory.", u.t.soft),
+    (Font.text, 13.0, "Penelope to a stranger, Odyssey 19.562", u.t.faint)
+  ] {
+    let z = size * fmin(1.0, w / Ui.measure(u, f, size, s)); cy = cy + px(u, size * 1.5)
+    Font.center(u.s, f, z * u.k, x + w * 0.5, cy, s, c)
+    if f.fid == Font.italic.fid || size < 14.0 { () } else { cy = cy + px(u, 2.0) }
+  }
+  cy + px(u, 14.0)
+}
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let b = bed; let room = Desk.share(u, x0, y0, w0, h0, 252.0); let sw = room.side
+  let h = room.h; let m = px(u, if Desk.narrow(u, w0) then 8.0 else 18.0)
+  let fx = round(x0 + sw + m); let fy = round(y0 + m * 0.8); let fw = trunc(w0 - sw - 2.0 * m)
+  let fh = trunc(h - m * 0.8 - px(u, 34.0)); let x = float(fx); let y = float(fy)
+  let w = float(fw); let hh = float(fh)
+  Ui.fill(
+    u, x0 + sw, y0, w0 - sw, h, Gfx.mix(u.t.paper, 0x10131F, if is_some(b.d) then 200 else 0)
+  )
+  if posing && !is_some(b.d) {
+    fall(b); window(b, fw, fh, u.k); b.new = false; tell(b, 32, #[], "home")
+    match b.d {
+      Some(d) => {
+        while Vec.size(b.q) > 0 {
+          let e = Vec.remove(b.q, 0); begin(d, e.k, e.a, e.s)
+          while d.on && d.wrong == "" { run(d, 1000000); () }
+          over_(b, d)
+        }
+      }
+      None => ()
+    }
+  }
+  match b.d {
+    Some(d) => {
+      -- it goes to the first page by itself; the rest is up to you
+      if b.iw != fw || b.ih != fh { window(b, fw, fh, u.k) }
+      if b.new {
+        u.anim = true
+        if b.moments > 0 && u.time - b.clock > 1.6 { b.new = false; tell(b, 32, #[], "home") }
+      }
+      let o = Ui.over(u, x, y, w, hh); let mx = round(u.mx) - fx; let my = round(u.my) - fy
+      if b.frame != Shell.frame_no {
+        b.frame = Shell.frame_no -- hands reach into it, each only once
+        if u.kind == 22 { live_on(u, b, d) }
+        else if u.kind == 18
+          && (o || (u.down && u.active == me)) { tell(b, 18, #[mx, my], ""); b.inside = true }
+        else if u.kind == 18 && b.inside { tell(b, 18, #[-9, -9], ""); b.inside = false }
+        else if u.pressed && !u.used && o {
+          u.used = true; u.focus = me; u.active = me
+          tell(b, 19, #[mx, my, u.button, u.mods, u.clicks], "")
+        }
+        else if u.released && u.active == me { tell(b, 20, #[mx, my, u.button], "") }
+        else if u.kind == 21
+          && o && !u.used { u.used = true; tell(b, 21, #[mx, my, round(u.wheel), u.mods], "") }
+        else if u.focus == me && !u.used && (u.kind == 17 || u.kind == 23) {
+          u.used = true
+          if u.kind == 17 && u.key == Ui.kEsc { u.focus = 0 }
+          else { tell(b, u.kind, if u.kind == 17 then #[u.key, u.mods] else #[], u.text) }
+        }
+      }
+      Shell.holds = me
+      if o { u.cursor = b.cursor; if b.types && u.focus == me { Out.typing() } }
+      if d.wrong == "" && (d.on || Vec.size(b.q) > 0 || @ld64(d.dl, 72) != 0) { u.anim = true }
+      -- half painted pages are only for those who want to see how it is done
+      let s = u.s; let slow = d.on && b.pace < 0.995 && u.time - b.since > 0.3;
+      if fx + fw <= s.cx1 && fy + fh <= s.cy1 {
+        for j in 0..fh {
+          let to = s.base + 4 * ((fy + j) * s.stride + fx)
+          if slow { fetch(d, to, 0x01000000 + 16384 * j, 4 * fw) }
+          else { @copy(to, Mem.addr(b.shown) + 8 + 4 * j * fw, 4 * fw) }
+        }
+      }
+      let c = if u.focus == me then 0xE27D60 else 0x5C6070
+      Gfx.frame(s, fx - 1, fy - 1, fw + 2, fh + 2, c)
+      Gfx.frame(s, fx - 2, fy - 2, fw + 4, fh + 4, c)
+      let say = if b.said != "" then b.said
+        else if b.waking then
+          "It comes true as soon as the dream has finished what it is doing …"
+        else if slow then Str.join(doing(d), "  ←  ")
+        else if b.moments == 0 then "falling asleep …"
+        else if b.new then "This is where you are."
+        else if u.focus == me then
+          "Your hands are in the dream. Esc, or a click outside, takes them out."
+        else ""
+      Ui.clip(u, x, y + hh, w, px(u, 30.0), fn() Ui.label(
+        u, if slow && b.said == "" && !b.waking then Font.mono else Font.italic,
+        if slow && b.said == "" && !b.waking then 12.0 else 14.0, x, y + hh + px(u, 21.0), say,
+        if b.said != "" then 0xE27D60 else 0xA9A192
+      ))
+      ()
+    }
+    None => {
+      Shell.holds = 0; let gw = fmin(px(u, 170.0), w * 0.24); let gh = fmin(gw * 1.75, hh * 0.5)
+      let top = y + fmax(px(u, 8.0), (hh - gh - px(u, 250.0)) * 0.4)
+      let cy = poem(u, x, top, w) + px(u, 10.0)
+      gate(u, x + w * 0.5 - gw * 1.35, cy, gw, gh, true, false)
+      gate(u, x + w * 0.5 + gw * 0.35, cy, gw, gh, false, false)
+      let s = if b.busy > 0 then "Falling asleep …" else "Fall asleep"
+      if Ui.button(u, x + (w - Ui.button_width(u, s)) * 0.5, cy + gh + px(u, 22.0), s, true)
+        && b.busy == 0 { b.busy = 3 }
+      if b.said != "" {
+        Font.center(
+          u.s, Font.italic, 15.0 * u.k, x + w * 0.5, cy + gh + px(u, 74.0), b.said, u.t.madder
+        )
+      }
+      if b.busy > 0 {
+        u.anim = true
+        if u.kind == 22 {
+          b.busy = b.busy - 1
+          if b.busy == 1 { b.busy = 0; Shell.after = Some(fn() fall(b)); u.anim = true }
+        }
+      }
+    }
+  }
+  panel(u, b, room.ax, room.ay, room.aw, room.ah)
+}
+fn millions(n: Int) -> String = if n < 1000000 then Str.of_int(n)
+  else if n < 10000000 then Str.fixed(float(n) / 1.0e6, 1) ++ " million"
+  else Str.of_int(n / 1000000) ++ " million"
+fn panel(u: Ui, b: Bed, x: Float, y: Float, sw: Float, h: Float) {
+  Ui.fill(u, x, y, sw, h, u.t.panel); Ui.vline(u, x + sw - 1.0, y, h, u.t.line)
+  let pad = px(u, 16.0); let w = sw - 2.0 * pad; let l = x + pad
+  Ui.scrolled(u, b.sc, 7172, x, y, sw, h, fn(top) {
+    var cy = top + px(u, 12.0)
+    fn say(s) { cy = Desk.prose(u, Font.text, 14.5, l, cy, w, s, u.t.soft) + px(u, 9.0) }
+    fn link(s, to) {
+      if Ui.link(u, Font.text, 14.5, l, cy + px(u, 14.0), s, u.t.indigo) { Shell.go(to) }
+      cy = cy + px(u, 25.0)
+    }
+    match b.d {
+      None => {
+        say(
+          "Here is a program that plays the machine on which everything here runs. The machine runs whatever is put into its memory. This universe, for example."
+        )
+        say(
+          "Press the button, and all there is in here is copied in one instant: every program, the library, this page, you being here. Then it goes on by itself, in a memory of its own, as if nothing had happened."
+        )
+        say("It is not known how one could find out from inside whether one is dreamt.")
+      }
+      Some(d) => {
+        Ui.label(
+          u, Font.text, 14.5, l, cy + px(u, 14.0),
+          Str.concat(["moment ", Str.of_int(b.moments), " of the dream"]), u.t.ink
+        )
+        cy = cy + px(u, 21.0)
+        Ui.label(
+          u, Font.text, 13.0, l, cy + px(u, 12.0),
+          Str.concat([millions(d.picks), " picks lived through"]), u.t.faint
+        )
+        cy = cy + px(u, 19.0)
+        Ui.label(
+          u, Font.text, 13.0, l, cy + px(u, 12.0),
+          if b.pace < 0.995 then Str.concat([millions(trunc(rate(b))), " picks a second"])
+          else if d.on || b.spent > 0 then
+            Str.concat(["now ", millions(trunc(b.speed)), " picks a second"])
+          else "it waits",
+          u.t.faint
+        )
+        cy = cy + px(u, 20.0)
+        Ui.label(u, Font.text, 13.0, l, cy + px(u, 13.0), "slower", u.t.faint)
+        let p = Ui.slider(u, 7173, l + px(u, 48.0), cy, w - px(u, 48.0), b.pace, 0.0, 1.0)
+        if p != b.pace { b.pace = p; b.carry = 0.0 }
+        cy = cy + px(u, 30.0)
+        say(
+          "This is no picture of the page. It is the page once more, with all its programs and its own time. Go in, turn the pages, run something, change it. Out here nothing of it happens."
+        )
+        say("Slow it down, and watch how a page is painted.")
+        -- the gates
+        let gw = fmin(px(u, 84.0), w * 0.4); let gh = gw * 1.5
+        let gap = w - 2.0 * gw - px(u, 12.0)
+        let gx2 = l + gw + fmin(gap, px(u, 28.0)) + px(u, 6.0)
+        fn door_(gx, horn, a, c) -> Bool {
+          let o = Ui.over(u, gx, cy, gw, gh + px(u, 40.0)); gate(u, gx, cy, gw, gh, horn, o)
+          Font.center(
+            u.s, Font.bold, 13.5 * u.k, gx + gw * 0.5, cy + gh + px(u, 17.0), a,
+            if o then u.t.madder else u.t.ink
+          )
+          Font.center(
+            u.s, Font.text, 12.5 * u.k, gx + gw * 0.5, cy + gh + px(u, 33.0), c, u.t.soft
+          )
+          u.name = Str.concat(["the gate ", a, ": ", c])
+          Ui.click(u, 7180 + (if horn then 1 else 0), gx, cy, gw, gh + px(u, 40.0))
+        }
+        let horn = door_(l, true, "of horn", "it comes true")
+        let ivory = door_(gx2, false, "of ivory", "let it go"); cy = cy + gh + px(u, 50.0)
+        if ivory { wake(b); u.again = true }
+        else if horn && d.wrong == "" { b.waking = true; b.pace = 1.0; u.anim = true }
+        if b.waking { u.anim = true }
+        say(
+          "What comes through the gate of horn becomes what there is. The dream takes the place of everything out here, byte by byte. If you regret it, there is still the thread of time."
+        )
+        say(
+          "You can fall asleep in there as well. Every dream is about fifteen times slower than what is around it."
+        )
+      }
+    }
+    link("How it is done", "src:Dream#run"); link("Hear her say it", "world:Singer#10")
+    cy - top + px(u, 12.0)
+  })
+}
+fn posed() -> fn() -> () {
+  let was = posing; fn() { if was { wake(bed); bed.moments = 0; bed.said = "" } }
+}
+let started = {
+  Shell.register("Dream", fn() Shell.Place { title: "The dream", view: view }); true
+}
+
+test "what is reckoned in a dream is right" {
+  let d = asleep(); let g = Boot.global("Str", "of_float"); let c = d.dl
+  let xs = #[3.141592653589793, 1.0e-300, -0.0001, 12345678.9, 2.0 / 3.0]
+  for x in xs {
+    d.fp = stack_at; @st64(d.ds + stack_at, 0, 0x20); @st64(d.ds + stack_at, 2, @bits(x))
+    d.pc = g.gaddr; d.on = true
+    while d.on { run(d, 1000); () }
+    let s = text_of(d, get(d, stack_at))
+    assert(s == Str.of_float(x), Str.concat([s, " is not ", Str.of_float(x)]))
+  }
+  ignore(c); assert(d.picks > 1000 && d.wrong == "", "picks")
+}

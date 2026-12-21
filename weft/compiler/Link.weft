@@ -1,0 +1,44 @@
+-- Code placement: every unit gets an address and a function id, then relocations are resolved.
+import Ast (..)
+import Infer (World, Mod, FnInfo)
+
+let code_limit = 0x00C00000
+let code_top = 0x60
+
+-- give every unit its place, then resolve relocations and write the code
+fn place_units(w: World, m: Mod, us: List<Gen.Piece>) {
+  for u in us {
+    let top = Mem.peek32(code_top)
+    u.uaddr = top + 8; u.uid = w.nfun; w.nfun = w.nfun + 1; Mem.poke(0x70, w.nfun)
+    let n = len(u.words)
+    if top + 16 + 4 * n > code_limit { fail("code memory is full") }
+    Mem.poke32(top, u.uid); Mem.poke32(top + 4, n | (u.frame << 24))
+    Mem.poke32(code_top, top + ((8 + 4 * n + 7) & -8))
+    match u.uglob { Some(g) => { g.gaddr = u.uaddr; g.gword = u.uid }, None => () }
+  }
+  let arr = Arr.of_list(us)
+  for u in us {
+    let ws = u.words
+    for (i, r) in u.rels {
+      match r {
+        Gen.RCallG(g) => { ws[i] = g.gaddr }
+        Gen.RCallU(k) => { ws[i] = (arr[k]).uaddr }
+        Gen.RWordU(k) => { ws[i + 1] = (arr[k]).uaddr; ws[i + 2] = (arr[k]).uid }
+        Gen.RCloG(g) => {
+          if g.gclo == 0 { g.gclo = Data.static_closure(w, g.gword, g.gaddr) }
+          ws[i + 1] = g.gclo
+        }
+        Gen.RCloU(k) => {
+          let v = arr[k]
+          if v.uclo == 0 { v.uclo = Data.static_closure(w, v.uid, v.uaddr) }
+          ws[i + 1] = v.uclo
+        }
+      }
+    }
+    for i in 0..len(ws) { Mem.poke32(u.uaddr + 4 * i, ws[i]) }
+    Vec.push(w.fninfo, FnInfo {
+      iname: u.uname, imodn: m.mname, ipos: u.upos, iaddr: u.uaddr, isize: len(ws),
+      ilines: u.lines, iid: u.uid, ivars: u.vars
+    })
+  }
+}

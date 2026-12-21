@@ -1,0 +1,318 @@
+-- Writing pages. On the left the text as it is written, on the right the page as it will be.
+-- Every page of the book can be changed here, and new ones can be begun: a link to a page that
+-- does not exist yet is an invitation to write it.
+import Ui (Ui, px)
+import Edit (Pt)
+
+type Room = {
+  name: String, ed: Edit.Edit, was: String, mut seen: Int, mut wait: Float, mut doc: Doc.Doc,
+  mut laid: Option<Doc.Laid>, sc: Ui.Scroll, mut exhibits: List<(String, Exhibit.Exhibit)>,
+  mut cells: List<Doc.Cell>, mut read: Bool
+}
+let rooms: Dict.Dict<Room> = Dict.new()
+-- lines of prose are broken before they get longer than this
+fn cols() -> Int =
+  if Desk.narrow(Shell.u, Shell.u.w) then
+    max(24, trunc((Shell.u.w / Shell.u.k - 30.0) / (Font.mono_adv * 0.0135)))
+  else 74
+let blank_page =
+  """# A page of your own
+
+Write on the one side, and it appears on the other. *Slanted*, **bold**,
+`like a program`, $e^{i\pi} + 1 = 0$, a [link](law), a note.^[Like this one.]
+
+## Other things
+
+- a list
+- with something in it
+
+> Somebody has said this.
+
+A program that can be run, and changed:
+
+```run
+List.sum(List.range(1, 101))
+```
+
+Everything that lives in the book can live here, too:
+
+!gate BIT b @ 0 1 east | This one keeps a bit.
+
+A link may lead to a page that is not there yet. [Try it](garden), and write
+that one as well.
+"""
+
+-- ------------------------------------------------------------------ lines
+fn fenced(ls: Array<String>, upto: Int) -> Bool {
+  var f = false; for i in 0..upto { if Str.starts(ls[i], "```") { f = !f } }; f
+}
+-- may this line be broken?
+fn breaks(l: String) -> Bool = !(
+  Str.starts(l, "#")
+    || Str.starts(l, "!") || Str.starts(l, "|") || Str.starts(l, "$$") || Str.starts(l, "```")
+    || Str.starts(l, "---")
+)
+-- how the next line has to begin to belong to it
+fn hang(l: String) -> String = if Str.starts(l, "> ") then "> "
+  else if Doc.is_item(l) || Str.starts(l, "  ") then "  "
+  else ""
+-- the last space before column c at which the line may be broken: what follows must not look
+-- like the beginning of something else
+fn space_before(l: String, c: Int) -> Int {
+  var k = Edit.byte_at(l, c)
+  if k >= len(l) { k = len(l) - 1 }
+  let least = len(hang(l)) + 1
+  while k > least && (l[k] != ' ' || Doc.starts_block(Str.from(l, k + 1))) { k -= 1 }
+  if k > least then k else -1
+}
+fn wrap(s: String) -> String {
+  var out = []; var code = false; var math = false
+  for l0 in Str.lines(s) {
+    if Str.starts(l0, "```") { code = !code }
+    var l = l0; let own = !code && !math && breaks(l0)
+    if !code && Str.starts(l0, "$$") && (len(l0) < 5 || !Str.ends(l0, "$$")) { math = !math }
+    else if math && Str.ends(Str.trim(l0), "$$") { math = false }
+    if own {
+      var more = true
+      while more && Code.columns(l, len(l)) > cols() {
+        let k = space_before(l, cols())
+        if k < 0 { more = false }
+        else { out = [Str.sub(l, 0, k), ..out]; l = hang(l) ++ Str.from(l, k + 1) }
+      }
+    }
+    out = [l, ..out]
+  }
+  Str.join(List.rev(out), "\n")
+}
+fn fill(e: Edit.Edit) { -- the line in which the caret stands has become too long
+  let p = e.cur; let l = Edit.line(e, p.ln)
+  if Code.columns(l, len(l)) <= cols()
+    || !breaks(l) || fenced(Vec.to_array(e.ls), p.ln) { return () }
+  let k = space_before(l, cols())
+  if k < 0 { return () }
+  let h = hang(l); Vec.set(e.ls, p.ln, Str.sub(l, 0, k))
+  Vec.insert(e.ls, p.ln + 1, h ++ Str.from(l, k + 1))
+  if p.col > k { e.cur = Pt { ln: p.ln + 1, col: p.col - k - 1 + len(h) } }
+  e.mark = e.cur; e.version = e.version + 1
+}
+fn paint(size: Float) -> fn(Ui, Float, Float, String) -> () = fn(u, x, y, s) {
+  -- what is not prose looks different
+  let c = if Str.starts(s, "#") then u.t.madder
+    else if Str.starts(s, "!") || Str.starts(s, "$$") then u.t.verdigris
+    else if Str.starts(s, "```") || Str.starts(s, "|") then u.t.murex
+    else if Str.starts(s, ">") then u.t.indigo
+    else u.t.ink
+  Font.draw(u.s, Font.mono, size * u.k, x, y, s, c); ()
+}
+
+-- ------------------------------------------------------------------ the place
+fn put_together(r: Room) {
+  -- what lives on the page goes on living, if its own text has not changed
+  let s = Edit.text(r.ed); Exhibit.keeping = true; Exhibit.before = r.exhibits
+  Exhibit.made = []; Doc.cells_before = r.cells; Doc.cells_made = []
+  match attempt(fn() Doc.parse(s)) {
+    Ok(d) => { r.doc = d; r.laid = None; r.exhibits = Exhibit.made; r.cells = Doc.cells_made }
+    Err(e) => { r.doc = Doc.parse("This cannot be read: " ++ e); r.laid = None }
+  }
+  Exhibit.keeping = false; Exhibit.before = []; Exhibit.made = []; Doc.cells_before = []
+  Doc.cells_made = []
+}
+fn room(n: String) -> Room = match Dict.get(rooms, n) {
+  Some(r) => r
+  None => {
+    let old = Dict.get(Shell.texts, n)
+    let text = match old {
+      Some(t) => wrap(t)
+      None => if n == "yours" then blank_page else Str.concat(["# ", n, "\n\n"])
+    }
+    let e = Edit.new(text); e.size = 13.5; e.gutter = false; e.paint = Some(paint(13.5))
+    let r = Room {
+      name: n, ed: e, was: if is_some(old) then text else "", seen: 0, wait: 0.0,
+      doc: Doc.parse(""), laid: None, sc: Ui.new_scroll(), exhibits: [], cells: [], read: false
+    }
+    put_together(r)
+    if !is_some(old) {
+      let ls = Vec.size(e.ls) - 1
+      if n != "yours" { e.cur = Pt { ln: ls, col: 0 }; e.mark = e.cur }
+      Shell.add_page(n, text)
+    }
+    Dict.put(rooms, n, r); r
+  }
+}
+let samples = [ -- what can be put in: its name, and what it looks like
+  ("heading", "\n## Something new\n\n"), ("list", "\n- one\n- another\n\n"),
+  ("quote", "\n> Somebody has said this.\n\n"),
+  ("table", "\n| what | how much |\n|---|---|\n| this | 1 |\n\n"),
+  ("formula", "\n$$ \\frac{a}{b} = \\sqrt{c} $$\n\n"),
+  ("program", "\n```run\nList.map(List.range(0, 10), fn(x) x * x)\n```\n\n"),
+  (
+    "proof",
+    "\n```warp run\nexample (p q : Prop) (h : p ∧ q) : q ∧ p := ⟨h.right, h.left⟩\n```\n\n"
+  ),
+  ("gate", "\n!gate CNOT a b @ 0 3 east | A gate.\n\n"),
+  ("gas", "\n!gas Ithaca | A word that falls to pieces, and comes back.\n\n"),
+  ("glass", "\n!glass\n\n"), ("judge", "\n!judge\n\n"), ("mirror", "\n!mirror\n\n"),
+  ("adder", "\n!adder\n\n"), ("vowels", "\n!vowels\n\n"), ("tower", "\n!tower\n\n"),
+  ("doors", "\n!doors 3\n\n")
+]
+fn write_(u: Ui, r: Room, x: Float, y: Float, w: Float, h: Float) { -- the side with the text
+  let e = r.ed; Ui.fill(u, x, y, w, h, u.t.panel); let pad = px(u, 14.0); var bx = x + pad
+  let by = y + px(u, 9.0)
+  if Ui.button(u, bx, by, "Read it", false) { Shell.go(r.name) }
+  bx = bx + Ui.button_width(u, "Read it") + px(u, 7.0)
+  if r.was != "" && Edit.text(e) != r.was {
+    if Ui.button(u, bx, by, "As it was", false) { Edit.set_text(e, r.was); u.again = true }
+    bx = bx + Ui.button_width(u, "As it was") + px(u, 7.0)
+  }
+  if bx + Ui.button_width(u, "Keep as a file") < x + w {
+    if Ui.button(u, bx, by, "Keep as a file", false) {
+      Out.save(r.name ++ ".txt", Edit.text(e))
+    }
+  }
+  -- the row of things that can be put in
+  var cx = x + pad; var cy = y + px(u, 60.0)
+  Ui.label(u, Font.italic, 13.0, cx, cy, "put in:", u.t.faint)
+  cx = cx + Ui.measure(u, Font.italic, 13.0, "put in:") + px(u, 10.0)
+  for (n, s) in samples {
+    let nw = Ui.measure(u, Font.text, 13.5, n)
+    if cx + nw > x + w - pad { cx = x + pad; cy = cy + px(u, 20.0) }
+    if Ui.link(u, Font.text, 13.5, cx, cy, n, u.t.indigo) {
+      Edit.remember(e, 0); let c = e.cur
+      if c.col > 0 {
+        let l = Edit.line(e, c.ln); e.cur = Pt { ln: c.ln, col: len(l) }; e.mark = e.cur
+        Edit.insert(e, "\n")
+      }
+      Edit.insert(e, s); u.focus = e.id
+    }
+    cx = cx + nw + px(u, 11.0)
+  }
+  let top = cy + px(u, 12.0); Ui.hline(u, x, top, w, u.t.line)
+  if u.focus == 0 { u.focus = e.id }
+  let v = e.version; Edit.view(u, e, x, top + px(u, 1.0), w, y + h - top - px(u, 1.0))
+  if e.version != v && u.kind == 17 && len(u.text) > 0 { fill(e) }
+}
+fn page(u: Ui, r: Room, x: Float, y: Float, w: Float, h: Float) { -- the side with the page
+  Ui.fill(u, x, y, w, h, u.t.paper); let pad = px(u, if w < px(u, 520.0) then 18.0 else 30.0)
+  let col = fmin(px(u, 680.0), w - 2.0 * pad); let cx = Math.near(x + (w - col) * 0.5)
+  let l = match r.laid {
+    Some(l) if l.width == col && l.k == u.k => l
+    _ => { let l = Doc.layout(u, r.doc, col, 0.0, 0.0); r.laid = Some(l); l }
+  }
+  Ui.scrolled(u, r.sc, r.ed.id + 5, x, y, w, h, fn(top) {
+    if Doc.draw(u, l, cx, top + px(u, 26.0), Shell.go, Shell.run_cell) {
+      r.laid = None; u.again = true
+    }
+    l.height + px(u, 120.0)
+  })
+}
+fn view(u: Ui, r: Room, x: Float, y: Float, w: Float, h: Float) {
+  let e = r.ed
+  if r.wait > 0.0 {
+    u.anim = true; r.wait = r.wait - u.dt
+    if r.wait <= 0.0 {
+      put_together(r); let n = Vec.size(e.ls)
+      if n > 0 {
+        match r.laid {
+          Some(_) => ()
+          None => {
+            let l = Doc.layout(u, r.doc, fmin(px(u, 680.0), w * 0.45), 0.0, 0.0)
+            let at_ = l.height * float(e.cur.ln) / float(n)
+            if at_ < r.sc.pos || at_ > r.sc.pos + h * 0.7 {
+              r.sc.goal = fmax(0.0, at_ - h * 0.4)
+            }
+          }
+        }
+      }
+    }
+  }
+  if Desk.narrow(u, w) {
+    let bar = px(u, 44.0)
+    let t =
+      Ui.choice(u, x + px(u, 14.0), y + px(u, 9.0), ["Write", "Read"], if r.read then 1 else 0)
+    r.read = t == 1
+    if r.read { page(u, r, x, y + bar, w, h - bar) }
+    else { write_(u, r, x, y + bar, w, h - bar) }
+  }
+  else {
+    let lw = Math.near(fmin(px(u, 640.0), w * 0.49)); write_(u, r, x, y, lw, h)
+    Ui.vline(u, x + lw, y, h, u.t.line); page(u, r, x + lw + 1.0, y, w - lw - 1.0, h)
+  }
+  -- whoever goes there now finds what has been written; only the picture beside it waits for a
+  -- pause
+  if e.version != r.seen {
+    r.seen = e.version; r.wait = 0.3; u.anim = true; Shell.add_page(r.name, Edit.text(e))
+  }
+}
+fn place(a: String) -> Shell.Place {
+  let n = if a == "" then "yours" else Str.replace(a, "/", "-"); let r = room(n)
+  Shell.Place { title: "Writing: " ++ n, view: fn(u, x, y, w, h) view(u, r, x, y, w, h) }
+}
+-- "!keep boat.c": the first program on this page that is not to be run here can be taken along
+fn first_program(s: String) -> String {
+  let i = Str.find(s, "\n```c\n", 0)
+  if i < 0 { return "" }
+  let e = Str.find(s, "\n```", i + 6); Str.sub(s, i + 6, (if e < 0 then len(s) else e) - i - 5)
+}
+fn keeping(name: String) -> Exhibit.Exhibit = Exhibit.fixed(40.0, fn(u, x, y, w, h) {
+  let n = if Str.starts(Shell.at_, "own:") then Str.from(Shell.at_, 4) else Shell.at_
+  let s = match Dict.get(Shell.texts, n) { Some(t) => first_program(t), None => "" }
+  if Ui.button(u, x, y + px(u, 4.0), "Keep it as a file", true) { Out.save(name, s) }
+  if Ui.button(
+    u, x + Ui.button_width(u, "Keep it as a file") + px(u, 8.0), y + px(u, 4.0),
+    "Copy it", false
+  ) { Out.copy(s) }
+})
+let started = {
+  Shell.register("own", fn() place(Shell.arg)); Exhibit.register("keep", keeping); true
+}
+
+test "a line is not broken where something else would begin" {
+  for s in ["# ", "- ", "> ", "1. ", "| ", "!gas ", "--- ", "``` "] {
+    for n in 60..80 {
+      let l = Str.concat([
+        Str.repeat("abc ", n / 4), Str.repeat("x", n % 4 + 1), " ", s, Str.repeat("word ", 12),
+        "end"
+      ])
+      let v = wrap(l)
+      assert(
+        List.len((Doc.parse(v)).blocks) == 1, Str.concat(["it became something else: ", v])
+      )
+      assert(Str.replace(v, "\n", " ") == l, "other words")
+    }
+  }
+}
+test "breaking lines changes nothing" {
+  -- every page of the book reads the same after its lines have been broken for writing
+  fn flat(bs: List<Doc.Block>) -> String = Str.join(
+    List.map(bs, fn(b) match b {
+      Doc.BHead(_, c, _) => "# " ++ Doc.plain(c)
+      Doc.BPara(c, _, _, _) => "p " ++ Doc.plain(c)
+      Doc.BCode(c) => "c " ++ Edit.text(c.ed)
+      Doc.BMath(s) => "m " ++ Str.join(Str.words(s), " ")
+      Doc.BQuote(q) => "q " ++ flat(q)
+      Doc.BList(_, xs) => "l " ++ Str.join(List.map(xs, flat), " - ")
+      Doc.BExhibit(_, c) => "e " ++ Doc.plain(c)
+      Doc.BRule => "--"
+      Doc.BTable(rs) => "t "
+        ++ Str.join(List.map(rs, fn(r) Str.join(List.map(r, Doc.plain), " | ")), " / ")
+    }),
+    "\n"
+  )
+  for n in Dict.keys(Shell.texts) {
+    let t = unwrap(Dict.get(Shell.texts, n), n); let v = wrap(t)
+    let a = flat((Doc.parse(t)).blocks); let b = flat((Doc.parse(v)).blocks)
+    if a != b {
+      let (x, y) =
+        unwrap(List.find(List.zip(Str.lines(a), Str.lines(b)), fn(p) fst(p) != snd(p)), n)
+      fail(Str.concat([n, ": ", x, "\nis now\n", y]))
+    }
+    for l in Str.lines(v) {
+      assert(
+        Code.columns(l, len(l)) <= cols()
+          || !breaks(l) || Str.contains(l, "```") || space_before(l, cols()) < 0
+          || Str.contains(t, l),
+        "a long line: " ++ l
+      )
+    }
+  }
+}

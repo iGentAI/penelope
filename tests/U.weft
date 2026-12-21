@@ -1,0 +1,33 @@
+type E = EB(Bool) | EI(Int) | ES(String, E)
+type X = { pos: Int, k: E, mut ty: Int }
+type D = DLeaf(Int, List<(Int, Int)>) | DSwitch(Int, List<(Int, D)>, Option<D>) | DIf(Int, D, D)
+type C = CI(Int) | CIf(C, C, C) | COp(Int, List<C>)
+fn say(s: String) { @sys(1, s) }
+fn check(name: String, got: Int, want: Int) { if got != want { say(Str.concat(["WRONG ", name, ": ", Str.of_int(got), " instead of ", Str.of_int(want)])) } else { say("ok " ++ name) } }
+fn low(e: X) -> C = match e.k { EI(_) => lower(e), _ => lower(e) }
+fn lower(e: X) -> C { let pos = e.pos; match e.k { EB(b) => CI(if b then 1 else 0), EI(n) => CI(n), ES(_, x) => COp(pos, [CI(1)]) } }
+fn ev(c: C) -> Int = match c { CI(n) => n, CIf(a, b, d) => if ev(a) != 0 then ev(b) else ev(d), COp(n, xs) => n + List.len(xs) }
+fn mkx(k) = X { pos: 7, k: k, ty: 0 }
+fn decide(bodies: List<fn() -> C>, t: D) -> C {
+  let n = List.len(bodies); let uses = Arr.make(n, 0)
+  let bs = Arr.of_list(bodies); let shared = Arr.make(n, [])
+  fn emit(t) = match t {
+    DLeaf(i, bd) => if uses[i] > 1 { shared[i] = List.map(bd, fst); CI(-5) } else { List.foldr(bd, bs[i](), fn(b, r) COp(fst(b), [r])) }
+    DIf(c, a, b) => { let x = emit(a); CIf(CI(c), x, emit(b)) }
+    DSwitch(c, [(_, x)], None) => emit(x)
+    DSwitch(c, [(0, x), (1, y)], None) => { let a = emit(x); CIf(CI(c), emit(y), a) }
+    DSwitch(c, _, _) => CI(c)
+  }
+  emit(t)
+}
+fn run() {
+  let bs = Arr.of_list(List.map([1, 2, 3], fn(a) fn() a * 10))
+  check("array of closures", bs[1](), 20)
+  check("low bool", ev(low(mkx(EB(true)))), 1)
+  let arms = List.map([mkx(EB(true)), mkx(EI(42))], fn(a) fn() low(a))
+  check("leaf", ev(decide(arms, DLeaf(1, []))), 42)
+  check("if", ev(decide(arms, DIf(1, DLeaf(0, []), DLeaf(1, [])))), 1)
+  check("switch", ev(decide(arms, DSwitch(0, [(0, DLeaf(1, [])), (1, DLeaf(0, []))], None))), 42)
+  check("switch 1", ev(decide(arms, DSwitch(1, [(0, DLeaf(1, [])), (1, DLeaf(0, []))], None))), 1)
+  check("binds", ev(decide(arms, DLeaf(1, [(3, 4)]))), 4)
+}

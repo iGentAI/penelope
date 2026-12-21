@@ -1,0 +1,46 @@
+-- Growable vectors.
+
+type Vec<a> = { mut n: Int, mut a: Array<a> }
+
+fn new() -> Vec<a> = Vec { n: 0, a: Arr.make(8, @cast(0)) }
+fn size(v: Vec<a>) -> Int = v.n
+fn push(v: Vec<a>, x: a) {
+  if v.n == len(v.a) {
+    let b = Arr.make(v.n * 2, @cast(0))
+    Arr.blit(v.a, 0, b, 0, v.n)
+    v.a = b
+  }
+  v.a[v.n] = x
+  v.n = v.n + 1
+}
+fn get(v: Vec<a>, i: Int) -> a { if i >= v.n { fail("Vec.get out of range") }; v.a[i] }
+fn set(v: Vec<a>, i: Int, x: a) { if i >= v.n { fail("Vec.set out of range") }; v.a[i] = x }
+fn pop(v: Vec<a>) -> a {
+  if v.n == 0 { fail("Vec.pop of an empty vector") }
+  v.n = v.n - 1; let x = v.a[v.n]; v.a[v.n] = @cast(0); x
+}
+fn top(v: Vec<a>) -> a = get(v, v.n - 1)
+fn clear(v: Vec<a>) { for i in 0..v.n { v.a[i] = @cast(0) }; v.n = 0 }
+fn truncate(v: Vec<a>, n: Int) { while v.n > n { pop(v) } }
+fn to_array(v: Vec<a>) -> Array<a> = Arr.sub(v.a, 0, v.n)
+fn to_list(v: Vec<a>) -> List<a> {
+  var r = []; var i = v.n - 1; while i >= 0 { r = [v.a[i], ..r]; i -= 1 }; r
+}
+fn of_list(xs: List<a>) -> Vec<a> { let v = new(); for x in xs { push(v, x) }; v }
+fn each(v: Vec<a>, f: fn(a) -> b) { for i in 0..v.n { f(v.a[i]) } }
+fn insert(v: Vec<a>, i: Int, x: a) {
+  if i < 0 || i > v.n { fail("Vec.insert out of range") }
+  push(v, x)
+  var j = v.n - 1
+  while j > i { v.a[j] = v.a[j - 1]; j -= 1 }
+  v.a[i] = x
+}
+fn remove(v: Vec<a>, i: Int) -> a {
+  let x = get(v, i)
+  for j in i..v.n - 1 { v.a[j] = v.a[j + 1] }
+  pop(v)
+  x
+}
+fn sort(v: Vec<a>, lt: fn(a, a) -> Bool) {
+  let a = to_array(v); Arr.sort(a, lt); Arr.blit(a, 0, v.a, 0, v.n)
+}

@@ -1,0 +1,68 @@
+-- Arrays: fixed length, mutable, indexed with a[i] (bounds checked by the machine).
+
+fn make(n: Int, x: a) -> Array<a> {
+  if n < 0 { fail("Arr.make: negative length") }
+  let r = Mem.alloc(n << 32, n * 8)
+  var i = 0
+  while i < n { @st64(r, i + 1, x); i += 1 }
+  r
+}
+-- an array of raw words (Int or Float) that the garbage collector never scans
+fn raw(n: Int, x: a) -> Array<a> {
+  if n < 0 { fail("Arr.raw: negative length") }
+  let r = Mem.alloc((n << 32) | 0x200, n * 8)
+  var i = 0
+  while i < n { @st64(r, i + 1, x); i += 1 }
+  r
+}
+fn init(n: Int, f: fn(Int) -> a) -> Array<a> {
+  let r = make(n, @cast(0))
+  for i in 0..n { r[i] = f(i) }
+  r
+}
+fn copy(a: Array<a>) -> Array<a> {
+  let n = len(a)
+  let r = Mem.alloc(@ld64(a, 0) & -16711681, n * 8)
+  @copy(@cast(r) + 8, @cast(a) + 8, n * 8)
+  r
+}
+-- copy n elements between arrays (or within one)
+fn blit(src: Array<a>, i: Int, dst: Array<a>, j: Int, n: Int) {
+  if n < 0 || i < 0 || j < 0 || i + n > len(src) || j + n > len(dst) {
+    fail("Arr.blit out of range")
+  }
+  @copy(@cast(dst) + 8 + 8 * j, @cast(src) + 8 + 8 * i, 8 * n)
+}
+fn sub(a: Array<a>, i: Int, n: Int) -> Array<a> {
+  let r = make(n, @cast(0)); blit(a, i, r, 0, n); r
+}
+fn fill(a: Array<a>, x: a) { for i in 0..len(a) { a[i] = x } }
+fn map(a: Array<a>, f: fn(a) -> b) -> Array<b> = init(len(a), fn(i) f(a[i]))
+fn of_list(xs: List<a>) -> Array<a> {
+  let r = make(List.len(xs), @cast(0)); var i = 0
+  for x in xs { r[i] = x; i += 1 }
+  r
+}
+fn to_list(a: Array<a>) -> List<a> {
+  var r = []; var i = len(a) - 1; while i >= 0 { r = [a[i], ..r]; i -= 1 }; r
+}
+fn swap(a: Array<a>, i: Int, j: Int) { let t = a[i]; a[i] = a[j]; a[j] = t }
+
+-- in-place heap sort by a strict order lt
+fn sort(a: Array<a>, lt: fn(a, a) -> Bool) {
+  let n = len(a)
+  fn sift(i0, m) {
+    var i = i0
+    loop {
+      var c = 2 * i + 1
+      if c >= m { return () }
+      if c + 1 < m && lt(a[c], a[c + 1]) { c += 1 }
+      if !lt(a[i], a[c]) { return () }
+      swap(a, i, c); i = c
+    }
+  }
+  var i = n / 2 - 1
+  while i >= 0 { sift(i, n); i -= 1 }
+  var m = n - 1
+  while m > 0 { swap(a, 0, m); sift(0, m); m -= 1 }
+}

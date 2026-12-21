@@ -1,0 +1,88 @@
+# Weft
+
+Everything here is written in Weft: the letters, this page, the worlds, the compiler. Each of the cells below is a program. Change it and press *Run*, or *Ctrl+Enter*.
+
+## Values
+
+```weft run
+fn fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2)
+List.map(List.range(0, 20), fib)
+```
+
+Nobody has to say that `fib` takes a number and gives one. The compiler finds out, and if two things do not fit it says so before the program runs. Try `fib("ten")`.
+
+```weft run
+let words = Str.words("sing to me of the man muse the man of twists and turns")
+let longest = List.fold(words, "", fn(a, w) if len(w) > len(a) then w else a)
+"The longest of ${List.len(words)} words is ${longest}."
+```
+
+## Types of your own
+
+A type says in which ways a thing can be made. `match` goes through these ways, and the compiler notices when you have forgotten one.
+
+```weft run
+type Tree = Leaf | Node(Tree, Int, Tree)
+
+fn put(t, x) = match t {
+  Leaf => Node(Leaf, x, Leaf)
+  Node(l, y, r) => if x < y then Node(put(l, x), y, r) else Node(l, y, put(r, x))
+}
+fn walk(t) = match t { Leaf => [], Node(l, x, r) => List.append(walk(l), [x, ..walk(r)]) }
+fn main() = walk(List.fold([5, 2, 8, 1, 9, 3], Leaf, put))
+```
+
+## Things that change
+
+`let` gives a name to a value for good. `var` makes one that can change. Loops, arrays and tables are there when they are the right thing.
+
+```weft run
+fn primes(n: Int) -> List<Int> {
+  let sieve = Arr.make(n + 1, true)
+  var found = []
+  for i in 2..n + 1 {
+    if sieve[i] {
+      found = [i, ..found]
+      var k = i * i
+      while k <= n { sieve[k] = false; k += i }
+    }
+  }
+  List.rev(found)
+}
+fn main() = primes(100)
+```
+
+## Pictures
+
+If the answer is a picture, it is shown, and goes on living in the page. It gets the rectangle it may draw in, and `u`, which knows the pointer, the keys and the time.
+
+```weft run
+Exhibit.fixed(180.0, fn(u, x, y, w, h) {
+  u.anim = true
+  for i in 0..90 {
+    let a = float(i) / 90.0
+    let wave = Math.sin(a * 9.0 + u.time * 1.3) * Math.cos(a * 4.0 - u.time)
+    let colour = Gfx.hsv(a + u.time * 0.05, 0.6, 0.85)
+    Gfx.disc(u.s, x + w * a, y + h * (0.5 + 0.38 * wave), Ui.px(u, 5.0), colour, 230)
+  }
+})
+```
+
+Try to let the dots follow the pointer: `u.mx` and `u.my` say where it is.
+
+## Failing
+
+Whatever goes wrong stops the computation, up to whoever is prepared for it.
+
+```weft run
+fn half(n) = if n % 2 == 0 then n / 2 else fail("${n} has no half here")
+fn main() = [
+  attempt(fn() half(10)),
+  attempt(fn() half(7)),
+  attempt(fn() half(#[1, 2, 3][5]))
+]
+```
+
+## Going on
+
+The [Workshop](src:List) shows every program there is. Press a name with *Ctrl* and you go to where it comes from. The easiest way to begin something of your own is the page [Mine](src:Mine): it is a small world already.

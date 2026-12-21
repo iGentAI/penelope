@@ -1,0 +1,39 @@
+# The day
+
+This place was made in one day, from noon to noon. A gold mark stands for something that had not been there before, a red one for an error that was found.
+
+!day | The line tells of how many functions the universe consisted. Move along it, or go from one mark to the next.
+
+## What went wrong
+
+The errors are the best part of such a day. Each of them had been taken for something else until then, mostly for a success.
+
+**Dice that threw only zeros.** The first gates of the Loom had passed 1,480 tests. Then it turned out that the dice were bad: the last bits of their numbers were nearly always 0. A gate that is given only zeros has nothing to do, and does it without fault. Since then every test makes sure of its dice first, and fails if too little has happened in it.
+
+**Noted before it was read.** Light that walks was compared with light that takes short cuts. The result was written down as evidence while the program was still running. It said *WRONG*. The two had only stopped at different places; but when they were made to stop at the same one, a real error came to light: whoever was turned round exactly at the end of a gate was thought to have left it already.
+
+**The answer from another past.** Somebody goes back, writes another program at the same place, runs it, and gets the answer of the first one. The quick machine had kept its translation by the address at which the program lay. It had not known that there is more than one history. Now each translation remembers the words that it was made from.
+
+**One answer in 273.** The question *why* was put to 273 places in memory, and the answers were compared with a list of every single thing that had been written, 283 million rows. One was wrong. A twin that looks into the past had begun with the next moment while the last one was not quite over. That changed almost nothing. Without the list nobody would ever have known.
+
+**A function that hands itself on.** A small function inside another one, which needs nothing from there, gets nothing from the compiler: that saves an instruction. But if it passes *itself* on, it does need something. The compiler had not thought of that since half past two in the afternoon. Through three generations it had compiled itself like that, and more than three thousand functions besides, and not one of them had ever done such a thing. The first one was in a test that was to find out whether long lines on these pages are broken in the right places.
+
+**A door that had only been painted.** Links that lead to the lens did nothing for those who come by way of the browser, or with a program that reads aloud. They had been made for them an hour before.
+
+**On the doorstep.** Light that is turned round finds back, wherever it is. That had been tried at many hundreds of places. But if it stood just before a gate, and had met nothing of it yet, it was thought to be inside, and was led out by the wrong way. The law had not failed; only the book had, in which it was noted where the light is.
+
+**The kernel was right.** For a proof a crosspoint had been drawn once more, and a vane in it stood on the wrong side. No test could notice that, for the tests have a picture of their own, and in theirs it was right. The kernel refused the proof. It was suspected first.
+
+**A signpost to the first line.** Links to a theorem led to the right page, but only to its beginning. A text that nobody has looked at yet has no height, and so there was no way down. Whoever came a second time got where he wanted to go; that is why it took thirteen hours until somebody noticed.
+
+## What was thrown away
+
+A whole memory: the first one was a square with long lines instead of a tree. It worked, one light had written into it and read from it, and it could be run backwards. But the way to a bit was too long, and too much of it was without use. The tree took forty minutes, and with the square went all that had been found out about it.
+
+Two programs that seek a law. A bow that bent as beams do, but not when the arrow was thin. A first voice that nobody could have understood.
+
+## How it was looked at
+
+Whoever made this cannot sit down in front of it. It had pictures taken by a program, many hundreds of them, and looked at those, and it had other programs press the buttons. If you notice something at the first glance that should have been noticed, that is the reason.
+
+What was believed, and on what grounds, is told [on the page before](making).

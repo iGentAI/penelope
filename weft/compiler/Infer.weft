@@ -1,0 +1,971 @@
+-- Type inference. Hindley-Milner with levels; expected types are pushed inwards; operators are
+-- overloaded over a few built-in types and decided when a definition is complete; definitions
+-- are inferred on demand and generalised by strongly connected component (Tarjan).
+import Ast (..)
+
+type Imp = { imod: Mod, inames: List<String>, iall: Bool }
+type Mod = {
+  mname: String, mut msrc: String, vals: Dict.Dict<Global>, ctors: Dict.Dict<Ctor>,
+  types: Dict.Dict<TyDef>,
+  mut imps: List<Imp>, mut order: List<Global>, mut tests: List<(String, Global)>,
+  mut mdoc: String
+}
+type World = {
+  mods: Dict.Dict<Mod>, mut nid: Int, mut nfun: Int,
+  tInt: Ty, tFloat: Ty, tBool: Ty, tString: Ty, tBytes: Ty, dArray: TyDef,
+  strs: Dict.Dict<Int>, mut roots: List<Ty>, mut fninfo: Vec.Vec<FnInfo>, mut data: Int
+}
+type FnInfo = {
+  iname: String, imodn: String, ipos: Int, iaddr: Int, isize: Int, ilines: String, iid: Int,
+  ivars: String
+}
+
+type FnCx = { cfn: Fn, fret: Ty }
+type Cx = {
+  w: World, m: Mod, mut scope: List<(String, Local)>, mut tvs: List<(String, Ty)>,
+  mut strict: Bool, mut fns: List<FnCx>,
+  mut later: List<fn(Bool) -> Bool>, mut nums: List<TV>, mut level: Int, mut depth: Int,
+  mut cur: Option<Global>,
+  mut pvars: List<(String, Local)>, stack: Vec.Vec<Global>, mut counter: Int,
+  mut aliases: List<(Int, fn() -> ())>, mut forcing: List<Int>
+}
+
+fn new_world() -> World {
+  fn b(n, i, k) = TyDef { tname: n, tid: i, nparams: k, tk: KBuiltin }
+  World {
+    mods: Dict.new(), nid: 100, nfun: 1,
+    tInt: TCon(b("Int", 1, 0), []), tFloat: TCon(b("Float", 2, 0), []),
+    tBool: TCon(b("Bool", 3, 0), []),
+    tString: TCon(b("String", 4, 0), []), tBytes: TCon(b("Bytes", 5, 0), []),
+    dArray: b("Array", 6, 1),
+    strs: Dict.new(), roots: [], fninfo: Vec.new(), data: 0
+  }
+}
+fn new_mod(name: String, src: String) -> Mod =
+  Mod {
+    mname: name, msrc: src, vals: Dict.new(), ctors: Dict.new(), types: Dict.new(), imps: [],
+    order: [], tests: [], mdoc: ""
+  }
+fn new_cx(w: World, m: Mod) -> Cx =
+  Cx {
+    w: w, m: m, scope: [], tvs: [], strict: false, fns: [], later: [], nums: [], level: 0,
+    depth: -1, cur: None, pvars: [], stack: Vec.new(), counter: 0, aliases: [], forcing: []
+  }
+
+fn err(cx: Cx, pos: Int, msg: String) -> a = error_at(cx.m.mname, cx.m.msrc, pos, msg)
+fn fresh_id(w: World) -> Int { w.nid = w.nid + 1; w.nid }
+fn fresh(cx: Cx) -> Ty = TVar(TV { id: fresh_id(cx.w), link: TNone, level: cx.level, cls: 0 })
+let unit = TTup([])
+fn array_of(cx: Cx, t: Ty) -> Ty = TCon(cx.w.dArray, [t])
+fn prelude(cx: Cx, name: String) -> TyDef {
+  let m = if cx.m.mname == "Prelude" then cx.m
+    else match Dict.get(cx.w.mods, "Prelude") { Some(p) => p, None => cx.m }
+  match Dict.get(m.types, name) { Some(d) => d, None => fail("the Prelude lacks " ++ name) }
+}
+fn list_of(cx: Cx, t: Ty) -> Ty = TCon(prelude(cx, "List"), [t])
+
+-- ------------------------------------------------------------------ unification
+fn class_bit(d: TyDef) -> Int =
+  match d.tname { "Int" => 1, "Float" => 2, "String" => 4, "Prelude.List" => 8, _ => 0 }
+fn occurs(v: TV, t0: Ty) -> Bool = match resolve(t0) { -- also lowers levels
+  TVar(u) => {
+    if u.id == v.id { true } else { if u.level > v.level { u.level = v.level }; false }
+  }
+  TCon(_, ts) => List.any(ts, fn(t) occurs(v, t))
+  TFun(ps, r) => List.any(ps, fn(t) occurs(v, t)) || occurs(v, r)
+  TTup(ts) => List.any(ts, fn(t) occurs(v, t))
+  _ => false
+}
+fn bind(v: TV, t: Ty) -> Bool {
+  if v.cls != 0 {
+    match t {
+      TCon(d, _) => { if class_bit(d) & v.cls == 0 { return false } }, _ => return false
+    }
+  }
+  if occurs(v, t) { return false }
+  v.link = t
+  true
+}
+fn unify_all(xs: List<Ty>, ys: List<Ty>) -> Bool = match (xs, ys) {
+  ([], []) => true
+  ([x, ..xr], [y, ..yr]) => unify(x, y) && unify_all(xr, yr)
+  _ => false
+}
+fn unify(a0: Ty, b0: Ty) -> Bool {
+  let a = resolve(a0); let b = resolve(b0)
+  match (a, b) {
+    (TVar(v), TVar(u)) => {
+      if v.id == u.id { return true }
+      let c = if v.cls == 0 then u.cls else if u.cls == 0 then v.cls else v.cls & u.cls
+      if c == 0 && v.cls != 0 && u.cls != 0 { return false }
+      if v.level < u.level { u.level = v.level }
+      u.cls = c; v.link = b; true
+    }
+    (TVar(v), t) => bind(v, t)
+    (t, TVar(v)) => bind(v, t)
+    (TCon(d, xs), TCon(e, ys)) => d.tid == e.tid && unify_all(xs, ys)
+    (TFun(ps, r), TFun(qs, s)) => unify_all(ps, qs) && unify(r, s)
+    (TTup(xs), TTup(ys)) => unify_all(xs, ys)
+    (TGen(i), TGen(j)) => i == j
+    _ => false
+  }
+}
+fn want(cx: Cx, pos: Int, exp: Ty, act: Ty) {
+  if !unify(exp, act) {
+    err(cx, pos, Str.concat(["expected ", show_ty(exp), " but this is ", show_ty(act)]))
+  }
+}
+fn constrain(cx: Cx, pos: Int, t0: Ty, cls: Int, what: String) {
+  match resolve(t0) {
+    TVar(v) => {
+      let c = if v.cls == 0 then cls else v.cls & cls
+      if c == 0 { err(cx, pos, what ++ " cannot be applied here") }
+      v.cls = c; cx.nums = [v, ..cx.nums]
+    }
+    TCon(d, _) => {
+      if class_bit(d) & cls == 0 {
+        err(cx, pos, Str.concat([what, " cannot be applied to ", show_ty(t0)]))
+      }
+    }
+    _ => err(cx, pos, Str.concat([what, " cannot be applied to ", show_ty(t0)]))
+  }
+}
+
+fn subst(ts: Array<Ty>, t: Ty) -> Ty = match t {
+  TGen(i) => ts[i]
+  TCon(_, []) => t
+  TCon(d, xs) => TCon(d, List.map(xs, fn(x) subst(ts, x)))
+  TFun(ps, r) => TFun(List.map(ps, fn(x) subst(ts, x)), subst(ts, r))
+  TTup(xs) => TTup(List.map(xs, fn(x) subst(ts, x)))
+  TVar(v) => match v.link { TNone => t, u => subst(ts, u) }
+  TNone => t
+}
+fn fresh_args(cx: Cx, n: Int) -> Array<Ty> = Arr.init(n, fn(_) fresh(cx))
+fn inst(cx: Cx, s: Scheme) -> Ty =
+  if s.nq == 0 then s.sty else subst(fresh_args(cx, s.nq), s.sty)
+
+fn generalise(level: Int, t0: Ty) -> Scheme {
+  var ids = []; var n = 0
+  fn go(t) = match resolve(t) {
+    TVar(v) => if v.level >= level {
+      match List.find(ids, fn(p) fst(p) == v.id) {
+        Some((_, i)) => TGen(i)
+        None => { let i = n; ids = [(v.id, i), ..ids]; n += 1; TGen(i) }
+      }
+    } else { TVar(v) }
+    TCon(d, ts) => TCon(d, List.map(ts, go))
+    TFun(ps, r) => { let qs = List.map(ps, go); TFun(qs, go(r)) }
+    TTup(ts) => TTup(List.map(ts, go))
+    u => u
+  }
+  let s = go(t0)
+  Scheme { nq: n, sty: s }
+}
+fn ground(t0: Ty) { -- a value that is not generalised keeps its open variables
+  match resolve(t0) {
+    TVar(v) => { v.level = 0 }
+    TCon(_, ts) => List.each(ts, ground)
+    TFun(ps, r) => { List.each(ps, ground); ground(r) }
+    TTup(ts) => List.each(ts, ground)
+    _ => ()
+  }
+}
+
+-- ------------------------------------------------------------------ scoping
+fn module(cx: Cx, pos: Int, name: String) -> Mod =
+  if name == cx.m.mname then cx.m
+  else match Dict.get(cx.w.mods, name) {
+    Some(m) => m, None => err(cx, pos, "unknown module " ++ name)
+  }
+fn search(cx: Cx, pos: Int, q: String, name: String, tbl: fn(Mod) -> Dict.Dict<a>) -> Option<a> {
+  if q != "" { return Dict.get(tbl(module(cx, pos, q)), name) }
+  match Dict.get(tbl(cx.m), name) { Some(x) => return Some(x), None => () }
+  for im in cx.m.imps {
+    if im.iall || List.contains(im.inames, name) {
+      match Dict.get(tbl(im.imod), name) { Some(x) => return Some(x), None => () }
+    }
+  }
+  match Dict.get(cx.w.mods, "Prelude") { Some(p) => Dict.get(tbl(p), name), None => None }
+}
+fn find_val(cx: Cx, pos: Int, q: String, name: String) -> Option<Global> =
+  search(cx, pos, q, name, fn(m) m.vals)
+fn find_ctor(cx: Cx, pos: Int, q: String, name: String) -> Ctor =
+  match search(cx, pos, q, name, fn(m) m.ctors) {
+    Some(c) => c, None => err(cx, pos, "unknown constructor " ++ name)
+  }
+fn builtin_type(cx: Cx, name: String) -> Option<TyDef> {
+  fn d(t) = match t { TCon(x, _) => Some(x), _ => None }
+  match name {
+    "Int" => d(cx.w.tInt), "Float" => d(cx.w.tFloat), "Bool" => d(cx.w.tBool)
+    "String" => d(cx.w.tString), "Bytes" => d(cx.w.tBytes), "Array" => Some(cx.w.dArray)
+    _ => None
+  }
+}
+fn find_type(cx: Cx, pos: Int, q: String, name: String) -> TyDef {
+  if q == "" { match builtin_type(cx, name) { Some(d) => return d, None => () } }
+  match search(cx, pos, q, name, fn(m) m.types) {
+    Some(d) => d, None => err(cx, pos, "unknown type " ++ name)
+  }
+}
+
+-- an alias defined further down is converted when it is first needed
+fn force_alias(cx: Cx, pos: Int, d: TyDef) {
+  if List.contains(cx.forcing, d.tid) {
+    err(cx, pos, "the alias " ++ short_name(d.tname) ++ " refers to itself")
+  }
+  match List.find(cx.aliases, fn(a) fst(a) == d.tid) {
+    Some((_, f)) => {
+      let tvs = cx.tvs; cx.forcing = [d.tid, ..cx.forcing]; f()
+      cx.forcing = List.tail(cx.forcing); cx.tvs = tvs
+      cx.aliases = List.filter(cx.aliases, fn(a) fst(a) != d.tid)
+    }
+    None => ()
+  }
+}
+fn conv(cx: Cx, te: TyE) -> Ty = match te {
+  AVar(n) => match List.find(cx.tvs, fn(p) fst(p) == n) {
+    Some((_, t)) => t
+    None => {
+      if cx.strict { fail("type variable " ++ n ++ " is not a parameter of this type") }
+      let t = fresh(cx); cx.tvs = [(n, t), ..cx.tvs]; t
+    }
+  }
+  AFun(ps, r) => { let qs = List.map(ps, fn(p) conv(cx, p)); TFun(qs, conv(cx, r)) }
+  ATup(ts) => TTup(List.map(ts, fn(t) conv(cx, t)))
+  ACon(_, "", "Unit", []) => unit
+  ACon(pos, q, n, args) => {
+    let d = find_type(cx, pos, q, n)
+    if List.len(args) != d.nparams {
+      err(cx, pos, Str.concat(["type ", n, " takes ", Str.of_int(d.nparams), " parameters"]))
+    }
+    let ts = List.map(args, fn(t) conv(cx, t))
+    force_alias(cx, pos, d)
+    match d.tk { KAlias(t) => subst(Arr.of_list(ts), t), _ => TCon(d, ts) }
+  }
+}
+
+fn new_local(cx: Cx, pos: Int, name: String, t: Ty, m: Bool) -> Local =
+  Local {
+    lid: fresh_id(cx.w), lname: name, lty: t, lmut: m, ldepth: cx.depth, boxed: false,
+    lfn: None, lpos: pos
+  }
+fn has_cap(ls: List<Local>, id: Int) -> Bool = List.any(ls, fn(l) l.lid == id)
+fn is_self(f: Fn, id: Int) -> Bool = match f.selfl { Some(l) => l.lid == id, None => false }
+fn capture(cx: Cx, l: Local) { -- note l in every function between here and its home
+  for c in cx.fns {
+    let f = c.cfn
+    if f.fdepth <= l.ldepth || is_self(f, l.lid) { return () }
+    if !has_cap(f.caps, l.lid) { f.caps = [l, ..f.caps] }
+    if l.lmut { l.boxed = true }
+  }
+}
+
+-- ------------------------------------------------------------------ patterns
+fn pat_local(cx: Cx, pos: Int, n: String, t: Ty) -> Local =
+  match List.find(cx.pvars, fn(p) fst(p) == n) {
+    Some((_, l)) => { want(cx, pos, l.lty, t); l }
+    None => { let l = new_local(cx, pos, n, t, false); cx.pvars = [(n, l), ..cx.pvars]; l }
+  }
+fn ctor_inst(cx: Cx, c: Ctor) -> (List<Ty>, Ty) {
+  let ts = fresh_args(cx, c.cdef.nparams)
+  (List.map(c.cargs, fn(t) subst(ts, t)), TCon(c.cdef, Arr.to_list(ts)))
+}
+fn rec_def(cx: Cx, pos: Int, q: String, n: String) -> (TyDef, List<FieldDef>) {
+  let d = find_type(cx, pos, q, n)
+  match d.tk { KRec(fs) => (d, fs), _ => err(cx, pos, n ++ " is not a record type") }
+}
+fn field(cx: Cx, pos: Int, d: TyDef, fs: List<FieldDef>, n: String) -> FieldDef =
+  match List.find(fs, fn(f) f.fname == n) {
+    Some(f) => f, None => err(cx, pos, Str.concat([short_name(d.tname), " has no field ", n]))
+  }
+fn pat_names(q: Pat) -> List<String> { -- sorted
+  fn go(q) -> List<String> = match q.pk {
+    PVar(n) => [n]
+    PAs(n, a) => [n, ..go(a)]
+    PTuple(ps) => List.flat_map(ps, go)
+    PCtor(_, _, Some(ps)) => List.flat_map(ps, go)
+    PRec(_, _, fs) => List.flat_map(fs, fn(f) go(snd(f)))
+    PList(ps, tl) =>
+      List.append(List.flat_map(ps, go), match tl { Some(p) => go(p), None => [] })
+    POr(alts) => go(List.head(alts))
+    _ => []
+  }
+  List.sort(go(q), fn(a, b) a <= b)
+}
+fn pat(cx: Cx, q: Pat, t: Ty) {
+  q.pty = t
+  match q.pk {
+    PAny => ()
+    PVar(n) => { q.pr = RLocal(pat_local(cx, q.ppos, n, t)) }
+    PInt(_) => want(cx, q.ppos, t, cx.w.tInt)
+    PRange(_, _) => want(cx, q.ppos, t, cx.w.tInt)
+    PBool(_) => want(cx, q.ppos, t, cx.w.tBool)
+    PStr(_) => want(cx, q.ppos, t, cx.w.tString)
+    PAs(n, a) => { q.pr = RLocal(pat_local(cx, q.ppos, n, t)); pat(cx, a, t) }
+    PTuple(ps) => {
+      let ts = List.map(ps, fn(_) fresh(cx)); want(cx, q.ppos, t, TTup(ts))
+      List.map2(ps, ts, fn(p, u) pat(cx, p, u)); ()
+    }
+    PCtor(m, n, args) => {
+      let c = find_ctor(cx, q.ppos, m, n); let (ts, r) = ctor_inst(cx, c)
+      q.pr = RCtor(c); want(cx, q.ppos, t, r)
+      let ps = match args { Some(ps) => ps, None => [] }
+      if List.len(ps) != c.carity {
+        err(cx, q.ppos, Str.concat([n, " takes ", Str.of_int(c.carity), " arguments"]))
+      }
+      List.map2(ps, ts, fn(p, u) pat(cx, p, u)); ()
+    }
+    PRec(m, n, fs) => {
+      let (d, defs) = rec_def(cx, q.ppos, m, n); let ts = fresh_args(cx, d.nparams)
+      want(cx, q.ppos, t, TCon(d, Arr.to_list(ts)))
+      for (fnm, p) in fs {
+        let f = field(cx, p.ppos, d, defs, fnm); pat(cx, p, subst(ts, f.fty))
+      }
+    }
+    PList(ps, tl) => {
+      let a = fresh(cx); want(cx, q.ppos, t, list_of(cx, a))
+      for p in ps { pat(cx, p, a) }
+      match tl { Some(p) => pat(cx, p, t), None => () }
+    }
+    POr(alts) => {
+      let names = pat_names(List.head(alts))
+      for p in alts {
+        if pat_names(p) != names {
+          err(cx, p.ppos, "the alternatives of a pattern must bind the same names")
+        }
+        pat(cx, p, t)
+      }
+    }
+  }
+}
+-- check a pattern and bring its names into scope
+fn bind_pat(cx: Cx, q: Pat, t: Ty) {
+  cx.pvars = []; pat(cx, q, t); cx.scope = List.append(cx.pvars, cx.scope); cx.pvars = []
+}
+
+-- ------------------------------------------------------------------ expressions
+-- decisions that need a type which is not known yet
+fn postpone(cx: Cx, f: fn(Bool) -> Bool) { if !f(false) { cx.later = [f, ..cx.later] } }
+fn settle(cx: Cx, final: Bool) {
+  loop {
+    let fs = List.rev(cx.later); let n = List.len(fs)
+    cx.later = []
+    for f in fs { if !f(false) { cx.later = [f, ..cx.later] } }
+    if List.len(cx.later) == 0 || List.len(cx.later) >= n { break }
+  }
+  if final {
+    for v in cx.nums { default_num(cx, v) }
+    cx.nums = []
+    if !List.is_empty(cx.later) {
+      let fs = List.rev(cx.later); cx.later = []
+      for f in fs { if !f(false) { f(true) } }
+      settle(cx, true)
+    }
+  }
+}
+fn default_num(cx: Cx, v0: TV) {
+  match resolve(TVar(v0)) {
+    TVar(v) => {
+      let c = v.cls
+      if c != 0 {
+        v.link = if c & 1 != 0 then cx.w.tInt
+          else if c & 2 != 0 then cx.w.tFloat
+          else if c & 4 != 0 then cx.w.tString
+          else list_of(cx, fresh(cx))
+      }
+    }
+    _ => ()
+  }
+}
+
+fn record_with(cx: Cx, f: String) -> List<TyDef> {
+  -- visible record types having field f, own module first
+  var r = []
+  fn scan(m) {
+    for d in m.types.vals {
+      if @cast(d) != 0 {
+        match d.tk {
+          KRec(fs) => { if List.any(fs, fn(x) x.fname == f) { r = [d, ..r] } }, _ => ()
+        }
+      }
+    }
+  }
+  scan(cx.m)
+  if !List.is_empty(r) { return r }
+  for im in cx.m.imps { scan(im.imod) }
+  r
+}
+-- find field f of type t; None when t is still unknown
+fn field_of(cx: Cx, pos: Int, t: Ty, f: String, final: Bool) -> Option<(FieldDef, Ty)> =
+  match resolve(t) {
+    TCon(d, args) => match d.tk {
+      KRec(fs) => {
+        let x = field(cx, pos, d, fs, f); Some((x, subst(Arr.of_list(args), x.fty)))
+      }
+      _ => err(cx, pos, Str.concat([show_ty(t), " has no fields"]))
+    }
+    TVar(_) => match record_with(cx, f) {
+      [d] => {
+        want(cx, pos, t, TCon(d, Arr.to_list(fresh_args(cx, d.nparams))))
+        field_of(cx, pos, t, f, final)
+      }
+      [] => if final { err(cx, pos, "no record type with field " ++ f ++ " is visible here") }
+        else { None }
+      _ =>
+        if final {
+          err(cx, pos, "several record types have a field " ++ f ++ "; annotate the type")
+        }
+        else { None }
+    }
+    _ => err(cx, pos, Str.concat([show_ty(t), " has no fields"]))
+  }
+-- element type and access kind of an indexable or iterable type: 0 list, 1 array, 2 bytes
+fn element(cx: Cx, pos: Int, t: Ty, final: Bool) -> Option<(Ty, Int)> = match resolve(t) {
+  TCon(d, args) => match (d.tname, args) {
+    ("Array", [x]) => Some((x, 1))
+    ("String", _) => Some((cx.w.tInt, 2))
+    ("Bytes", _) => Some((cx.w.tInt, 2))
+    ("Prelude.List", [x]) => Some((x, 0))
+    _ => err(cx, pos, show_ty(t) ++ " has no elements")
+  }
+  TVar(_) => if final { err(cx, pos, "the type of this collection is unknown; annotate it") }
+    else { None }
+  _ => err(cx, pos, show_ty(t) ++ " has no elements")
+}
+
+fn global_type(cx: Cx, g: Global) -> Ty {
+  if g.gstate == 0 { infer_global(cx, g) }
+  match cx.cur { Some(c) => { if g.gstate == 1 { c.glow = min(c.glow, g.glow) } }, None => () }
+  if g.gstate == 2 then inst(cx, g.gsch) else g.gty
+}
+
+fn inf(cx: Cx, e: Expr, exp: Ty) {
+  e.ty = exp
+  let pos = e.pos; let w = cx.w
+  match e.k {
+    EInt(_) => want(cx, pos, exp, w.tInt)
+    EFloat(_) => want(cx, pos, exp, w.tFloat)
+    EBool(_) => want(cx, pos, exp, w.tBool)
+    EStr(_) => want(cx, pos, exp, w.tString)
+    EInterp(ps) => { for p in ps { inf(cx, p, fresh(cx)) }; want(cx, pos, exp, w.tString) }
+    EVar(q, n) => variable(cx, e, q, n, exp)
+    ECtor(q, n) => {
+      let c = find_ctor(cx, pos, q, n); let (ts, r) = ctor_inst(cx, c)
+      e.r = RCtor(c); want(cx, pos, exp, if c.carity == 0 then r else TFun(ts, r))
+    }
+    ECall(f, args) => call(cx, e, f, args, exp)
+    EPrim(n, args) => prim(cx, pos, n, args, exp)
+    EBin(op, a, b) => binary(cx, pos, op, a, b, exp)
+    EUn("-", a) => { inf(cx, a, exp); constrain(cx, pos, exp, 3, "negation") }
+    EUn("!", a) => { want(cx, pos, exp, w.tBool); inf(cx, a, w.tBool) }
+    EUn(_, a) => { want(cx, pos, exp, w.tInt); inf(cx, a, w.tInt) }
+    EIf(c, a, None) => { inf(cx, c, w.tBool); stmt_expr(cx, a); want(cx, pos, exp, unit) }
+    EIf(c, a, Some(b)) => { inf(cx, c, w.tBool); inf(cx, a, exp); inf(cx, b, exp) }
+    EMatch(s, arms) => {
+      let t = fresh(cx); inf(cx, s, t); settle(cx, false)
+      for a in arms { arm(cx, a, t, fn(b) inf(cx, b, exp)) }
+    }
+    EBlock(ss) => block(cx, pos, ss, Some(exp))
+    EFn(f) => {
+      let n = List.len(f.params)
+      let (ps, r) = match resolve(exp) {
+        TFun(ps, r) if List.len(ps) == n => (ps, r)
+        _ => (List.map(f.params, fn(_) fresh(cx)), fresh(cx))
+      }
+      want(cx, pos, exp, TFun(ps, r)); func(cx, f, ps, r)
+    }
+    ETuple(es) => {
+      let ts = match resolve(exp) {
+        TTup(ts) if List.len(ts) == List.len(es) => ts, _ => List.map(es, fn(_) fresh(cx))
+      }
+      want(cx, pos, exp, TTup(ts)); List.map2(es, ts, fn(x, t) inf(cx, x, t)); ()
+    }
+    EArr(es) => {
+      let a = fresh(cx); want(cx, pos, exp, array_of(cx, a)); for x in es { inf(cx, x, a) }
+    }
+    EList(es, tl) => {
+      let a = fresh(cx); want(cx, pos, exp, list_of(cx, a)); for x in es { inf(cx, x, a) }
+      match tl { Some(t) => inf(cx, t, exp), None => () }
+    }
+    EField(a, f) => {
+      let t = fresh(cx); inf(cx, a, t); settle(cx, false)
+      postpone(cx, fn(final) match field_of(cx, pos, t, f, final) {
+        Some((d, ft)) => { e.r = RIdx(d.fidx); want(cx, pos, exp, ft); true }, None => false
+      })
+    }
+    EProj(a, i) => {
+      let t = fresh(cx); inf(cx, a, t); e.r = RIdx(i)
+      postpone(cx, fn(final) match resolve(t) {
+        TTup(ts) => {
+          if i >= List.len(ts) { err(cx, pos, "the tuple is too short") }
+          want(cx, pos, exp, List.nth(ts, i)); true
+        }
+        _ => if final { err(cx, pos, "expected a tuple but this is " ++ show_ty(t)) }
+          else { false }
+      })
+    }
+    EIndex(a, i) => {
+      let t = fresh(cx); inf(cx, a, t); inf(cx, i, w.tInt); settle(cx, false)
+      postpone(cx, fn(final) match element(cx, pos, t, final) {
+        Some((x, k)) => {
+          if k == 0 { err(cx, pos, "lists cannot be indexed") }
+          e.r = RCls(k); want(cx, pos, exp, x); true
+        }
+        None => false
+      })
+    }
+    ERec(q, n, base, fs) => {
+      let (d, defs) = rec_def(cx, pos, q, n); let ts = fresh_args(cx, d.nparams)
+      let t = TCon(d, Arr.to_list(ts))
+      want(cx, pos, exp, t)
+      match base {
+        Some(b) => inf(cx, b, t)
+        None => {
+          for f in defs {
+            if !List.any(fs, fn(x) fst(x) == f.fname) {
+              err(cx, pos, Str.concat(["field ", f.fname, " is missing"]))
+            }
+          }
+        }
+      }
+      for (fnm, x) in fs {
+        let f = field(cx, x.pos, d, defs, fnm); inf(cx, x, subst(ts, f.fty))
+      }
+    }
+    EWhile(c, b) => {
+      inf(cx, c, w.tBool); stmt_expr(cx, b)
+      match c.k { EBool(true) => (), _ => want(cx, pos, exp, unit) }
+    }
+    EFor(q, it, b) => {
+      let saved = cx.scope
+      match it {
+        IRange(a, z, _) => { inf(cx, a, w.tInt); inf(cx, z, w.tInt); bind_pat(cx, q, w.tInt) }
+        IOver(x) => {
+          let t = fresh(cx); inf(cx, x, t); settle(cx, false)
+          let et = fresh(cx)
+          postpone(cx, fn(final) match element(cx, x.pos, t, final) {
+            Some((u, k)) => { e.r = RCls(k); want(cx, x.pos, et, u); true }, None => false
+          })
+          bind_pat(cx, q, et)
+        }
+      }
+      stmt_expr(cx, b); cx.scope = saved; want(cx, pos, exp, unit)
+    }
+    EAssign(l, r) => { assign(cx, pos, l, r); want(cx, pos, exp, unit) }
+    EReturn(x) => {
+      let t =
+        match cx.fns { [c, .._] => c.fret, [] => err(cx, pos, "return outside a function") }
+      match x { Some(v) => inf(cx, v, t), None => want(cx, pos, t, unit) }
+    }
+    EBreak => ()
+    EContinue => ()
+    EAnn(x, te) => { let t = conv(cx, te); inf(cx, x, t); want(cx, pos, exp, t) }
+  }
+}
+
+-- an expression whose value is thrown away: branches need not agree
+fn stmt_expr(cx: Cx, e: Expr) {
+  match e.k {
+    EIf(c, a, b) => {
+      e.ty = unit; inf(cx, c, cx.w.tBool); stmt_expr(cx, a)
+      match b { Some(x) => stmt_expr(cx, x), None => () }
+    }
+    EMatch(s, arms) => {
+      e.ty = unit; let t = fresh(cx); inf(cx, s, t); settle(cx, false)
+      for a in arms { arm(cx, a, t, fn(b) stmt_expr(cx, b)) }
+    }
+    EBlock(ss) => { e.ty = unit; block(cx, e.pos, ss, None) }
+    _ => inf(cx, e, fresh(cx))
+  }
+}
+fn arm(cx: Cx, a: Arm, t: Ty, body: fn(Expr) -> b) {
+  let saved = cx.scope
+  bind_pat(cx, a.pat, t)
+  match a.guard { Some(g) => inf(cx, g, cx.w.tBool), None => () }
+  body(a.body); cx.scope = saved
+}
+fn block(cx: Cx, pos: Int, ss: List<Stmt>, exp: Option<Ty>) {
+  let saved = cx.scope
+  var rest = ss; var done = false
+  loop {
+    match rest {
+      [] => break
+      [SFn(_, _, _), .._] => { rest = local_fns(cx, rest) }
+      [SLet(p, q, ann, e, m), ..more] => {
+        let t = match ann { Some(te) => conv(cx, te), None => fresh(cx) }
+        inf(cx, e, t)
+        if m {
+          match q.pk {
+            PVar(n) => {
+              let l = new_local(cx, q.ppos, n, t, true); q.pty = t; q.pr = RLocal(l)
+              cx.scope = [(n, l), ..cx.scope]
+            }
+            _ => ()
+          }
+        }
+        else { bind_pat(cx, q, t) }
+        rest = more
+      }
+      [SExpr(e)] => {
+        match exp { Some(t) => { inf(cx, e, t); done = true }, None => stmt_expr(cx, e) }
+        rest = []
+      }
+      [SExpr(e), ..more] => { stmt_expr(cx, e); rest = more }
+    }
+  }
+  match exp { Some(t) => { if !done { want(cx, pos, t, unit) } }, None => () }
+  cx.scope = saved
+}
+-- a run of local functions may refer to each other
+fn local_fns(cx: Cx, ss: List<Stmt>) -> List<Stmt> {
+  var group = []; var rest = ss
+  loop {
+    match rest {
+      [SFn(_, q, f), ..more] => {
+        let t = TFun(List.map(f.params, fn(_) fresh(cx)), fresh(cx))
+        let l = new_local(cx, q.ppos, f.fnname, t, false)
+        l.lfn = Some(f); f.selfl = Some(l); q.pr = RLocal(l); q.pty = t
+        cx.scope = [(f.fnname, l), ..cx.scope]; group = [(f, t), ..group]; rest = more
+      }
+      _ => break
+    }
+  }
+  for (f, t) in List.rev(group) { match t { TFun(ps, r) => func(cx, f, ps, r), _ => () } }
+  rest
+}
+fn func(cx: Cx, f: Fn, ps: List<Ty>, r: Ty) {
+  let saved = cx.scope
+  cx.depth = cx.depth + 1; f.fdepth = cx.depth; f.caps = []
+  cx.fns = [FnCx { cfn: f, fret: r }, ..cx.fns]
+  cx.pvars = []
+  List.map2(f.params, ps, fn(p, t) {
+    match p.pann { Some(te) => want(cx, p.ppat.ppos, conv(cx, te), t), None => () }
+    pat(cx, p.ppat, t)
+  })
+  cx.scope = List.append(cx.pvars, cx.scope); cx.pvars = []
+  match f.ret { Some(te) => want(cx, f.fnpos, conv(cx, te), r), None => () }
+  inf(cx, f.body, r)
+  cx.fns = List.tail(cx.fns); cx.depth = cx.depth - 1; cx.scope = saved
+}
+
+fn variable(cx: Cx, e: Expr, q: String, n: String, exp: Ty) {
+  if q == "" {
+    match List.find(cx.scope, fn(p) fst(p) == n) {
+      Some((_, l)) => {
+        e.r = RLocal(l); capture(cx, l); want(cx, e.pos, exp, l.lty); return ()
+      }
+      None => ()
+    }
+  }
+  match find_val(cx, e.pos, q, n) {
+    Some(g) => { e.r = RGlobal(g); want(cx, e.pos, exp, global_type(cx, g)) }
+    None => err(cx, e.pos, "unknown name " ++ (if q == "" then n else q ++ "." ++ n))
+  }
+}
+fn is_len(cx: Cx, f: Expr) -> Bool = match f.k {
+  EVar("", "len") => !is_some(List.find(cx.scope, fn(p) fst(p) == "len"))
+    && !is_some(find_val(cx, f.pos, "", "len"))
+  _ => false
+}
+fn call(cx: Cx, e: Expr, f: Expr, args: List<Expr>, exp: Ty) {
+  let pos = e.pos
+  if List.len(args) == 1 && is_len(cx, f) {
+    let t = fresh(cx); inf(cx, List.head(args), t); f.r = RCls(9); want(cx, pos, exp, cx.w.tInt)
+    postpone(cx, fn(final) match element(cx, pos, t, false) {
+      Some((_, 0)) => err(cx, pos, "use List.len for lists"), Some(_) => true, None => final
+    })
+    return ()
+  }
+  match f.k {
+    ECtor(q, n) => {
+      let c = find_ctor(cx, f.pos, q, n); let (ts, r) = ctor_inst(cx, c)
+      f.r = RCtor(c)
+      if List.len(args) != c.carity {
+        err(cx, pos, Str.concat(
+          [n, " takes ", Str.of_int(c.carity), " arguments, not ", Str.of_int(List.len(args))]
+        ))
+      }
+      want(cx, pos, exp, r); List.map2(args, ts, fn(a, t) inf(cx, a, t)); ()
+    }
+    _ => {
+      let tf = fresh(cx); inf(cx, f, tf)
+      match resolve(tf) {
+        TFun(ps, r) => {
+          if List.len(ps) != List.len(args) {
+            err(cx, pos, Str.concat([
+              "this function takes ", Str.of_int(List.len(ps)), " arguments, not ",
+              Str.of_int(List.len(args))
+            ]))
+          }
+          let late = !unify(exp, r)
+          -- arguments first when the result disagrees, so that the message points at the real
+          -- culprit
+          List.map2(args, ps, fn(a, t) inf(cx, a, t))
+          if late { want(cx, pos, exp, r) }
+        }
+        _ => {
+          let ps = List.map(args, fn(_) fresh(cx)); want(cx, f.pos, tf, TFun(ps, exp))
+          List.map2(args, ps, fn(a, t) inf(cx, a, t)); ()
+        }
+      }
+    }
+  }
+}
+fn binary(cx: Cx, pos: Int, op: String, a: Expr, b: Expr, exp: Ty) {
+  let w = cx.w
+  match op {
+    "+" | "-" | "*" | "/" => {
+      inf(cx, a, exp); inf(cx, b, exp); constrain(cx, pos, exp, 3, "`" ++ op ++ "`")
+    }
+    "++" => { inf(cx, a, exp); inf(cx, b, exp); constrain(cx, pos, exp, 12, "`++`") }
+    "&&" | "||" => { want(cx, pos, exp, w.tBool); inf(cx, a, w.tBool); inf(cx, b, w.tBool) }
+    "=="
+      | "!=" => { let t = fresh(cx); inf(cx, a, t); inf(cx, b, t); want(cx, pos, exp, w.tBool) }
+    "<" | "<=" | ">" | ">=" => {
+      let t = fresh(cx); inf(cx, a, t); inf(cx, b, t)
+      constrain(cx, pos, t, 7, "`" ++ op ++ "`"); want(cx, pos, exp, w.tBool)
+    }
+    _ => { want(cx, pos, exp, w.tInt); inf(cx, a, w.tInt); inf(cx, b, w.tInt) }
+  }
+}
+fn assign(cx: Cx, pos: Int, l: Expr, r: Expr) {
+  let t = fresh(cx)
+  inf(cx, l, t)
+  match l.k {
+    EVar(_, n) => match l.r {
+      RLocal(v) => { if !v.lmut { err(cx, pos, n ++ " is not a `var`") } }
+      RGlobal(g) => { if !g.gmut { err(cx, pos, n ++ " is not a `var`") } }
+      _ => ()
+    }
+    EField(a, f) => postpone(cx, fn(final) match resolve(a.ty) {
+      TCon(d, _) => match d.tk {
+        KRec(fs) => {
+          if !field(cx, pos, d, fs, f).fmut {
+            err(cx, pos, Str.concat(["field ", f, " is not mutable"]))
+          }
+          true
+        }
+        _ => true
+      }
+      _ => final
+    })
+    EIndex(_, _) => ()
+    _ => err(cx, pos, "cannot assign to this expression")
+  }
+  inf(cx, r, t)
+}
+
+fn prim(cx: Cx, pos: Int, n: String, args: List<Expr>, exp: Ty) {
+  let w = cx.w; let i = w.tInt; let f = w.tFloat
+  fn sig(ps, r) {
+    if List.len(ps) != List.len(args) {
+      err(cx, pos, Str.concat(["@", n, " takes ", Str.of_int(List.len(ps)), " arguments"]))
+    }
+    want(cx, pos, exp, r); List.map2(args, ps, fn(a, t) inf(cx, a, t)); ()
+  }
+  fn any() = fresh(cx)
+  match n {
+    "throw" => sig([w.tString], any())
+    "try" => sig([exp, TFun([w.tString], exp)], exp)
+    "ld64" => sig([any(), i], any())
+    "ld8" | "ld16" | "ld32" | "ld32s" => sig([any(), i], i)
+    "st64" => sig([any(), i, any()], unit)
+    "st8" | "st16" | "st32" => sig([any(), i, i], unit)
+    "cast" => sig([any()], any())
+    "ptr" => sig([i], any())
+    "bits" => sig([f], i)
+    "unbits" => sig([i], f)
+    "copy" | "fill32" => sig([i, i, i], unit)
+    "gc" => sig([i], unit)
+    "fp" => sig([], i)
+    "sys" => sig([i, any()], unit)
+    "new" => sig([i, i], any())
+    "itof" => sig([i], f)
+    "ftoi" => sig([f], i)
+    "sqrt" | "floor" | "ceil" | "ftrunc" | "near" | "fabs" => sig([f], f)
+    "clz" | "ctz" | "popc" => sig([i], i)
+    "mulhu" => sig([i, i], i)
+    "ltu" => sig([i, i], w.tBool)
+    "tag" => sig([any()], i)
+    "isptr" => sig([any()], w.tBool)
+    -- the compiler's own description of the argument's static type
+    "typeof" => sig([any()], any())
+    _ => err(cx, pos, "unknown primitive @" ++ n)
+  }
+}
+
+-- ------------------------------------------------------------------ definitions
+fn infer_global(cx: Cx, g: Global) {
+  let scope = cx.scope; let tvs = cx.tvs; let fns = cx.fns; let later = cx.later
+  let nums = cx.nums; let depth = cx.depth; let cur = cx.cur; let pvars = cx.pvars
+  cx.scope = []; cx.tvs = []; cx.fns = []; cx.later = []; cx.nums = []; cx.pvars = []
+  cx.level = cx.level + 1; cx.cur = Some(g)
+  g.gstate = 1; g.gidx = cx.counter; g.glow = cx.counter; cx.counter = cx.counter + 1
+  Vec.push(cx.stack, g)
+  g.gty = fresh(cx)
+  match g.gdef {
+    DFn(f) => {
+      cx.depth = -1; let ps = List.map(f.params, fn(_) fresh(cx)); let r = fresh(cx)
+      unify(g.gty, TFun(ps, r)); func(cx, f, ps, r)
+    }
+    DVal(ann, e) => {
+      cx.depth = 0
+      match ann { Some(te) => { unify(g.gty, conv(cx, te)); () }, None => () }
+      inf(cx, e, g.gty)
+    }
+    DNone => ()
+  }
+  settle(cx, true)
+  if g.glow == g.gidx { -- a whole component is finished
+    var more = true
+    while more {
+      let h = Vec.pop(cx.stack)
+      if h.gkind == 0 { h.gsch = generalise(cx.level, h.gty) }
+      else { ground(h.gty); h.gsch = Scheme { nq: 0, sty: h.gty } }
+      h.gstate = 2; cx.m.order = [h, ..cx.m.order]
+      more = h.gidx != g.gidx
+    }
+  }
+  cx.level = cx.level - 1
+  cx.scope = scope; cx.tvs = tvs; cx.fns = fns; cx.later = later; cx.nums = nums
+  cx.depth = depth; cx.cur = cur; cx.pvars = pvars
+}
+
+fn new_global(
+  m: Mod, name: String, kind: Int, mutable: Bool, pos: Int, endp: Int, d: Def
+) -> Global =
+  Global {
+    gmod: m.mname, gname: name, gkind: kind, gmut: mutable, gpos: pos, gdef: d,
+    gsch: Scheme { nq: 0, sty: TNone }, gty: TNone,
+    gstate: 0, gidx: 0, glow: 0, gaddr: 0, gclo: 0, gword: 0, ginl: INone, gdoc: "", gend: endp
+  }
+
+-- the comment lines directly above a definition document it
+fn doc_before(src: String, pos: Int) -> String {
+  var i = pos; var ls = []
+  loop {
+    if i == 0 { break }
+    var s = i - 1 -- src[s] is the newline ending the previous line
+    while s > 0 && src[s - 1] != '\n' { s -= 1 }
+    let line = Str.trim(Str.sub(src, s, max(0, i - 1 - s)))
+    if Str.starts(line, "--") && !Str.starts(line, "-- ----") {
+      ls = [Str.trim(Str.from(line, 2)), ..ls]; i = s
+    }
+    else { break }
+  }
+  Str.join(ls, " ")
+}
+
+-- Declare everything a module defines. Types first (they may refer to each other), then values.
+fn declare(cx: Cx, items: List<Item>) {
+  let m = cx.m; let w = cx.w
+  fn def(pos, name, ps) {
+    if Dict.has(m.types, name) { err(cx, pos, "type " ++ name ++ " is defined twice") }
+    Dict.put(m.types, name, TyDef {
+      tname: m.mname ++ "." ++ name, tid: fresh_id(w), nparams: List.len(ps), tk: KBuiltin
+    })
+  }
+  for it in items {
+    match it {
+      MImport(pos, n, names, all) => {
+        let im = module(cx, pos, n)
+        for x in names {
+          if !Dict.has(im.vals, x) && !Dict.has(im.ctors, x) && !Dict.has(im.types, x) {
+            err(cx, pos, Str.concat([n, " does not define ", x]))
+          }
+        }
+        m.imps = List.append(m.imps, [Imp { imod: im, inames: names, iall: all }])
+      }
+      MRec(pos, n, ps, _) => def(pos, n, ps)
+      MAdt(pos, n, ps, _) => def(pos, n, ps)
+      MAlias(pos, n, ps, _) => def(pos, n, ps)
+      _ => ()
+    }
+  }
+  fn params(ps) { cx.strict = true; cx.tvs = List.mapi(ps, fn(i, p) (p, TGen(i))) }
+  -- aliases first so that later uses expand them
+  for it in items {
+    match it {
+      MAlias(_, n, ps, te) => match Dict.get(m.types, n) {
+        Some(d) => {
+          cx.aliases = [(d.tid, fn() { params(ps); d.tk = KAlias(conv(cx, te)) }), ..cx.aliases]
+        }
+        None => ()
+      }
+      _ => ()
+    }
+  }
+  for it in items {
+    match it {
+      MAlias(pos, n, _, _) =>
+        match Dict.get(m.types, n) { Some(d) => force_alias(cx, pos, d), None => () }
+      _ => ()
+    }
+  }
+  for it in items {
+    match it {
+      MRec(_, n, ps, fs) => {
+        params(ps)
+        match Dict.get(m.types, n) {
+          Some(d) => {
+            d.tk = KRec(List.mapi(fs, fn(i, x) {
+              let (nm, mu, te) = x; FieldDef { fname: nm, fmut: mu, fty: conv(cx, te), fidx: i }
+            }))
+          }
+          None => ()
+        }
+      }
+      MAdt(pos, n, ps, cs) => {
+        params(ps)
+        match Dict.get(m.types, n) {
+          Some(d) => {
+            let cts = List.mapi(cs, fn(i, x) {
+              let (nm, ts) = x
+              Ctor {
+                cname: nm, ctag: i, carity: List.len(ts),
+                cargs: List.map(ts, fn(te) conv(cx, te)), cdef: d
+              }
+            })
+            for c in cts {
+              if Dict.has(m.ctors, c.cname) {
+                err(cx, pos, "constructor " ++ c.cname ++ " is defined twice")
+              }
+              Dict.put(m.ctors, c.cname, c)
+            }
+            d.tk = KAdt(cts)
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  cx.strict = false; cx.tvs = []
+  fn add(pos, n, g) {
+    if Dict.has(m.vals, n) { err(cx, pos, n ++ " is defined twice") }
+    g.gdoc = doc_before(m.msrc, pos); Dict.put(m.vals, n, g)
+  }
+  var nt = 0
+  for it in items {
+    match it {
+      MFn(pos, n, f, z) => add(pos, n, new_global(m, n, 0, false, pos, z, DFn(f)))
+      MLet(pos, n, ann, e, mu, z) => add(pos, n, new_global(m, n, 1, mu, pos, z, DVal(ann, e)))
+      MTest(pos, n, e) => {
+        nt += 1
+        let g = new_global(
+          m, "test" ++ Str.of_int(nt), 0, false, pos, pos, DFn(Parser.mkfn(pos, n, [], None, e))
+        )
+        m.tests = List.append(m.tests, [(n, g)])
+      }
+      _ => ()
+    }
+  }
+}
+fn infer_module(cx: Cx, items: List<Item>) {
+  declare(cx, items)
+  for g in List.map(Dict.keys(cx.m.vals), fn(k) unwrap(Dict.get(cx.m.vals, k), k)) {
+    if g.gstate == 0 { infer_global(cx, g) }
+  }
+  for (_, g) in cx.m.tests { infer_global(cx, g) }
+  cx.m.order = List.rev(cx.m.order)
+}

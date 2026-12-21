@@ -1,0 +1,148 @@
+-- Answers to the ladder. There are always other ways; these are only some that lead up. If
+-- you have not tried yet: go back. (What `Even`, `odds` and `Tree` mean is said on the
+-- ladder.)
+
+-- ------------------------------------------------------------------ and, or, not
+theorem answer_1 (p : Prop) (h : p) : p := by
+  exact h
+
+theorem answer_2 (p q : Prop) (h : p) (k : q) : p ∧ q := by
+  constructor
+  · exact h
+  · exact k
+
+theorem answer_3 (p q : Prop) (h : p ∧ q) : q := by
+  exact h.right
+
+theorem answer_4 (p q : Prop) : p → q → p := by
+  intro h k
+  exact h
+
+theorem answer_5 (p q r : Prop) (h : p → q) (k : q → r) : p → r := by
+  intro x
+  apply k
+  apply h
+  exact x
+
+theorem answer_6 (p q : Prop) (h : p ∨ q) : q ∨ p := by
+  cases h with
+  | inl x =>
+    right
+    exact x
+  | inr y =>
+    left
+    exact y
+
+theorem answer_7 (p : Prop) : ¬(p ∧ ¬p) := by
+  intro ⟨h, n⟩
+  exact n h
+
+theorem answer_8 (p q : Prop) (h : p → q) (n : ¬q) : ¬p := by
+  intro x
+  apply n
+  exact h x
+
+theorem answer_9 (p q r : Prop) : p ∧ (q ∨ r) → (p ∧ q) ∨ (p ∧ r) := by
+  intro ⟨h, k⟩
+  cases k with
+  | inl x =>
+    left
+    exact ⟨h, x⟩
+  | inr y =>
+    right
+    exact ⟨h, y⟩
+
+-- ------------------------------------------------------------------ all, and some
+theorem answer_10 (P Q : A → Prop) (h : ∃ x, P x ∧ Q x) : ∃ x, Q x := by
+  obtain ⟨x, px, qx⟩ := h
+  exact ⟨x, qx⟩
+
+theorem answer_11 (R : A → B → Prop) (h : ∃ x, ∀ y, R x y) : ∀ y, ∃ x, R x y := by
+  intro y
+  obtain ⟨x, hx⟩ := h
+  exists x
+  exact hx y
+
+-- ------------------------------------------------------------------ equations
+theorem answer_12 (a b c : A) (h : a = b) (k : b = c) : a = c := by
+  rw [h]
+  exact k
+
+theorem answer_13 (f : Nat → Nat) (a b : Nat) (h : a = b) : f (f a) = f (f b) := by
+  rw [h]
+
+theorem answer_14 (a b c : Nat) : a + b + c = c + b + a := by
+  ring
+
+theorem answer_15 (a b : Nat) (h : succ a = succ b) : b = a := by
+  injection h with e
+  rw [e]
+
+-- ------------------------------------------------------------------ one after the other
+theorem answer_16 (n : Nat) : ¬(succ n = n) := by
+  induction n with
+  | zero =>
+    intro h
+    contradiction
+  | succ n ih =>
+    intro h
+    injection h with e
+    exact ih e
+
+theorem answer_17 (a b : Nat) (h : Even a) (k : Even b) : Even (a + b) := by
+  obtain ⟨x, hx⟩ := h
+  obtain ⟨y, hy⟩ := k
+  exists x + y
+  rw [hx, hy]
+  ring
+
+theorem answer_18 (n : Nat) : Even n ∨ Even (succ n) := by
+  induction n with
+  | zero =>
+    left
+    exact ⟨0, rfl⟩
+  | succ n ih =>
+    cases ih with
+    | inl h =>
+      right
+      obtain ⟨k, hk⟩ := h
+      exists succ k
+      rw [hk, Nat.succ_add]
+    | inr h =>
+      left
+      exact h
+
+theorem answer_19 (n : Nat) : odds n = n * n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [odds]
+    rw [ih]
+    ring
+
+-- ------------------------------------------------------------------ rows and trees
+theorem answer_20 (f : A → B) (xs : List A) : (xs.map f).length = xs.length := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [ih]
+
+theorem answer_21 (x : A) (xs : List A) : (xs ++ [x]).reverse = x :: xs.reverse := by
+  induction xs with
+  | nil => rfl
+  | cons y ys ih => simp [ih]
+
+theorem answer_22 (t : Tree A) : t.mirror.mirror = t := by
+  induction t with
+  | leaf => rfl
+  | node l x r hl hr => simp [hl, hr]
+
+-- ------------------------------------------------------------------ light
+theorem answer_23 (d : Dir) : d.by_slash.by_slash = d := by
+  cases d <;> rfl
+
+theorem answer_24 (n : Nat) (v w : World) (h : steps n v = steps n w) : v = w := by
+  induction n generalizing v w with
+  | zero => exact h
+  | succ n ih =>
+    apply one_past
+    exact ih (step v) (step w) h

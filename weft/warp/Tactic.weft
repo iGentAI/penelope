@@ -1,0 +1,1442 @@
+-- Tactics: proofs told step by step. Each one gives the goal in front of it a content that may
+-- contain new goals. What comes out in the end is an ordinary term for the kernel to judge.
+import Core (..)
+import Syn (
+  Rx, RVar, RHole, RAsk, RTup, Tac, TAlt, RPat, PName, PAll, PAny, PSkip, PRfl, oops, TIntro,
+  TExact, TRefine, TApply, TRfl, TRw, TSimp, TInd, TCases, TConstr, TLeft, TRight, TExists,
+  THave, TShow, TAssume, TContra, TInj, TDecide, TUnfold, TBullet, TThen, TAllGoals, TRepeat,
+  TFirst, TTry, TSorry, TSubst, TClear, TRevert, TExt, TExfalso, TSymm, TCalc, TTrans, TParen
+)
+import Elab (
+  check, infer, unify, assign, new_meta, use_meta, bind, bind_dark, the, params, settle
+)
+
+var goals: List<Meta> = []
+type Snap = { s0: Int, s1: Int, was: List<Meta>, now: List<Meta> }
+-- what the goals were before and after every step, for showing
+var snaps: List<Snap> = []
+var sorry_used = false
+
+fn open_goals(ms: List<Meta>) -> List<Meta> = List.filter(ms, fn(m) !is_some(m.sol))
+fn goal(p: Int) -> Meta =
+  match open_goals(goals) { [m, .._] => m, [] => oops(p, "nothing is left to prove here") }
+-- the first goal has been answered; these take its place
+fn next(ms: List<Meta>) {
+  goals = List.append(ms, match open_goals(goals) { [] => [], gs => gs })
+}
+fn say(m: Meta) -> String {
+  let b = Buf.new(); let ns = Pretty.names(m.mcx); var i = m.mcx.n - 1; var out = []
+  for l in m.mcx.locs {
+    if l.ln != "" {
+      let cx = m.mcx
+      out = [
+        Str.concat([
+          if l.limp then l.ln ++ "✝" else l.ln, " : ", Pretty.val(cx, l.lty),
+          match l.lval { Some(v) => " := " ++ Pretty.val(cx, v), None => "" }
+        ]),
+        ..out
+      ]
+    }
+    i -= 1
+  }
+  for s in out { Buf.str(b, s); Buf.byte(b, '\n') }
+  Buf.str(b, "⊢ "); Buf.str(b, Pretty.val(m.mcx, m.mty)); ignore(ns); Buf.to_str(b)
+}
+fn left_open(p: Int, ms: List<Meta>) -> a = oops(p, Str.concat([
+  if List.len(ms) == 1 then "this is still to be proved:\n"
+  else Str.of_int(List.len(ms)) ++ " goals are still to be proved:\n",
+  Str.join(List.map(List.take(ms, 3), say), "\n\n")
+]))
+
+-- proofs inside terms that were written on the way are done at once
+fn flush() {
+  loop {
+    ignore(settle(false))
+    match Elab.work {
+      [] => return (), w => { Elab.work = []; for (m, ts) in List.rev(w) { prove(m, ts) } }
+    }
+  }
+}
+fn prove(m: Meta, ts: List<Tac>) {
+  let save = goals; goals = [m]; run(ts); let left = open_goals(goals)
+  if !List.is_empty(left) {
+    left_open(match List.rev(ts) { [t, .._] => t.te, [] => m.mpos }, left)
+  }
+  goals = save
+}
+fn run(ts: List<Tac>) {
+  for t in ts {
+    let was = open_goals(goals); step_(t); flush(); goals = open_goals(goals)
+    snaps = [Snap { s0: t.tp, s1: t.te, was: was, now: goals }, ..snaps]
+  }
+}
+-- the first goal alone, which must be finished
+fn alone(m: Meta, ts: List<Tac>, p: Int) {
+  let save = goals; goals = [m]; run(ts); let left = open_goals(goals)
+  if !List.is_empty(left) { left_open(p, left) }
+  goals = save
+}
+-- try f; if it fails, everything is as it was
+fn trying(f: fn() -> ()) -> Bool {
+  let g = goals; let t = trail; let ps = Elab.posts; let mk = Elab.made; let wk = Elab.work
+  let sn = snaps
+  match attempt(f) {
+    Ok(_) => true
+    Err(_) => {
+      undo(t); goals = g; Elab.posts = ps; Elab.made = mk; Elab.work = wk; snaps = sn; false
+    }
+  }
+}
+
+-- ------------------------------------------------------------------ names instead of numbers
+-- While a goal is rebuilt, the names around it are written as F(-1 - level), so that binders
+-- can be put anywhere.
+fn freeze(n: Int, t: Tm) -> Tm = map_tm(t, 0, fn(x, d) match x {
+  V(i) if i >= d => Some(F(-1 - (n - 1 - (i - d)))), _ => None
+})
+fn thaw(n: Int, t: Tm) -> Tm =
+  map_tm(t, 0, fn(x, d) match x { F(k) if k < 0 => Some(V(d + n + k)), _ => None })
+fn frozen(cx: Cx, v: Val) -> Tm = freeze(cx.n, quote(cx.n, v))
+fn melt(cx: Cx, t: Tm) -> Val = eval(cx.env, thaw(cx.n, t))
+fn eqt(a: Tm, b: Tm) -> Bool = same(a, b) || (match (a, b) {
+  (V(i), V(j)) => i == j
+  (F(i), F(j)) => i == j
+  (U(i), U(j)) => i == j
+  (C(c), C(d)) => same(c, d)
+  (M(m), M(k)) => same(m, k)
+  (App(f, x, _), App(g, y, _)) => eqt(f, g) && eqt(x, y)
+  (Lam(_, x, f), Lam(_, y, g)) => eqt(x, y) && eqt(f, g)
+  (Pi(_, x, f), Pi(_, y, g)) => eqt(x, y) && eqt(f, g)
+  _ => false
+})
+-- all places where `what` stands
+fn put_for(t: Tm, what: Tm, by_: Tm) -> Tm =
+  map_tm(t, 0, fn(x, _) if eqt(x, what) then Some(by_) else None)
+fn has(t: Tm, what: Tm) -> Bool = occurs(t, fn(x, _) eqt(x, what))
+fn loc_at(cx: Cx, lv: Int) -> Loc = List.nth(cx.locs, cx.n - 1 - lv)
+fn hide(cx: Cx, lvs: List<Int>) -> Cx = Cx {
+  ..cx,
+  locs: List.mapi(cx.locs, fn(i, l)
+    if List.any(lvs, fn(lv) lv == cx.n - 1 - i) then Loc { ..l, ln: "" } else l
+  )
+}
+fn call_(cx: Cx, lv: Int, n: String) -> Cx = Cx {
+  ..cx,
+  locs: List.mapi(cx.locs, fn(i, l)
+    if i == cx.n - 1 - lv then Loc { ..l, ln: n, limp: false } else l
+  )
+}
+fn level_of(cx: Cx, n: String, p: Int) -> Int {
+  var i = cx.n - 1
+  for l in cx.locs { if l.ln == n && !l.limp { return i }; i -= 1 }
+  oops(p, "nothing here is called " ++ n)
+}
+-- names after `lv` that speak of any in `on`, from the outside
+fn dependents(cx: Cx, on: List<Int>) -> List<Int> {
+  var d = on; let ls = Arr.of_list(List.rev(cx.locs)); var out = []
+  for i in 0..cx.n {
+    let l = ls[i]; let own = List.any(on, fn(x) x == i)
+    if !own {
+      let t = frozen(cx, l.lty)
+      let v = match l.lval { Some(v) => Some(frozen(cx, v)), None => None }
+      if List.any(d, fn(x) has(t, F(-1 - x)) || (match v {
+        Some(v) => has(v, F(-1 - x)), None => false
+      })) { d = [i, ..d]; out = [i, ..out] }
+    }
+  }
+  List.rev(out)
+}
+fn fresh_name(cx: Cx, s: String) -> String {
+  let b = if s == "" || s == "_" || s == "motive" then "x" else s
+  if !List.any(cx.locs, fn(l) l.ln == b) { b }
+  else {
+    var k = 1
+    loop {
+      let t = b ++ Pretty.sub_digits(k)
+      if !List.any(cx.locs, fn(l) l.ln == t) { return t }
+      k += 1
+    }
+  }
+}
+
+-- a new goal over the names of m, put into m's content by `f`
+fn sub_goal(cx: Cx, ty: Val, p: Int) -> Meta = new_meta(cx, ty, p, 2, "")
+-- the same statement in other words
+fn replace_goal(m: Meta, ty: Val) -> Meta {
+  let g = sub_goal(m.mcx, ty, m.mpos); assign(m, use_meta(g)); g
+}
+fn intro1(m: Meta, n: String, p: Int) -> (Meta, Int) = match whnf(m.mty) {
+  VPi(b, a, c) => {
+    let nm = if n == "" then fresh_name(m.mcx, b.bn) else n
+    let k =
+      if n == "_" then bind_dark(m.mcx, fresh_name(m.mcx, b.bn), a) else bind(m.mcx, nm, a)
+    let g = sub_goal(k, inst(c, var_(m.mcx.n)), p)
+    assign(m, Lam(Bind { bn: nm, bi: b.bi }, quote(m.mcx.n, a), use_meta(g))); (g, m.mcx.n)
+  }
+  _ => oops(
+    p,
+    "there is nothing to take in: the goal is neither ∀ nor an implication:\n"
+      ++ Pretty.val(m.mcx, m.mty)
+  )
+}
+
+-- ------------------------------------------------------------------ taking things apart
+-- Go through the ways in which v can have been made. For every constructor: a new goal, the
+-- levels of its parts and of what is known about them by induction. `gen`: further names to be
+-- kept free. `eqn`: also say that v is what it turned out to be.
+type Part = { pc: Const, pg: Meta, pf: List<Int>, ph: List<Int> }
+fn elim(m: Meta, v: Val, ty: Val, ih: Bool, gen: List<Int>, eqn: String, p: Int) -> List<Part> {
+  let cx = m.mcx; let n = cx.n
+  let i = match whnf(ty) {
+    VN(HC(c), _) => match c.ck {
+      KInd(i) => i, _ => oops(p, "this cannot be taken apart: " ++ Pretty.val(cx, ty))
+    }
+    _ => oops(p, "this cannot be taken apart: " ++ Pretty.val(cx, ty))
+  }
+  let rec = unwrap(i.rec, "recursor"); let ps = params(i, ty)
+  let all_ = match whnf(ty) { VN(_, sp) => List.rev(sp), _ => [] }
+  let idx = List.map(List.drop(all_, i.np), fn(a) a.av)
+  let self = match force(v) { VN(HV(k), []) => k, _ => -1 }
+  let ix = List.map(idx, fn(x) match force(x) {
+    VN(HV(k), []) => k
+    _ => oops(
+      p, "this can only be taken apart when its indices are plain names: " ++ Pretty.val(cx, ty)
+    )
+  })
+  let roots = List.append(ix, if self >= 0 then [self] else [])
+  let dep = dependents(cx, List.append(roots, gen))
+  let deps = sort_levels(List.append(dep, List.filter(gen, fn(g) !List.any(dep, fn(d) d == g))))
+  let deps = List.filter(deps, fn(d) !List.any(roots, fn(r) r == d))
+  -- the goal with everything that depends on v in front of it
+  let vt = frozen(cx, v); var g = frozen(cx, m.mty); let x = Kernel.name_()
+  if self < 0 { g = put_for(g, vt, F(x)) }
+  for d in List.rev(deps) {
+    let l = loc_at(cx, d)
+    g = Pi(Bind { bn: l.ln, bi: l.lbi }, frozen(cx, l.lty), close(g, -1 - d))
+  }
+  let tyt = frozen(cx, ty)
+  if eqn != "" {
+    g = Pi(ex(eqn), apps(C(the("Eq")), [(tyt, true), (vt, false), (F(x), false)]), g)
+  }
+  if self >= 0 {
+    g = map_tm(g, 0, fn(t, _) match t { F(k) if k == -1 - self => Some(F(x)), _ => None })
+  }
+  var mot = Lam(ex("t"), tyt, close(g, x))
+  for k in List.rev(ix) {
+    let l = loc_at(cx, k); mot = Lam(ex(l.ln), frozen(cx, l.lty), close(mot, -1 - k))
+  }
+  let mt = thaw(n, mot); let mv = eval(cx.env, mt)
+  var t = List.fold(ps, C(rec), fn(t, a) App(t, quote(n, a.av), true)); var rt = type_of(rec)
+  for a in ps { rt = match whnf(rt) { VPi(_, _, c) => inst(c, a.av), _ => rt } }
+  t = App(t, mt, false); rt = match whnf(rt) { VPi(_, _, c) => inst(c, mv), _ => rt }
+  let hidden = hide(cx, List.append(roots, deps)); var parts = []
+  List.eachi(i.cons, fn(j, c) { match whnf(rt) { VPi(_, a, r) => {
+    let nf = List.nth(i.nf, j); let nr = List.len(List.filter(List.nth(i.recf, j), id))
+    var q = hidden; var ty2 = a; var lam = []; var pf = []; var ph = []
+    fn one(name, dark) {
+      match whnf(ty2) {
+        VPi(b, d, e) => {
+          let nm = if name == "" then fresh_name(q, b.bn) else name
+          lam = [(Bind { bn: nm, bi: false }, quote(q.n, d)), ..lam]; ty2 = inst(e, var_(q.n))
+          q = if dark then bind_dark(q, nm, d) else bind(q, nm, d)
+        }
+        _ => fail("elim")
+      }
+    }
+    for _ in 0..nf { pf = [q.n, ..pf]; one("", true) }
+    for _ in 0..nr { ph = [q.n, ..ph]; one("", true); if !ih { q = hide(q, [q.n - 1]) } }
+    if eqn != "" { one(eqn, false) }
+    for d in deps { one((loc_at(cx, d)).ln, (loc_at(cx, d)).limp) }
+    q = again_implicit(q, cx, deps)
+    let g2 = sub_goal(q, ty2, p)
+    t = App(t, List.fold(lam, use_meta(g2), fn(b, l) { let (x, d) = l; Lam(x, d, b) }), false)
+    parts = [Part { pc: c, pg: g2, pf: List.rev(pf), ph: List.rev(ph) }, ..parts]
+    rt = inst(r, VU(0))
+  }, _ => () } })
+  for k in idx { t = App(t, quote(n, k), true) }; t = App(t, quote(n, v), false)
+  if eqn != "" {
+    t = App(t, apps(C(the("Eq.refl")), [(quote(n, ty), true), (quote(n, v), true)]), false)
+  }
+  for d in deps { t = App(t, V(n - 1 - d), false) }
+  assign(m, t); List.rev(parts)
+}
+fn again_implicit(q: Cx, cx: Cx, deps: List<Int>) -> Cx {
+  let k = q.n - List.len(deps); let ds = Arr.of_list(deps)
+  Cx {
+    ..q,
+    locs: List.mapi(q.locs, fn(i, l) {
+      let j = q.n - 1 - i - k
+      if j >= 0 && (loc_at(cx, ds[j])).lbi then Loc { ..l, lbi: true } else l
+    })
+  }
+}
+fn sort_levels(xs: List<Int>) -> List<Int> = List.sort(xs, fn(a, b) a <= b)
+fn rename_parts(q: Part, ns: List<RPat>, p: Int) -> Meta {
+  -- give the parts (and hypotheses) the names from the text; patterns take them apart further
+  var g = q.pg; var rest = []; var ls = List.append(q.pf, q.ph)
+  for n in ns {
+    match ls {
+      [l, ..r] => {
+        ls = r
+        match n {
+          PName(s) => { g = swap_cx(g, call_(g.mcx, l, s)) }
+          PSkip => ()
+          _ => { rest = [(l, n), ..rest] }
+        }
+      }
+      [] => oops(
+        p,
+        "too many names: "
+          ++ Pretty.name_of(q.pc) ++ " has only " ++ Str.of_int(List.len(q.pf)) ++ " parts"
+      )
+    }
+  }
+  if List.is_empty(rest) { return g }
+  goals = [g, ..goals]; var gs = [g]
+  for (l, n) in List.rev(rest) { gs = List.flat_map(gs, fn(g) take(g, l, n, p)) }
+  match gs {
+    [g] => { goals = List.filter(goals, fn(x) !same(x, g)); g }
+    _ => oops(p, "this pattern makes several cases; write them one by one")
+  }
+}
+fn swap_cx(m: Meta, cx: Cx) -> Meta {
+  let g = new_meta(cx, m.mty, m.mpos, 2, ""); assign(m, use_meta(g)); g
+}
+-- apply a pattern to the name at level l; gives the goals that remain
+fn take(m: Meta, l: Int, q: RPat, p: Int) -> List<Meta> = match q {
+  PName(s) => [swap_cx(m, call_(m.mcx, l, s))]
+  PSkip => [m]
+  PRfl => [subst(m, l, p)]
+  PAll(ps) => {
+    let ty = (loc_at(m.mcx, l)).lty; let parts = elim(m, var_(l), ty, false, [], "", p)
+    match parts {
+      [a] => {
+        let nf = List.len(a.pf)
+        let qs =
+          if List.len(ps) > nf && nf > 0 then {
+            let (x, y) = split_at(ps, nf - 1); List.append(x, [PAll(y)])
+          }
+          else ps
+        var gs = [a.pg]
+        for (lv, q2) in List.zip(a.pf, qs) { gs = List.flat_map(gs, fn(g) take(g, lv, q2, p)) }
+        gs
+      }
+      [] => []
+      _ =>
+        oops(p, "⟨ ⟩ takes apart things that can be made in one way only; use a | b here")
+    }
+  }
+  PAny(ps) => {
+    let parts = elim(m, var_(l), (loc_at(m.mcx, l)).lty, false, [], "", p)
+    if List.len(parts) != List.len(ps) {
+      oops(p, Str.of_int(List.len(parts)) ++ " alternatives are needed here")
+    }
+    List.flat_map(List.zip(parts, ps), fn(z) {
+      let (a, q2) = z
+      match a.pf {
+        [lv] => take(a.pg, lv, q2, p)
+        [] => [a.pg]
+        _ => match q2 {
+          PAll(xs) => {
+            var gs = [a.pg]
+            for (lv, q3) in List.zip(a.pf, xs) {
+              gs = List.flat_map(gs, fn(g) take(g, lv, q3, p))
+            }
+            gs
+          }
+          _ => [a.pg]
+        }
+      }
+    })
+  }
+}
+fn eq_of(v: Val) -> Option<(Val, Val, Val)> = Elab.eq_parts(v)
+-- h : a = x with x a plain name: put a for x everywhere
+fn subst(m: Meta, h: Int, p: Int) -> Meta {
+  let cx = m.mcx; let n = cx.n
+  let (ty, a, b) = match eq_of((loc_at(cx, h)).lty) {
+    Some(e) => e, None => oops(p, "this is not an equation")
+  }
+  let (k, from, back) = match (force(b), force(a)) {
+    (VN(HV(k), []), _) if !has(frozen(cx, a), F(-1 - k)) => (k, a, false)
+    (_, VN(HV(k), [])) if !has(frozen(cx, b), F(-1 - k)) => (k, b, true)
+    _ => oops(p, "one side of the equation must be a plain name that the other does not use")
+  }
+  let deps = List.filter(dependents(cx, [k]), fn(d) d != h); var g = frozen(cx, m.mty)
+  if has(g, F(-1 - h)) { oops(p, "the goal speaks about this equation itself") }
+  for d in List.rev(deps) {
+    let l = loc_at(cx, d)
+    g = Pi(Bind { bn: l.ln, bi: l.lbi }, frozen(cx, l.lty), close(g, -1 - d))
+  }
+  let mot = thaw(n, Lam(ex("x"), frozen(cx, ty), close(g, -1 - k)))
+  let want = vapp(eval(cx.env, mot), from, false)
+  let ht = V(n - 1 - h)
+  let pf =
+    if back then apps(C(the("Eq.symm")), [
+      (quote(n, ty), true), (quote(n, a), true), (quote(n, b), true), (ht, false)
+    ])
+    else ht
+  let g1 = sub_goal(hide(cx, [k, h, ..deps]), want, p)
+  var t = apps(C(the("Eq.rw'")), [
+    (quote(n, ty), true), (quote(n, from), true), (V(n - 1 - k), true), (mot, false),
+    (pf, false), (use_meta(g1), false)
+  ])
+  for d in deps { t = App(t, V(n - 1 - d), false) }
+  assign(m, t)
+  var g2 = g1
+  for d in deps { let l = loc_at(cx, d); let (q, _) = intro1(g2, l.ln, p); g2 = q }
+  g2
+}
+
+-- ------------------------------------------------------------------ rewriting
+-- a rule read as an equation: its proof, both sides and their type; statements p count as p =
+-- True, ¬p as p = False, p ↔ q as p = q
+type Rule = { pf: Tm, rt: Val, lhs: Val, rhs: Val, open_: List<(Meta, Bool)> }
+fn as_rule(cx: Cx, t0: Tm, ty0: Val, back: Bool, p: Int) -> Rule {
+  var t = t0; var ty = ty0; var hs = []
+  loop {
+    match whnf_to_eq(ty) {
+      VPi(b, a, c) if !is_not(ty) => {
+        let m = new_meta(cx, a, p, 0, ""); let h = use_meta(m); hs = [(m, b.bi), ..hs]
+        t = App(t, h, b.bi); ty = inst(c, eval(cx.env, h))
+      }
+      _ => break
+    }
+  }
+  let q = fn(v) quote(cx.n, v)
+  let (pf, rt, l, r) = match whnf_to_eq(ty) {
+    VN(HC(c), [b, a, rt]) if c.cn == "Eq" => (t, rt.av, a.av, b.av)
+    VN(HC(c), [b, a]) if c.cn == "Iff" => (
+      apps(C(the("propext")), [(q(a.av), true), (q(b.av), true), (t, false)]), VU(0), a.av, b.av
+    )
+    VN(HC(c), [a]) if c.cn == "Not" =>
+      (apps(C(the("eq_false")), [(q(a.av), true), (t, false)]), VU(0), a.av, con(the("False")))
+    VN(HC(c), [b, a, rt]) if c.cn == "Ne" => {
+      let e = VN(HC(the("Eq")), [b, a, rt])
+      (apps(C(the("eq_false")), [(q(e), true), (t, false)]), VU(0), e, con(the("False")))
+    }
+    v => (apps(C(the("eq_true")), [(q(v), true), (t, false)]), VU(0), v, con(the("True")))
+  }
+  if back {
+    Rule {
+      pf: apps(C(the("Eq.symm")), [(q(rt), true), (q(l), true), (q(r), true), (pf, false)]),
+      rt: rt, lhs: r, rhs: l, open_: hs
+    }
+  }
+  else { Rule { pf: pf, rt: rt, lhs: l, rhs: r, open_: hs } }
+}
+fn is_not(v: Val) -> Bool =
+  match force(v) { VN(HC(c), _) => c.cn == "Not" || c.cn == "Ne", _ => false }
+fn whnf_to_eq(v0: Val) -> Val {
+  var v = force(v0)
+  loop {
+    match v {
+      VN(HC(c), _) => {
+        if c.cn == "Eq" || c.cn == "Iff" || c.cn == "Not" || c.cn == "Ne" { return v }
+        match c.ck {
+          KDef => match step(v) { Some(w) => { v = force(w) }, None => return v }, _ => return v
+        }
+      }
+      _ => return v
+    }
+  }
+}
+fn head_const(v: Val) -> Option<Const> = match force(v) { VN(HC(c), _) => Some(c), _ => None }
+fn matches(l: Int, a: Val, b: Val) -> Bool {
+  let s = as_written; as_written = true; let r = attempt(fn() unify(l, a, b)); as_written = s
+  match r { Ok(x) => x, Err(_) => false }
+}
+-- the first place in t (names frozen) that the left side of r can be made equal to
+fn find_place(cx: Cx, r: Rule, t: Tm) -> Bool {
+  let h = head_const(r.lhs); let hv = match force(r.lhs) { VN(HV(k), _) => k, _ => -1 }
+  var hit = false
+  fn look(t: Tm) {
+    if hit { return () }
+    let (f, _) = unapp(t)
+    let may = match (f, h) {
+      (C(c), Some(d)) => same(c, d)
+      (F(k), None) => hv < 0 || k == -1 - hv
+      (_, None) => hv < 0
+      _ => false
+    }
+    if may && !occurs(t, fn(x, d) match x { V(i) => i >= d, _ => false }) {
+      let mark = trail
+      if matches(cx.n, r.lhs, melt(cx, t)) { hit = true; return () }
+      undo(mark)
+    }
+    match t {
+      App(f, a, _) => { look(f); look(a) }
+      Lam(_, a, b) => { look(a); look(b) }
+      Pi(_, a, b) => { look(a); look(b) }
+      Let(_, a, v, b) => { look(a); look(v); look(b) }
+      _ => ()
+    }
+  }
+  look(t); hit
+}
+fn rw(m: Meta, e: Rx, back: Bool, at_: String, p: Int) -> List<Meta> {
+  let cx = m.mcx; let n = cx.n; let (t, ty) = infer(cx, e); flush()
+  let r = as_rule(cx, t, ty, back, p)
+  let lv = if at_ == "" || at_ == "⊢" then -1 else level_of(cx, at_, p)
+  let g = frozen(cx, if lv < 0 then m.mty else (loc_at(cx, lv)).lty)
+  if !find_place(cx, r, g) {
+    oops(e.p, Str.concat([
+      "the left side of this rule,  ", Pretty.val(cx, r.lhs), "  does not occur in\n",
+      Pretty.val(cx, if lv < 0 then m.mty else (loc_at(cx, lv)).lty)
+    ]))
+  }
+  let l = frozen(cx, r.lhs); let x = Kernel.name_()
+  let g1 = put_for(put_for(freeze(n, quote(n, melt(cx, g))), l, F(x)), l, F(x))
+  let mot = thaw(n, Lam(ex("x"), frozen(cx, r.rt), close(g1, x)))
+  let new = vapp(eval(cx.env, mot), r.rhs, false); let q = fn(v) quote(n, v)
+  let extra =
+    List.filter_map(r.open_, fn(o) if is_some((fst(o)).sol) then None else Some(fst(o)))
+  if lv < 0 {
+    let g2 = sub_goal(cx, new, p)
+    assign(m, apps(C(the("Eq.rw")), [
+      (q(r.rt), true), (q(r.lhs), true), (q(r.rhs), true), (mot, false), (r.pf, false),
+      (use_meta(g2), false)
+    ]))
+    return [g2, ..extra]
+  }
+  let nm = (loc_at(cx, lv)).ln; let k = bind(hide(cx, [lv]), nm, new)
+  let g2 = sub_goal(k, m.mty, p)
+  assign(m, App(
+    Lam(ex(nm), q(new), use_meta(g2)),
+    apps(C(the("Eq.rw'")), [
+      (q(r.rt), true), (q(r.lhs), true), (q(r.rhs), true), (mot, false), (r.pf, false),
+      (V(n - 1 - lv), false)
+    ]),
+    false
+  ))
+  [g2, ..extra]
+}
+fn try_rfl(m: Meta) -> Bool {
+  let s = limit; limit = steps + 20000; let ok = trying(fn() by_rfl(m, 0)); limit = s; ok
+}
+fn by_rfl(m: Meta, p: Int) {
+  let cx = m.mcx; let q = fn(v) quote(cx.n, v)
+  match whnf_to_eq(m.mty) {
+    VN(HC(c), [b, a, t]) if c.cn == "Eq" => {
+      if !unify(cx.n, a.av, b.av) {
+        oops(p, Str.concat([
+          "the two sides are not the same by computing:\n",
+          Pretty.show(Pretty.names(cx), normal(cx.n, a.av)), "\n",
+          Pretty.show(Pretty.names(cx), normal(cx.n, b.av))
+        ]))
+      }
+      assign(m, apps(C(the("Eq.refl")), [(q(t.av), true), (q(a.av), true)]))
+    }
+    VN(HC(c), [b, a]) if c.cn == "Iff" => {
+      if !unify(cx.n, a.av, b.av) { oops(p, "the two sides are not the same by computing") }
+      assign(m, App(C(the("Iff.refl")), q(a.av), true))
+    }
+    VN(HC(c), []) if c.cn == "True" => assign(m, C(the("True.intro")))
+    _ => oops(p, "rfl proves equations; the goal is\n" ++ Pretty.val(cx, m.mty))
+  }
+}
+
+-- Nothing is computed here. Whether both sides come to the same is left to the kernel, which
+-- has to find out anyway; if they do not, it says no more than no. For long computations.
+fn by_kernel(m: Meta, p: Int) {
+  let q = fn(v) quote(m.mcx.n, v)
+  match whnf_to_eq(m.mty) {
+    VN(HC(c), [b, a, t]) if c.cn == "Eq" && !occurs(q(m.mty), fn(x, _) match x {
+      M(_) => true, _ => false
+    }) => assign(m, apps(C(the("Eq.refl")), [(q(t.av), true), (q(a.av), true)]))
+    _ => by_rfl(m, p)
+  }
+}
+
+-- ------------------------------------------------------------------ simplifying
+-- Rules from left to right, inside out, until nothing changes. The result comes with a proof
+-- that it equals the start, or with none if the two are the same by computing.
+-- rule: proof, statement, backwards?, head of the left side
+type Simp = {
+  scx: Cx, srules: List<(Tm, Val, Bool, String)>, sopen: List<Const>, mut fuel: Int, sp0: Int
+}
+fn simp_rules(cx: Cx, rs: List<(Bool, Rx)>, star: Bool, p: Int) -> Simp {
+  var out = []; var opened = []; var only = false
+  fn add(t: Tm, ty: Val, back: Bool) {
+    let mk = Elab.made; let r = as_rule(cx, t, ty, back, p)
+    let h = match head_const(r.lhs) { Some(c) => c.cn, None => "" }; Elab.made = mk
+    out = [(t, ty, back, h), ..out]
+  }
+  for (back, e) in rs {
+    match e.k {
+      RHole => { only = true }
+      RVar(s) if !is_some(Elab.local(cx, s)) => match Elab.pick(s, VU(0)) {
+        Some(c) => match c.ck {
+          KDef if List.is_empty(c.eqs) => { opened = [c, ..opened] }
+          KDef => ()
+          _ => add(C(c), type_of(c), back)
+        }
+        None => Elab.unknown(e.p, s)
+      }
+      _ => { let (t, ty) = infer(cx, e); add(t, ty, back) }
+    }
+  }
+  if star {
+    var i = 0
+    for l in cx.locs {
+      if l.ln != "" && !l.limp {
+        match whnf(sort_val(cx, l.lty)) { VU(0) => add(V(i), l.lty, false), _ => () }
+      }
+      i += 1
+    }
+  }
+  if !only {
+    for n in Dict.keys(Elab.simps) {
+      match (if Dict.get(Elab.simps, n) == Some(1) then Elab.global(n) else None) {
+        Some(c) => match c.ck {
+          KDef => if List.is_empty(c.eqs) { opened = [c, ..opened] }
+          _ => add(C(c), type_of(c), false)
+        }
+        None => ()
+      }
+    }
+  }
+  Simp { scx: cx, srules: List.rev(out), sopen: opened, fuel: 1500, sp0: p }
+}
+-- the universe of a type (cheaply: only whether it is Prop matters)
+fn sort_val(cx: Cx, v: Val) -> Val = match whnf_to_eq(v) {
+  VU(n) => VU(n + 1)
+  VPi(_, a, c) =>
+    match sort_val(Cx { ..cx, n: cx.n + 1 }, inst(c, var_(cx.n))) { VU(0) => VU(0), s => s }
+  VN(h, sp) => {
+    var t = match h {
+      HC(c) => type_of(c)
+      HV(i) => if i < List.len(cx.locs) then (loc_at(Cx { ..cx, n: List.len(cx.locs) }, i)).lty
+        else VU(1)
+      HM(m) => return VU(1)
+    }
+    for a in List.rev(sp) {
+      t = match whnf(t) { VPi(_, _, c) => inst(c, a.av), _ => return VU(1) }
+    }
+    t
+  }
+  _ => VU(1)
+}
+fn type_val(cx: Cx, v: Val) -> Val = match force(v) { -- the type of something stuck
+  VN(h, sp) => {
+    var t = match h { HC(c) => type_of(c), HV(i) => (loc_at(cx, i)).lty, HM(m) => m.mty }
+    for a in List.rev(sp) {
+      t = match whnf(t) { VPi(_, _, c) => inst(c, a.av), _ => fail("type") }
+    }
+    t
+  }
+  _ => fail("type")
+}
+type Out = { ov: Val, op: Option<Tm> }
+fn trans(s: Simp, ty: Val, a: Val, p1: Option<Tm>, b: Val, p2: Option<Tm>, c: Val) -> Option<Tm> {
+  let q = fn(v) quote(s.scx.n, v)
+  match (p1, p2) {
+    (None, x) => x
+    (x, None) => x
+    (Some(x), Some(y)) => Some(apps(C(the("Eq.trans")), [
+      (q(ty), true), (q(a), true), (q(b), true), (q(c), true), (x, false), (y, false)
+    ]))
+  }
+}
+fn simp(s: Simp, v0: Val) -> Option<Out> {
+  var v = v0; var pf = None; var changed = false
+  let ty = match attempt(fn() ty_of(s, v0)) { Ok(t) => t, Err(_) => return None }
+  loop {
+    s.fuel = s.fuel - 1
+    if s.fuel < 0 { oops(s.sp0, "simplifying does not come to an end with these rules") }
+    match simp_parts(s, v) {
+      Some(o) => { pf = trans(s, ty, v0, pf, v, o.op, o.ov); v = o.ov; changed = true }
+      None => ()
+    }
+    match simp_head(s, v) {
+      Some(o) => { pf = trans(s, ty, v0, pf, v, o.op, o.ov); v = o.ov; changed = true }
+      None => break
+    }
+  }
+  if changed then Some(Out { ov: v, op: pf }) else None
+}
+fn ty_of(s: Simp, v: Val) -> Val = match force(v) {
+  VPi(_, _, _) => VU(0)
+  VU(n) => VU(n + 1)
+  VLam(_, _, _) => fail("function")
+  w => type_val(s.scx, w)
+}
+fn simp_parts(s: Simp, v: Val) -> Option<Out> {
+  let cx = s.scx; let n = cx.n; let q = fn(x) quote(n, x)
+  match force(v) {
+    VN(h, sp) if !List.is_empty(sp) => {
+      let whole_ty = type_val(cx, v)
+      var t = match h { HC(c) => type_of(c), HV(i) => (loc_at(cx, i)).lty, HM(m) => m.mty }
+      let args = Arr.of_list(List.rev(sp)); var pf = None; var cur = v; var changed = false
+      for i in 0..len(args) {
+        match whnf(t) { VPi(b, a, c) => {
+          let x = (args[i]).av; let free_ = !uses_var(quote(n + 1, inst(c, var_(n))), 0)
+          if !b.bi && free_ && !is_proof(cx, a) { match simp(s, x) { Some(o) => {
+            args[i] = Arg { av: o.ov, ai: (args[i]).ai }
+            let new = VN(h, List.rev(Arr.to_list(args)))
+            let step_ = match o.op {
+              None => None
+              Some(p) => {
+                let k = Kernel.name_()
+                let body = apps(freeze(n, head_tm(n, h)), List.mapi(
+                  Arr.to_list(args), fn(j, y) (if j == i then F(k) else frozen(cx, y.av), y.ai)
+                ))
+                Some(apps(C(the("congrArg")), [
+                  (q(a), true), (q(whole_ty), true), (q(x), true), (q(o.ov), true),
+                  (thaw(n, Lam(ex("x"), frozen(cx, a), close(body, k))), false), (p, false)
+                ]))
+              }
+            }
+            pf = trans(s, whole_ty, v, pf, cur, step_, new); cur = new; changed = true
+          }, None => () } }
+          t = inst(c, (args[i]).av)
+        }, _ => () }
+      }
+      if changed then Some(Out { ov: cur, op: pf }) else None
+    }
+    VPi(b, a, c) if !uses_var(quote(n + 1, inst(c, var_(n))), 0)
+      && is_prop(cx, a) && is_prop(Cx { ..cx, n: n }, inst(c, var_(n))) => {
+        -- an implication
+        let r = inst(c, var_(n)); let r = eval(cx.env, thaw(n, freeze(n, quote(n, r))))
+        let o1 = simp(s, a); let o2 = simp(s, r)
+        if !is_some(o1) && !is_some(o2) { return None }
+        let (a2, p1) = match o1 { Some(o) => (o.ov, o.op), None => (a, None) }
+        let (r2, p2) = match o2 { Some(o) => (o.ov, o.op), None => (r, None) }
+        let refl = fn(x) apps(C(the("Eq.refl")), [(U(0), true), (q(x), true)]); let r3 = q(r2)
+        let new = VPi(b, a2, CF(fn(_) r2)); ignore(r3)
+        match (p1, p2) {
+          (None, None) => Some(Out { ov: new, op: None })
+          _ => Some(Out {
+            ov: new,
+            op: Some(apps(C(the("imp_congr")), [
+              (q(a), true), (q(a2), true), (q(r), true), (q(r2), true),
+              (or_else(p1, refl(a)), false), (or_else(p2, refl(r)), false)
+            ]))
+          })
+        }
+      }
+    _ => None
+  }
+}
+fn is_prop(cx: Cx, v: Val) -> Bool =
+  match attempt(fn() whnf(sort_val(cx, v))) { Ok(VU(0)) => true, _ => false }
+fn is_proof(cx: Cx, a: Val) -> Bool = is_prop(cx, a) -- an argument that is itself a proof
+fn simp_head(s: Simp, v: Val) -> Option<Out> {
+  let cx = s.scx; let n = cx.n; let q = fn(x) quote(n, x)
+  match force(v) { VN(HC(c), sp) => {
+    match c.ck {
+      KDef => if !List.is_empty(c.eqs) || List.any(s.sopen, fn(d) same(c, d)) {
+        match step(v) { Some(w) => return Some(Out { ov: w, op: None }), None => () }
+      }
+      KRec(_) => match step(v) { Some(w) => return Some(Out { ov: w, op: None }), None => () }
+      _ => ()
+    }
+    match (c.cn, sp) {
+      ("Eq", [b, a, t]) => if unify_closed(n, a.av, b.av) {
+        return Some(Out {
+          ov: con(the("True")),
+          op: Some(apps(C(the("eq_self")), [(q(t.av), true), (q(a.av), false)]))
+        })
+      }
+      _ => ()
+    }
+  }, VLam(_, _, _) => return None, _ => () }
+  let h = match head_const(v) { Some(c) => c.cn, None => "" }
+  for (t, ty, back, rh) in s.srules {
+    if rh == h || rh == "" {
+      match by_rule(s, t, ty, back, v) { Some(o) => return Some(o), None => () }
+    }
+  }
+  None
+}
+fn unify_closed(n: Int, a: Val, b: Val) -> Bool = conv(no_holes, n, a, b)
+fn by_rule(s: Simp, t: Tm, ty: Val, back: Bool, v: Val) -> Option<Out> {
+  let cx = s.scx; let mark = trail; let mk = Elab.made; let ps = Elab.posts
+  fn quit() -> Option<Out> { undo(mark); Elab.made = mk; Elab.posts = ps; None }
+  match attempt(fn() {
+    let r = as_rule(cx, t, ty, back, s.sp0)
+    if List.is_empty(r.open_) && !is_some(head_const(r.lhs)) && (
+      match (force(r.lhs), force(v)) {
+        (VN(HV(i), _), VN(HV(j), _)) => i != j, (VN(HV(_), _), _) => true, _ => false
+      }
+    ) { return None }
+    if !matches(cx.n, r.lhs, v) { return None }
+    for (m, _) in List.rev(r.open_) {
+      if !is_some(m.sol) { if !is_prop(cx, m.mty) || !discharge(s, m) { return None } }
+    }
+    let new = eval(cx.env, quote(cx.n, r.rhs)); let nt = quote(cx.n, new)
+    let vt = quote(cx.n, v)
+    if eqt(nt, vt) || (swaps(cx, t, ty) && !less_tm(nt, vt)) { return None }
+    Some(Out { ov: new, op: Some(quote(cx.n, eval(cx.env, r.pf))) })
+  }) { Ok(Some(o)) => { Elab.made = mk; Some(o) }, _ => quit() }
+}
+fn discharge(s: Simp, m: Meta) -> Bool {
+  -- a condition of a rule: known already, or simplified to True
+  let cx = s.scx; var i = 0
+  for l in cx.locs {
+    if l.ln != "" {
+      let t = trail; if unify(cx.n, l.lty, m.mty) { assign(m, V(i)); return true }; undo(t)
+    }
+    i += 1
+  }
+  if s.fuel < 1000 { return false }
+  match simp(s, m.mty) {
+    Some(o) => match force(o.ov) {
+      VN(HC(c), []) if c.cn == "True" => {
+        assign(m, match o.op {
+          Some(p) => apps(C(the("of_eq_true")), [(quote(cx.n, m.mty), true), (p, false)])
+          None => C(the("True.intro"))
+        })
+        true
+      }
+      _ => false
+    }
+    None => false
+  }
+}
+-- rules like a + b = b + a are only used when they bring order
+let swapping: Dict.Dict<(Const, Bool)> = Dict.new()
+fn swaps(cx: Cx, t: Tm, ty: Val) -> Bool = match t {
+  C(c) => match Dict.get(swapping, c.cn) {
+    Some((d, b)) if same(c, d) => b
+    _ => {
+      let (_, b) = Kernel.open_pis(c.cty, 1000); let (h, xs) = unapp(b)
+      let r = match (h, xs) {
+        (C(e), [_, (l, _), (r, _)]) if e.cn == "Eq" => { let nl = shape(l); nl == shape(r) }
+        _ => false
+      }
+      Dict.put(swapping, c.cn, (c, r)); r
+    }
+  }
+  _ => false
+}
+-- what is left of a term when all names are taken for one
+fn shape(t: Tm) -> String = match t {
+  C(c) => c.cn
+  App(f, a, _) => Str.concat(["(", shape(f), " ", shape(a), ")"])
+  F(_) => "·"
+  V(_) => "·"
+  _ => "?"
+}
+fn less_tm(a: Tm, b: Tm) -> Bool = order(a, b) < 0
+fn rank(t: Tm) -> Int = match t {
+  V(_) => 0, F(_) => 0, U(_) => 1, C(_) => 2, M(_) => 3, App(_, _, _) => 4, Lam(_, _, _) => 5
+  Pi(_, _, _) => 6, Let(_, _, _, _) => 7
+}
+-- small things first; otherwise sums and their parts would change places for ever
+fn weight(t: Tm) -> Int = match t {
+  App(f, a, _) => weight(f) + weight(a)
+  Lam(_, a, b) => 1 + weight(a) + weight(b)
+  Pi(_, a, b) => 1 + weight(a) + weight(b)
+  Let(_, a, v, b) => 1 + weight(a) + weight(v) + weight(b)
+  _ => 1
+}
+fn order(a: Tm, b: Tm) -> Int {
+  let s = weight(a) - weight(b)
+  if s != 0 { return s }
+  let r = rank(a) - rank(b)
+  if r != 0 { return r }
+  match (a, b) {
+    (V(i), V(j)) => j - i
+    (F(i), F(j)) => i - j
+    (U(i), U(j)) => i - j
+    (C(c), C(d)) => Str.cmp(c.cn, d.cn)
+    (App(_, _, _), App(_, _, _)) => {
+      let (f, xs) = unapp(a); let (g, ys) = unapp(b); let k = List.len(xs) - List.len(ys)
+      if k != 0 { return k }
+      let h = order(f, g)
+      if h != 0 { return h }
+      for ((x, _), (y, _)) in List.zip(xs, ys) { let o = order(x, y); if o != 0 { return o } }
+      0
+    }
+    _ => 0
+  }
+}
+fn simp_goal(m: Meta, rs: List<(Bool, Rx)>, at_: String, star: Bool, p: Int) -> List<Meta> {
+  let cx = m.mcx; let n = cx.n; let s = simp_rules(cx, rs, star, p); flush()
+  if at_ != "" && at_ != "⊢" {
+    let lv = level_of(cx, at_, p); let l = loc_at(cx, lv)
+    let s2 = Simp {
+      ..s,
+      srules: List.filter(s.srules, fn(r) {
+        let (t, _, _, _) = r; match t { V(i) => i != n - 1 - lv, _ => true }
+      })
+    }
+    match simp(s2, l.lty) {
+      None => return if star then [m] else oops(p, "nothing can be simplified in " ++ at_)
+      Some(o) => {
+        let hp = match o.op {
+          None => V(n - 1 - lv)
+          Some(pf) => apps(C(the("Eq.mp")), [
+            (quote(n, l.lty), true), (quote(n, o.ov), true), (pf, false), (V(n - 1 - lv), false)
+          ])
+        }
+        match force(o.ov) {
+          VN(HC(c), []) if c.cn == "False" => {
+            assign(m, apps(C(the("False.elim")), [(quote(n, m.mty), true), (hp, false)]))
+            return []
+          }
+          _ => ()
+        }
+        let g = sub_goal(bind(hide(cx, [lv]), l.ln, o.ov), m.mty, p)
+        assign(m, App(Lam(ex(l.ln), quote(n, o.ov), use_meta(g)), hp, false))
+        return [g]
+      }
+    }
+  }
+  match simp(s, m.mty) {
+    None => if try_rfl(m) then []
+      else if star then [m]
+      else oops(p, "nothing can be simplified in\n" ++ Pretty.val(cx, m.mty))
+    Some(o) => {
+      match force(o.ov) {
+        VN(HC(c), []) if c.cn == "True" => {
+          assign(m, match o.op {
+            Some(pf) => apps(C(the("of_eq_true")), [(quote(n, m.mty), true), (pf, false)])
+            None => C(the("True.intro"))
+          })
+          return []
+        }
+        _ => ()
+      }
+      let g = sub_goal(cx, o.ov, p)
+      assign(m, match o.op {
+        None => use_meta(g)
+        Some(pf) => apps(C(the("Eq.mpr")), [
+          (quote(n, m.mty), true), (quote(n, o.ov), true), (pf, false), (use_meta(g), false)
+        ])
+      })
+      if try_rfl(g) then [] else [g]
+    }
+  }
+}
+
+-- ------------------------------------------------------------- equations between constructions
+fn made_by(v: Val) -> Option<(Const, Ind, Int, List<Arg>)> = match whnf(v) {
+  VN(HC(c), sp) =>
+    match c.ck { KCon(i, j) => Some((c, i, j, List.drop(List.rev(sp), i.np))), _ => None }
+  _ => None
+}
+-- a function on the type of a and b that gives `at_j` for things made by constructor j and
+-- `other` for all others
+fn chooser(cx: Cx, ty: Val, i: Ind, j: Int, result: Val, at_j: fn(Int) -> Tm, other: Tm) -> Tm {
+  -- at_j gets the number of parts passed so far
+  let n = cx.n; let ps = params(i, ty)
+  var t = List.fold(ps, C(unwrap(i.rec, "rec")), fn(t, a) App(t, quote(n + 1, a.av), true))
+  t = App(t, Lam(ex("t"), quote(n + 1, ty), quote(n + 2, result)), false)
+  var rt = type_of(unwrap(i.rec, "rec"))
+  for a in ps { rt = match whnf(rt) { VPi(_, _, c) => inst(c, a.av), _ => rt } }
+  rt = match whnf(rt) { VPi(_, _, c) => inst(c, VLam(ex("t"), ty, CF(fn(_) result))), _ => rt }
+  List.eachi(i.cons, fn(k, _) {
+    match whnf(rt) {
+      VPi(_, a, r) => {
+        var lam = []; var q = n + 1; var mt = a
+        let nf = List.nth(i.nf, k) + List.len(List.filter(List.nth(i.recf, k), id))
+        for _ in 0..nf {
+          match whnf(mt) {
+            VPi(b, d, e) => { lam = [(b, quote(q, d)), ..lam]; mt = inst(e, var_(q)); q += 1 }
+            _ => ()
+          }
+        }
+        let body = if k == j then at_j(nf) else lift(other, nf + 1)
+        t = App(t, List.fold(lam, body, fn(b, l) { let (x, d) = l; Lam(x, d, b) }), false)
+        rt = inst(r, VU(0))
+      }
+      _ => ()
+    }
+  })
+  Lam(ex("x"), quote(n, ty), App(t, V(0), false))
+}
+fn lift(t: Tm, k: Int) -> Tm =
+  map_tm(t, 0, fn(x, d) match x { V(i) if i >= d => Some(V(i + k)), _ => None })
+-- from h : C a.. = C b.. an equation for every part (where the types allow it)
+fn inject(cx: Cx, h: Tm, ty: Val) -> List<(Tm, Val)> =
+  match eq_of(ty) { None => [], Some((t, a, b)) => match (made_by(a), made_by(b)) {
+    (Some((c, i, j, xs)), Some((d, _, _, ys))) if same(c, d) => {
+      let ts = Elab.field_types(cx, c, i, t); var out = []; let q = fn(v) quote(cx.n, v)
+      List.eachi(List.zip(List.zip(xs, ys), ts), fn(k, z) {
+        let ((x, y), ft) = z
+        if !occurs(quote(cx.n + 600000, ft), fn(v, d) match v {
+          V(e) => e - d < 600000 && e >= d, _ => false
+        }) {
+          let pick = chooser(cx, t, i, j, ft, fn(nf) V(nf - 1 - k), q(x.av))
+          let e = VN(HC(the("Eq")), [y, x, Arg { av: ft, ai: true }])
+          out = [
+            (
+              apps(C(the("congrArg")), [
+                (q(t), true), (q(ft), true), (q(a), true), (q(b), true), (pick, false),
+                (h, false)
+              ]),
+              e
+            ),
+            ..out
+          ]
+        }
+      })
+      List.rev(out)
+    }
+    _ => []
+  } }
+-- a proof of False from an equation that cannot hold
+fn refute(cx: Cx, h: Tm, ty: Val, depth: Int) -> Option<Tm> =
+  match eq_of(ty) { None => None, Some((t, a, b)) => match (made_by(a), made_by(b)) {
+    (Some((c, i, j, _)), Some((d, _, _, _))) => if same(c, d) {
+      if depth > 60 { return None }
+      for (p, e) in inject(cx, h, ty) {
+        match refute(cx, p, e, depth + 1) { Some(r) => return Some(r), None => () }
+      }
+      None
+    }
+      else {
+        let q = fn(v) quote(cx.n, v)
+        let f = chooser(cx, t, i, j, VU(0), fn(_) C(the("True")), C(the("False")))
+        Some(apps(C(the("Eq.rw'")), [
+          (q(t), true), (q(a), true), (q(b), true), (f, false), (h, false),
+          (C(the("True.intro")), false)
+        ]))
+      }
+    _ => None
+  } }
+fn contradiction(m: Meta, p: Int) -> Bool {
+  let cx = m.mcx; let q = fn(v) quote(cx.n, v)
+  fn done(f: Tm) -> Bool {
+    assign(m, apps(C(the("False.elim")), [(q(m.mty), true), (f, false)])); true
+  }
+  var i = 0
+  for l in cx.locs { if l.ln != "" || true {
+    let w = whnf(l.lty)
+    match w { VN(HC(c), []) if c.cn == "False" => return done(V(i)), _ => () }
+    match refute(cx, V(i), l.lty, 0) { Some(f) => return done(f), None => () }
+    match w {
+      VPi(_, a, r) => match whnf(inst(r, var_(cx.n))) {
+        VN(HC(c), []) if c.cn == "False" => {
+          var j = 0
+          for k in cx.locs {
+            let t = trail
+            if unify(cx.n, k.lty, a) { return done(App(V(i), V(j), false)) }
+            undo(t); j += 1
+          }
+          match eq_of(a) {
+            Some((ty, x, y)) if conv(no_holes, cx.n, x, y) => return done(
+              App(V(i), apps(C(the("Eq.refl")), [(q(ty), true), (q(x), true)]), false)
+            )
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+  }; i += 1 }
+  ignore(p); false
+}
+
+-- ------------------------------------------------------------------ the tactics
+fn arity(v: Val, l: Int) -> Int =
+  match whnf(v) { VPi(_, _, c) => 1 + arity(inst(c, var_(l)), l + 1), _ => 0 }
+fn apply_(m: Meta, t0: Tm, ty0: Val, p: Int) -> List<Meta> {
+  let cx = m.mcx; let most = arity(ty0, cx.n + 900000)
+  let k0 = max(0, most - arity(m.mty, cx.n + 900000))
+  let tries = List.append(List.range(k0, most + 1), List.rev(List.range(0, k0)))
+  for k in tries {
+    var t = t0; var ty = ty0; var hs = []; let mark = trail; let mk = Elab.made
+    for _ in 0..k {
+      match whnf(ty) {
+        VPi(b, a, c) => {
+          let h = new_meta(cx, a, p, 0, ""); let ht = use_meta(h); hs = [(h, b), ..hs]
+          t = App(t, ht, b.bi); ty = inst(c, eval(cx.env, ht))
+        }
+        _ => ()
+      }
+    }
+    if Elab.fits(cx.n, ty, m.mty) {
+      -- arguments that others speak about will be found with them
+      assign(m, t); let open_ = List.filter(List.rev(hs), fn(h) !is_some((fst(h)).sol))
+      let named = List.map(open_, fst)
+      return List.filter_map(open_, fn(h) {
+        let (x, b) = h
+        if b.bi { None }
+        else if List.any(named, fn(y) !same(x, y) && occurs(quote(y.mcx.n, y.mty), fn(z, _)
+          match z { M(w) => same(w, x), _ => false }
+        )) { None }
+        else { Some(x) }
+      })
+    }
+    undo(mark); Elab.made = mk
+  }
+  oops(p, Str.concat(
+    ["this proves  ", Pretty.val(cx, ty0), "\nwhich does not lead to  ", Pretty.val(cx, m.mty)]
+  ))
+}
+fn constructor_(m: Meta, which: Int, p: Int) -> List<Meta> = match whnf(m.mty) {
+  VN(HC(c), _) => match c.ck {
+    KInd(i) => {
+      if which >= 0 {
+        if List.len(i.cons) != 2 {
+          oops(p, "left and right need a goal with two ways to prove it")
+        }
+        let k = List.nth(i.cons, which)
+        return apply_(m, C(k), type_of(k), p)
+      }
+      for k in i.cons {
+        var gs = []; if trying(fn() { gs = apply_(m, C(k), type_of(k), p) }) { return gs }
+      }
+      oops(p, "no constructor fits  " ++ Pretty.val(m.mcx, m.mty))
+    }
+    _ => oops(p, "the goal is not of a kind that is made by constructors")
+  }
+  _ => oops(
+    p, "the goal is not of a kind that is made by constructors:  " ++ Pretty.val(m.mcx, m.mty)
+  )
+}
+fn alternatives(parts: List<Part>, as_: List<TAlt>, given: Bool, p: Int) -> List<Meta> {
+  if !given { return List.map(parts, fn(q) q.pg) }
+  for a in as_ {
+    if a.tname != "_"
+      && !List.any(parts, fn(q) Pretty.name_of(q.pc) == a.tname || q.pc.cn == a.tname) {
+        oops(a.tapos, Str.concat(["there is no case ", a.tname, "; the cases are ", Str.join(
+          List.map(parts, fn(q) Pretty.name_of(q.pc)), ", "
+        )]))
+      }
+  }
+  for q in parts {
+    match List.find(as_, fn(a)
+      a.tname == Pretty.name_of(q.pc) || a.tname == q.pc.cn || a.tname == "_"
+    ) {
+      Some(a) => {
+        let g = rename_parts(q, a.tvars, a.tapos)
+        snaps = [Snap { s0: a.tapos, s1: a.tapos + 1, was: [g], now: [g] }, ..snaps]
+        alone(g, a.tacs, match List.rev(a.tacs) { [t, .._] => t.te, [] => a.tapos })
+      }
+      None => if !contradiction(q.pg, p) {
+        oops(p, Str.concat(["the case ", Pretty.name_of(q.pc), " is missing:\n", say(q.pg)]))
+      }
+    }
+  }
+  []
+}
+fn tuple_of(e: Rx, p: Int) -> Rx =
+  Rx { p: e.p, e: e.e, k: RTup([e, Rx { p: p, e: p, k: RAsk }]) }
+fn asked(mark: List<Meta>) -> List<Meta> {
+  var r = []; var ms = Elab.made
+  while !same(ms, mark) {
+    match ms {
+      [m, ..q] => { if m.mkind == 1 && !is_some(m.sol) { r = [m, ..r] }; ms = q }, [] => break
+    }
+  }
+  r
+}
+fn step_(t: Tac) {
+  let p = t.tp
+  match t.tk {
+    TIntro([PName("*")]) => {
+      var m = goal(p); var n = 0
+      loop {
+        match whnf(m.mty) {
+          VPi(_, _, _) => { let (g, _) = intro1(m, "", p); m = g; n += 1 }, _ => break
+        }
+      }
+      if n == 0 { oops(p, "there is nothing to take in") }
+      next([m])
+    }
+    TIntro(ps) => {
+      var gs = [goal(p)]
+      for q in ps {
+        gs = List.flat_map(gs, fn(m) match q {
+          PName(n) => { let (g, _) = intro1(m, n, p); [g] }
+          PSkip => { let (g, _) = intro1(m, "_", p); [g] }
+          _ => { let (g, l) = intro1(m, "", p); take(g, l, q, p) }
+        })
+      }
+      next(gs)
+    }
+    TExact(e) => {
+      let m = goal(p); let mark = Elab.made; let x = check(m.mcx, e, m.mty); flush()
+      assign(m, x); let _ = mark; next([])
+    }
+    TRefine(e) => {
+      let m = goal(p); let mark = Elab.made; let x = check(m.mcx, e, m.mty); flush()
+      assign(m, x); next(asked(mark))
+    }
+    TApply(e) => {
+      let m = goal(p); let mark = Elab.made; let (x, ty) = infer(m.mcx, e); flush()
+      let gs = apply_(m, x, ty, p); next(List.append(gs, asked(mark)))
+    }
+    TRfl => by_rfl(goal(p), p)
+    TDecide => by_kernel(goal(p), p)
+    TRw(rs, at_) => {
+      let places = if List.is_empty(at_) then ["⊢"] else at_; var more = []
+      for pl in places {
+        for (back, e) in rs {
+          let m = goal(p)
+          match rw(m, e, back, pl, p) {
+            [g, ..x] => { next([g]); more = List.append(more, x) }, [] => next([])
+          }
+        }
+      }
+      match open_goals(goals) {
+        [m, .._] => if pl_goal(places) { ignore(try_rfl(m)) }, [] => ()
+      }
+      goals = List.append(open_goals(goals), more)
+    }
+    TSimp(rs, ["*"]) => {
+      var m = goal(p)
+      for l in List.rev(m.mcx.locs) {
+        if l.ln != "" && !l.limp && is_prop(m.mcx, l.lty) {
+          match simp_goal(m, rs, l.ln, true, p) {
+            [g] => { m = g; next([g]) }, _ => { next([]); return () }
+          }
+        }
+      }
+      let gs = simp_goal(m, List.append(rs, []), "", true, p); next(gs)
+      match gs {
+        [g] => if contradiction(g, p) { next([]) }
+          else { let g2 = simp_goal_with(g, rs, p); next(g2) }
+        _ => ()
+      }
+    }
+    TSimp(rs, at_) => {
+      if List.is_empty(at_) { next(simp_goal(goal(p), rs, "", false, p)) }
+      else {
+        for a in at_ {
+          match open_goals(goals) { [] => (), _ => next(simp_goal(goal(p), rs, a, false, p)) }
+        }
+      }
+    }
+    TInd(e, gen, as_, given) => {
+      let m = goal(p); let (x, ty) = infer(m.mcx, e); let v = eval(m.mcx.env, x)
+      (match force(v) { VN(HV(_), []) => (), _ => oops(e.p, "induction needs a plain name") })
+      next(alternatives(
+        elim(m, v, ty, true, List.map(gen, fn(n) level_of(m.mcx, n, p)), "", p), as_, given, p
+      ))
+    }
+    TCases(e, h, as_, given) => {
+      let m = goal(p); let (x, ty) = infer(m.mcx, e); flush(); let v = eval(m.mcx.env, x)
+      match (Elab.head_name(ty), force(v)) {
+        ("Eq", VN(HV(l), [])) => {
+          match refute(m.mcx, x, ty, 0) {
+            Some(f) => {
+              assign(m, apps(C(the("False.elim")), [(quote(m.mcx.n, m.mty), true), (f, false)]))
+              next([])
+            }
+            None => next([subst(m, l, p)])
+          }
+        }
+        _ => next(alternatives(elim(m, v, ty, false, [], h, p), as_, given, p))
+      }
+    }
+    TConstr => next(constructor_(goal(p), -1, p))
+    TLeft => next(constructor_(goal(p), 0, p))
+    TRight => next(constructor_(goal(p), 1, p))
+    TExists(es) => {
+      for e in es {
+        let m = goal(p); let mark = Elab.made; let x = check(m.mcx, tuple_of(e, p), m.mty)
+        flush(); assign(m, x); next(asked(mark))
+      }
+      match open_goals(goals) { [m, .._] => { ignore(try_rfl(m)) }, [] => () }
+    }
+    THave(q, ty, v) => {
+      let m = goal(p); let cx = m.mcx; let n = match q { PName(s) => s, _ => "this" }
+      let (want, val, side) = match (ty, v) {
+        (Some(t), Some(e)) => {
+          let (tt, _) = Elab.sort(cx, t); let tv = eval(cx.env, tt); let x = check(cx, e, tv)
+          flush(); (tv, x, [])
+        }
+        (None, Some(e)) => { let (x, tv) = infer(cx, e); flush(); (tv, x, []) }
+        (Some(t), None) => {
+          let (tt, _) = Elab.sort(cx, t); let tv = eval(cx.env, tt); let g = sub_goal(cx, tv, p)
+          (tv, use_meta(g), [g])
+        }
+        _ => oops(p, "have needs a statement or a proof")
+      }
+      let g = sub_goal(bind(cx, n, want), m.mty, p)
+      assign(m, App(Lam(ex(n), quote(cx.n, want), use_meta(g)), val, false))
+      next(List.append(side, match q { PName(_) => [g], _ => take(g, cx.n, q, p) }))
+    }
+    TShow(e) => {
+      let m = goal(p); let (tt, _) = Elab.sort(m.mcx, e); let v = eval(m.mcx.env, tt)
+      if !unify(m.mcx.n, v, m.mty) {
+        oops(e.p, "this is not another way of saying the goal:  " ++ Pretty.val(m.mcx, m.mty))
+      }
+      next([replace_goal(m, v)])
+    }
+    TAssume => {
+      let m = goal(p); var i = 0
+      for l in m.mcx.locs {
+        let k = i
+        if trying(fn() {
+          if !unify(m.mcx.n, l.lty, m.mty) { fail("no") }; assign(m, V(k))
+        }) { return next([]) }
+        i += 1
+      }
+      oops(p, "nothing that is known here is the goal:\n" ++ say(m))
+    }
+    TContra => {
+      let m = goal(p)
+      if !contradiction(m, p) { oops(p, "no contradiction is in sight here:\n" ++ say(m)) }
+      next([])
+    }
+    TInj(e, ns) => {
+      let m = goal(p); let cx = m.mcx; let (x, ty) = infer(cx, e)
+      match refute(cx, x, ty, 0) {
+        Some(f) => {
+          assign(m, apps(C(the("False.elim")), [(quote(cx.n, m.mty), true), (f, false)]))
+          return next([])
+        }
+        None => ()
+      }
+      let es = inject(cx, x, ty)
+      if List.is_empty(es) {
+        oops(p, "this is not an equation between things made by the same constructor")
+      }
+      var g = m
+      List.eachi(es, fn(i, z) {
+        let (pf, et) = z; let k = g.mcx.n - cx.n
+        let nm = if i < List.len(ns) then List.nth(ns, i) else fresh_name(g.mcx, "h")
+        let g2 = sub_goal(bind(g.mcx, nm, et), g.mty, p)
+        assign(g, App(Lam(ex(nm), quote(g.mcx.n, et), use_meta(g2)), lift(pf, k), false))
+        g = g2
+      })
+      next([g])
+    }
+    TUnfold(ns, at_) => {
+      let m = goal(p)
+      let cs =
+        List.map(ns, fn(n) match Elab.global(n) { Some(c) => c, None => Elab.unknown(p, n) })
+      fn opened(v: Val) -> Val = eval(m.mcx.env, map_tm(quote(m.mcx.n, v), 0, fn(x, _) match x {
+        C(c) if List.any(cs, fn(d) same(c, d)) => c.cdef, _ => None
+      }))
+      match at_ {
+        [] => next([replace_goal(m, opened(m.mty))])
+        _ => {
+          var g = m
+          for a in at_ {
+            let lv = level_of(g.mcx, a, p); let l = loc_at(g.mcx, lv)
+            g = swap_cx(g, Cx {
+              ..g.mcx,
+              locs: List.mapi(g.mcx.locs, fn(i, q)
+                if i == g.mcx.n - 1 - lv then Loc { ..l, lty: opened(l.lty) } else q
+              )
+            })
+          }
+          next([g])
+        }
+      }
+    }
+    TBullet(ts) => { let m = goal(p); alone(m, ts, t.te); next([]) }
+    TParen(ts) => run(ts)
+    TThen(a, b) => {
+      let m = goal(p); let rest = List.filter(open_goals(goals), fn(x) !same(x, m)); goals = [m]
+      run([a]); let mid = open_goals(goals); var out = []
+      for g in mid { goals = [g]; run([b]); out = List.append(out, open_goals(goals)) }
+      goals = List.append(out, rest)
+    }
+    TAllGoals(ts) => {
+      let gs = open_goals(goals); var out = []
+      for g in gs { goals = [g]; run(ts); out = List.append(out, open_goals(goals)) }
+      goals = out
+    }
+    TRepeat(ts) => {
+      var k = 0
+      while k < 200 && !List.is_empty(open_goals(goals)) && trying(fn() run(ts)) { k += 1 }
+    }
+    TTry(ts) => ignore(trying(fn() run(ts)))
+    TFirst(tss) => {
+      for ts in tss { if trying(fn() run(ts)) { return () } }
+      oops(p, "none of these works here:\n" ++ say(goal(p)))
+    }
+    TSorry => {
+      let m = goal(p); sorry_used = true
+      assign(m, App(C(the("sorry_")), quote(m.mcx.n, m.mty), false)); next([])
+    }
+    TSubst(ns) => {
+      for n in ns {
+        let m = goal(p); let lv = level_of(m.mcx, n, p)
+        match eq_of((loc_at(m.mcx, lv)).lty) {
+          Some(_) => next([subst(m, lv, p)])
+          None => {
+            var h = -1; var i = m.mcx.n - 1
+            for l in m.mcx.locs {
+              match eq_of(l.lty) {
+                Some((_, a, b)) if h < 0 && l.ln != "" => match (force(a), force(b)) {
+                  (VN(HV(k), []), _) if k == lv => { h = i }
+                  (_, VN(HV(k), [])) if k == lv => { h = i }
+                  _ => ()
+                }
+                _ => ()
+              }
+              i -= 1
+            }
+            if h < 0 { oops(p, "no equation says what " ++ n ++ " is") }
+            next([subst(m, h, p)])
+          }
+        }
+      }
+    }
+    TClear(ns) => {
+      let m = goal(p)
+      next([swap_cx(m, hide(m.mcx, List.map(ns, fn(n) level_of(m.mcx, n, p))))])
+    }
+    TRevert(ns) => {
+      let m = goal(p); let cx = m.mcx; let own = List.map(ns, fn(n) level_of(cx, n, p))
+      let ds = sort_levels(List.append(own, dependents(cx, own))); var g = frozen(cx, m.mty)
+      for d in List.rev(ds) {
+        let l = loc_at(cx, d)
+        g = Pi(Bind { bn: l.ln, bi: l.lbi }, frozen(cx, l.lty), close(g, -1 - d))
+      }
+      let q = sub_goal(hide(cx, ds), melt(cx, g), p); var x = use_meta(q)
+      for d in ds { x = App(x, V(cx.n - 1 - d), false) }
+      assign(m, x); next([q])
+    }
+    TExt(ns) => {
+      let m = goal(p); let gs = apply_(m, C(the("funext")), type_of(the("funext")), p)
+      var out = []
+      for g in gs {
+        let (q, _) = intro1(g, match ns { [n, .._] => n, [] => "" }, p); out = [q, ..out]
+      }
+      next(List.rev(out))
+    }
+    TExfalso => {
+      let m = goal(p); let g = sub_goal(m.mcx, con(the("False")), p)
+      assign(
+        m, apps(C(the("False.elim")), [(quote(m.mcx.n, m.mty), true), (use_meta(g), false)])
+      )
+      next([g])
+    }
+    TSymm => { let m = goal(p); next(apply_(m, C(the("Eq.symm")), type_of(the("Eq.symm")), p)) }
+    TTrans(e) => {
+      let m = goal(p)
+      match eq_of(m.mty) {
+        Some((ty, a, b)) => {
+          let x = check(m.mcx, e, ty); let q = fn(v) quote(m.mcx.n, v)
+          let xv = eval(m.mcx.env, x)
+          fn eqv(l, r) = VN(HC(the("Eq")), [
+            Arg { av: r, ai: false }, Arg { av: l, ai: false }, Arg { av: ty, ai: true }
+          ])
+          let g1 = sub_goal(m.mcx, eqv(a, xv), p); let g2 = sub_goal(m.mcx, eqv(xv, b), p)
+          assign(m, apps(C(the("Eq.trans")), [
+            (q(ty), true), (q(a), true), (x, true), (q(b), true), (use_meta(g1), false),
+            (use_meta(g2), false)
+          ]))
+          next([g1, g2])
+        }
+        None => oops(p, "trans needs an equation as goal")
+      }
+    }
+    TCalc(cs) => {
+      let m = goal(p); let (x, ty) = Elab.calc(m.mcx, cs); flush()
+      if !unify(m.mcx.n, ty, m.mty) {
+        oops(p, Str.concat([
+          "this calculation proves  ", Pretty.val(m.mcx, ty), "\nbut the goal is  ",
+          Pretty.val(m.mcx, m.mty)
+        ]))
+      }
+      assign(m, x); next([])
+    }
+  }
+}
+fn pl_goal(ps: List<String>) -> Bool = List.any(ps, fn(s) s == "⊢")
+fn simp_goal_with(m: Meta, rs: List<(Bool, Rx)>, p: Int) -> List<Meta> {
+  var out = [m]; ignore(trying(fn() { let s = simp_goal(m, rs, "", true, p); out = s })); out
+}
+let installed = { Elab.prover = prove; true }

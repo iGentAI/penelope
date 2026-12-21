@@ -1,0 +1,42 @@
+-- The driver: one module of source text in, running code out.
+import Ast (..)
+import Infer (World, Mod)
+
+-- Compile a module and register it. Returns the function words of its initialisers, in order.
+fn compile(w: World, name: String, src: String) -> List<Int> {
+  let old = Dict.get(w.mods, name)
+  let m = Infer.new_mod(name, src)
+  let cx = Infer.new_cx(w, m)
+  let items = Parser.parse(name, src)
+  Infer.infer_module(cx, items)
+  Dict.put(w.mods, name, m)
+  match attempt(fn() generate(w, m)) {
+    Ok(ws) => ws
+    Err(e) => { match old { Some(o) => Dict.put(w.mods, name, o), None => () }; fail(e) }
+  }
+}
+fn generate(w: World, m: Mod) -> List<Int> {
+  let lx = Lower.Lx { w: w, m: m }; let units = Vec.new()
+  var inits = []
+  for g in m.order { if g.gkind == 1 { g.gaddr = Data.cell(w) } }
+  for g in List.append(m.order, List.map(m.tests, snd)) {
+    match g.gdef {
+      DFn(f) => if g.gstate != 3 {
+        g.gstate = 3; let fc = Lower.fnc(lx, f); Lower.consider_inline(g, fc)
+        Gen.compile_global(w, m, units, g, fc)
+      }
+      DVal(_, e) => {
+        let fc = FnC {
+          cfn: Parser.mkfn(g.gpos, g.gname, [], None, e), cname2: g.gname, cparams: [],
+          cbody: CSetG(g, Lower.low(lx, e)), ccaps: [], cself: None
+        }
+        let ig = Infer.new_global(m, g.gname ++ "=", 0, false, g.gpos, g.gpos, DNone)
+        Gen.compile_global(w, m, units, ig, fc); inits = [ig, ..inits]
+      }
+      DNone => ()
+    }
+  }
+  Link.place_units(w, m, Vec.to_list(units))
+  for g in m.order { g.gstate = 2 }
+  List.map(List.rev(inits), fn(g) g.gaddr | (g.gword << 32))
+}

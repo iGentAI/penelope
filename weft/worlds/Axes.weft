@@ -1,0 +1,1337 @@
+-- Twelve axes. Penelope has brought out the bow and had the axes set up (Odyssey 21.73). But
+-- they are closed, each in its own way, and each opens only to something else of what can be
+-- done in this universe. None of the answers is hidden. Whoever reads this program finds them,
+-- and whoever changes it needs none: that is one of the things that can be done in here, too.
+import Ui (Ui, px)
+import Light (Board)
+
+let many = 12
+-- which axes are open. A hand from outside can turn these words over as well
+let open_: Array<Int> = { let a = Arr.make(many, 0); Boot.kept("Axes.open", @typeof(a), a) }
+let letters = #["Α", "Β", "Γ", "Δ", "Ε", "Ζ", "Η", "Θ", "Ι", "Κ", "Λ", "Μ"]
+
+type Hall = {
+  -- the axe one stands before; how many hints have been given for it; what was said last
+  mut at: Int, mut hints: Int, mut said: String,
+  -- the shot. phase: 0 none, 1 the bow is being drawn, 2 under way, 3 stuck, 4 it has gone
+  -- through all of them; tail: where the arrow ends
+  mut phase: Int, mut t: Float, mut tail: Float, mut rung: Int, mut bird: Float, sc: Ui.Scroll,
+  st: Ui.Scroll
+}
+let hall = Hall {
+  at: 0, hints: 0, said: "", phase: 0, t: 0.0, tail: -18.0, rung: 0, bird: -1.0,
+  sc: Ui.new_scroll(), st: Ui.new_scroll()
+}
+fn all_open() -> Bool { for i in 0..many { if open_[i] == 0 { return false } }; true }
+fn say(s: String) { hall.said = s; Out.tell(s) }
+fn opens(i: Int) {
+  if open_[i] != 0 { return () }
+  open_[i] = 1; hall.said = ""; hall.hints = 0; Sound.quiet = 0.0
+  List.eachi([293.66, 440.0, 587.33, 880.0], fn(k, f)
+    Sound.pluck(f, 0.42 - 0.08 * float(k), 0.35 + 0.1 * float(k), 1.7, false)
+  )
+  Out.flag(Str.concat(["the ", List.nth(Bow.nth_, i), " axe is open"])); Out.tell("It is open.")
+}
+-- dice. What they show hangs on everything that has happened, and is the same again if the same
+-- has happened
+var throws = 0
+fn dice() -> Math.Rng {
+  throws += 1; Math.rng(Shell.frame_no * 7919 + throws * 104729 + mod(Shell.u.now, 1000003))
+}
+
+-- a line to write in, and a button; true when somebody has finished a word
+fn new_entry() -> Edit.Edit { let e = Edit.new(""); e.gutter = false; e.size = 15.0; e }
+fn entry(
+  u: Ui, e: Edit.Edit, x: Float, y: Float, w: Float, what: String, button: String
+) -> Bool {
+  let bw = Ui.button_width(u, button); let fw = w - bw - px(u, 8.0); let fh = px(u, 43.0)
+  var done = false
+  if u.focus == 0 { u.focus = e.id }
+  if u.focus == e.id && u.kind == 17 && !u.used && u.key == Ui.kEnter {
+    u.used = true; done = true
+  }
+  Ui.fill(u, x, y, fw, fh, u.t.panel); Ui.fill(u, x, y, px(u, 3.0), fh, u.t.madder)
+  Edit.view(u, e, x + px(u, 3.0), y, fw - px(u, 3.0), fh)
+  if Edit.text(e) == "" {
+    Ui.label(u, Font.italic, 15.0, x + px(u, 22.0), y + px(u, 26.0), what, u.t.faint); ()
+  }
+  if Ui.button(u, x + fw + px(u, 8.0), y + px(u, 7.0), button, true) { done = true }
+  done && Str.trim(Edit.text(e)) != ""
+}
+
+-- ------------------------------------------------------------------ 1. what cannot be seen
+-- a word, a dot to every bit
+let rows = #[0xE40E45F, 0x11404450, 0x11404450, 0x1140445E, 0x11404450, 0x11404290, 0xE7CE11F]
+let read_ = new_entry()
+fn unseen(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  let bw = fmin(w, px(u, 640.0)); let bh = fclamp(h - px(u, 72.0), px(u, 120.0), px(u, 300.0))
+  let bx = Math.near(x + (w - bw) * 0.5)
+  Gfx.round_rect(u.s, bx, y, bw, bh, px(u, 4.0), u.t.deep, 256); let cx = trunc(bx + bw * 0.5)
+  let cy = trunc(y + bh * 0.5)
+  -- it is quite black in there: of the bits that make a colour none is set
+  Gfx.disc(u.s, float(cx), float(cy), px(u, 40.0), 0, 256)
+  Gfx.ring(u.s, float(cx), float(cy), px(u, 40.0), px(u, 3.0), u.t.weld, 256)
+  -- three parts of a dot make its colour; this goes into the fourth
+  for j in 0..11 { for i in 0..35 {
+    let a = cx - 17 + i; let b = cy - 5 + j
+    if a >= u.s.cx0 && a < u.s.cx1 && b >= u.s.cy0 && b < u.s.cy1 {
+      let on = j >= 2 && j < 9 && i >= 3 && i < 32 && (rows[j - 2] >> (31 - i)) & 1 == 1
+      @st8(u.s.base + 4 * (b * u.s.stride + a), 3, if on then 255 else 0)
+    }
+  } }
+  let ew = fmin(bw, px(u, 340.0))
+  if entry(u, read_, x + (w - ew) * 0.5, y + bh + px(u, 16.0), ew, "the word", "Say it") {
+    if Str.hash(Str.upper(Str.trim(Edit.text(read_)))) == 210684051108 { opens(0) }
+    else { say("That is not what is written there.") }
+  }
+  bh + px(u, 72.0)
+}
+
+-- ------------------------------------------------------------------ 2. what nobody can know
+var under = 0                                      -- what lies under the jar; 0: nothing yet
+var shown = 0
+var lifted = 0.0
+let guess_ = new_entry()
+fn vessel(u: Ui, x: Float, y: Float, s: Float) {
+  -- it stands on the place x y; s: a hundredth part of its height
+  let side = #[
+    25.0, 0.0, 26.0, 4.0, 21.0, 10.0, 28.0, 23.0, 39.0, 46.0, 42.0, 64.0, 35.0, 80.0, 19.0,
+    89.0, 14.0, 94.0, 16.0, 99.0, 21.0, 103.0
+  ]
+  let line = Singer.smooth(side, false); let n = len(line) / 2; let v = Vec.new()
+  for i in 0..n { Vec.push(v, x + line[2 * i] * s); Vec.push(v, y - line[2 * i + 1] * s) }
+  for k in 0..n {
+    let i = n - 1 - k; Vec.push(v, x - line[2 * i] * s); Vec.push(v, y - line[2 * i + 1] * s)
+  }
+  let ps = Vec.to_array(v)
+  for e in [-1.0, 1.0] {
+    let q = #[14.0, 97.0, 33.0, 100.0, 43.0, 86.0, 37.0, 74.0]
+    Gfx.polyline(
+      u.s,
+      Singer.smooth(
+        Arr.init(8, fn(i) if i & 1 == 0 then x + e * q[i] * s else y - q[i] * s), false
+      ),
+      4.6 * s, Bow.glaze, 256
+    )
+  }
+  Gfx.poly(u.s, ps, if u.t.night then Gfx.mix(Bow.clay, 0, 70) else Bow.clay, 256)
+  fn band(a: Float, b: Float) {
+    Ui.clip(u, x - 60.0 * s, y - b * s, 120.0 * s, (b - a) * s, fn()
+      Gfx.poly(u.s, ps, Bow.glaze, 256)
+    )
+  }
+  band(0.0, 11.0); band(20.0, 22.0); band(25.0, 27.0); band(39.0, 41.0); band(66.0, 68.0)
+  band(83.0, 110.0)
+  Bow.meander(u, x - 37.0 * s, y - 62.0 * s, 74.0 * s, 17.0 * s, Bow.glaze)
+}
+fn jar(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  if under == 0 { under = 1 + Math.below(dice(), 999) }
+  if lifted > 0.0 { u.anim = true; if u.kind == 22 { lifted = fmax(0.0, lifted - u.dt * 0.4) } }
+  let s = fclamp((h - px(u, 76.0)) / 172.0, px(u, 0.85), px(u, 2.2))
+  let foot = Math.near(y + s * 168.0); let cx = Math.near(x + w * 0.5)
+  let up = Math.smooth(fmin(1.0, (1.0 - fabs(lifted * 2.0 - 1.0)) * 2.2)) * 58.0 * s
+  Ui.fill(u, cx - 110.0 * s, foot, 220.0 * s, fmax(2.0, 2.5 * s), u.t.ink)
+  -- it does lie there, and is painted over
+  let n = if lifted > 0.0 then shown else under
+  Font.center(u.s, Font.text, 17.0 * s, cx, foot - 3.0 * s, Str.of_int(n), u.t.ink)
+  vessel(u, cx, foot - up, s); let ew = fmin(w, px(u, 340.0))
+  if entry(
+    u, guess_, x + (w - ew) * 0.5, foot + px(u, 20.0), ew, "from 1 to 999", "Lift the jar"
+  ) {
+    match Str.to_int(Str.trim(Edit.text(guess_))) {
+      Some(g) if g >= 1 && g <= 999 => {
+        shown = under; lifted = 1.0; u.anim = true
+        if g == under { opens(1) }
+        else {
+          say(Str.concat(["There lay ", Str.of_int(under), ". Now another number lies there."]))
+          under = 1 + Math.below(dice(), 999)
+        }
+        Edit.set_text(guess_, "")
+      }
+      _ => say("A number from 1 to 999.")
+    }
+  }
+  foot - y + px(u, 74.0)
+}
+
+-- ------------------------------------------------------------------ 3. who was it?
+let suitors = #[
+  "Antinoos", "Eurymachos", "Amphinomos", "Leodes", "Ktesippos", "Agelaos", "Eurynomos",
+  "Peisandros"
+]
+var guilty = -1
+fn cup(u: Ui, x: Float, y: Float, r: Float) { -- from above, full of wine
+  for e in [-1.0, 1.0] {
+    Gfx.ring(u.s, x + e * r * 1.12, y, r * 0.34, r * 0.16, Bow.glaze, 256)
+  }
+  Gfx.disc(u.s, x, y, r, Bow.glaze, 256); Gfx.disc(u.s, x, y, r * 0.84, 0x5E1B28, 256)
+  Gfx.arc(u.s, x, y, r * 0.62, r * 0.07, 3.6, 4.9, 0xB56A74, 200)
+}
+fn spill(u: Ui, x: Float, y: Float, r: Float, wine: Int) {
+  for (a, b, c) in [
+    (0.0, 0.0, 1.5), (1.3, 0.35, 0.95), (-1.1, 0.5, 0.9), (0.5, -1.0, 0.8), (2.6, 0.9, 0.3),
+    (-2.2, -0.7, 0.36), (0.3, 1.9, 0.42), (3.3, -0.4, 0.17)
+  ] {
+    Gfx.disc(u.s, x + a * r, y + b * r, c * r, wine, 256)
+  }
+}
+-- each of them sets down his own cup, and one of them has not been careful
+fn antinoos(u: Ui, x: Float, y: Float, r: Float, a: Float, b: Float) {
+  cup(u, x, y, r); if guilty == 0 { spill(u, a, b, r, 0x8A2438) }
+}
+fn eurymachos(u: Ui, x: Float, y: Float, r: Float, a: Float, b: Float) {
+  cup(u, x, y, r); if guilty == 1 { spill(u, a, b, r, 0x8A2438) }
+}
+fn amphinomos(u: Ui, x: Float, y: Float, r: Float, a: Float, b: Float) {
+  cup(u, x, y, r); if guilty == 2 { spill(u, a, b, r, 0x8A2438) }
+}
+fn leodes(u: Ui, x: Float, y: Float, r: Float, a: Float, b: Float) {
+  cup(u, x, y, r); if guilty == 3 { spill(u, a, b, r, 0x8A2438) }
+}
+fn ktesippos(u: Ui, x: Float, y: Float, r: Float, a: Float, b: Float) {
+  cup(u, x, y, r); if guilty == 4 { spill(u, a, b, r, 0x8A2438) }
+}
+fn agelaos(u: Ui, x: Float, y: Float, r: Float, a: Float, b: Float) {
+  cup(u, x, y, r); if guilty == 5 { spill(u, a, b, r, 0x8A2438) }
+}
+fn eurynomos(u: Ui, x: Float, y: Float, r: Float, a: Float, b: Float) {
+  cup(u, x, y, r); if guilty == 6 { spill(u, a, b, r, 0x8A2438) }
+}
+fn peisandros(u: Ui, x: Float, y: Float, r: Float, a: Float, b: Float) {
+  cup(u, x, y, r); if guilty == 7 { spill(u, a, b, r, 0x8A2438) }
+}
+let guests =
+  #[antinoos, eurymachos, amphinomos, leodes, ktesippos, agelaos, eurynomos, peisandros]
+fn accuse(i: Int) {
+  if i == guilty { opens(2); return () }
+  say(Str.concat([
+    suitors[i],
+    " calls all the gods to witness that it was not him. And while everybody is shouting, somebody has knocked over another cup."
+  ]))
+  guilty = mod(guilty + 1 + Math.below(dice(), 7), 8)
+}
+fn stain(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  if guilty < 0 { guilty = Math.below(dice(), 8) }
+  let cw = fmin(w, px(u, 720.0)); let ch = fclamp(h - px(u, 70.0), px(u, 150.0), px(u, 330.0))
+  let cx = Math.near(x + (w - cw) * 0.5); let cy = Math.near(y + px(u, 32.0))
+  let r = fmin(cw * 0.042, px(u, 24.0)); let white = if u.t.night then 0xCFC8B8 else 0xFCF9F1
+  let edge = Gfx.mix(white, 0x8A7A60, 60)
+  Ui.fill(u, cx, cy, cw, ch, white); let step = px(u, 6.0)
+  for i in 0..trunc(cw / step) {
+    Ui.fill(u, cx + step * float(i), cy - px(u, 4.0), px(u, 1.4), px(u, 4.0), edge)
+    Ui.fill(u, cx + step * float(i), cy + ch, px(u, 1.4), px(u, 4.0), edge)
+  }
+  for k in [10.0, 14.0] {
+    Ui.fill(u, cx, cy + px(u, k), cw, px(u, 1.5), 0x5B6FA0)
+    Ui.fill(u, cx, cy + ch - px(u, k + 1.5), cw, px(u, 1.5), 0x5B6FA0)
+  }
+  for i in 0..8 {
+    let a = cx + cw * (float(i % 4) + 0.5) / 4.0; let top = i < 4; let f = guests[i]
+    f(u, a, if top then cy + r * 2.1 else cy + ch - r * 2.1, r, cx + cw * 0.47, cy + ch * 0.5)
+    let size = if cw < px(u, 480.0) then 13.0 else 16.0
+    let nw = Ui.measure(u, Font.text, size, suitors[i])
+    if Ui.link(
+      u, Font.text, size, a - nw * 0.5, if top then cy - px(u, 14.0) else cy + ch + px(u, 26.0),
+      suitors[i], u.t.ink
+    ) { accuse(i) }
+  }
+  ch + px(u, 74.0)
+}
+
+-- ------------------------------------------------------------------ 4. with one's own hand
+-- how many guests there are. No program writes this word
+let number: Array<Int> = { let a = Arr.make(1, 0); Boot.kept("Axes.number", @typeof(a), a) }
+fn by_hand(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  let place = Mem.addr(number) + 8; let v = number[0] & 255; if v == 108 { opens(3) }
+  let s = Math.near(fmin((w - px(u, 56.0)) / 8.0, px(u, 64.0))); let gap = px(u, 8.0)
+  let all_ = s * 8.0 + gap * 7.0; let bx = Math.near(x + (w - all_) * 0.5)
+  var cy = y + px(u, 10.0)
+  for (n, k) in [
+    ("from Dulichion", 52), ("from Same", 24), ("from Zakynthos", 20),
+    ("from Ithaca itself", 12)
+  ] {
+    Ui.label(u, Font.text, 17.0, bx, cy + px(u, 17.0), n, u.t.soft)
+    Font.right(
+      u.s, Font.text, 17.0 * u.k, bx + px(u, 200.0), cy + px(u, 17.0), Str.of_int(k), u.t.ink
+    )
+    cy = cy + px(u, 26.0)
+  }
+  Ui.hline(u, bx, cy + px(u, 4.0), px(u, 200.0), u.t.soft); cy = cy + px(u, 24.0)
+  for i in 0..8 {
+    let bit = 7 - i; let on = (v >> bit) & 1 == 1; let ax = bx + (s + gap) * float(i)
+    let o = Ui.over(u, ax, cy, s, s)
+    Gfx.round_rect(u.s, ax, cy, s, s, px(u, 4.0), if on then u.t.weld else u.t.deep, 256)
+    if o { Ui.rounded_frame(u, ax, cy, s, s, px(u, 4.0), u.t.ink) }
+    Font.center(
+      u.s, Font.text, s * 0.42, ax + s * 0.5, cy + s * 0.64, if on then "1" else "0",
+      if on then 0xFFFFFF else u.t.soft
+    )
+    Font.center(
+      u.s, Font.text, 13.0 * u.k, ax + s * 0.5, cy + s + px(u, 18.0), Str.of_int(1 << bit),
+      u.t.faint
+    )
+    u.name = Str.concat(
+      ["the bit for ", Str.of_int(1 << bit), if on then ", it is set" else ", it is not set"]
+    )
+    if Ui.click(u, 8830 + i, ax, cy, s, s) { Out.vane(place, bit) }
+  }
+  Font.center(
+    u.s, Font.light, 34.0 * u.k, x + w * 0.5, cy + s + px(u, 66.0), Str.of_int(v),
+    if v == 108 then u.t.verdigris else u.t.ink
+  )
+  cy + s + px(u, 84.0) - y
+}
+
+-- ------------------------------------------------------------------ 5. the one at the door
+var knocks = 0
+var answer = ""
+fn threshold(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  let fh = fclamp(h - px(u, 100.0), px(u, 150.0), px(u, 330.0)); let s = fh / 166.0
+  let clay = if u.t.night then Gfx.mix(Bow.clay, 0, 70) else Bow.clay
+  let fw = fmin(w, 330.0 * s); let fx = Math.near(x + (w - fw) * 0.5)
+  let p = Bow.Pot { u: u, ox: fx + fw * 0.44, gy: y + 156.0 * s, s: s }; let k = Bow.glaze
+  let isopen = open_[4] != 0
+  Ui.clip(u, fx, y, fw, fh, fn() {
+    Ui.fill(u, fx, y, fw, fh, clay); Ui.fill(u, fx, y + 156.0 * s, fw, 3.0 * s, k)
+    -- the door, shut or open
+    for a in [6.0, 86.0] { Bow.poly(p, #[a, 0.0, a, 138.0, a + 8.0, 138.0, a + 8.0, 0.0], k) }
+    Bow.poly(p, #[-2.0, 138.0, 102.0, 138.0, 102.0, 148.0, -2.0, 148.0], k)
+    if isopen {
+      Bow.poly(p, #[14.0, 0.0, 14.0, 137.0, 24.0, 130.0, 24.0, 5.0], Bow.wine)
+      Bow.poly(p, #[86.0, 0.0, 86.0, 137.0, 76.0, 130.0, 76.0, 5.0], Bow.wine)
+    }
+    else {
+      Bow.poly(p, #[14.0, 0.0, 14.0, 137.0, 49.4, 137.0, 49.4, 0.0], Bow.wine)
+      Bow.poly(p, #[50.6, 0.0, 50.6, 137.0, 86.0, 137.0, 86.0, 0.0], Bow.wine)
+      for a in [20.0, 45.0, 57.0, 80.0] {
+        for b in [20.0, 48.0, 90.0, 118.0] {
+          Gfx.disc(u.s, p.ox + a * s, p.gy - b * s, 1.7 * s, clay, 256)
+        }
+      }
+    }
+    -- Iros: in the middle of the threshold, or beside it
+    let o = if isopen then -62.0 else 0.0
+    fn at(ps: Array<Float>) -> Array<Float> =
+      Arr.init(len(ps), fn(i) if i & 1 == 0 then ps[i] + o else ps[i])
+    Bow.limb(p, 34.0 + o, 14.0, 17.0, 66.0 + o, 45.0, 11.0, k)
+    Bow.limb(p, 66.0 + o, 45.0, 10.0, 70.0 + o, 5.0, 6.0, k)
+    Bow.soft(p, at(#[66.0, 6.0, 74.0, 7.0, 84.0, 3.0, 84.0, 0.0, 66.0, 0.0]), k)
+    Bow.soft(
+      p,
+      at(#[
+        22.0, 2.0, 20.0, 26.0, 24.0, 52.0, 32.0, 72.0, 46.0, 76.0, 56.0, 66.0, 62.0, 42.0, 62.0,
+        18.0, 52.0, 3.0
+      ]),
+      k
+    )
+    Bow.poly(
+      p,
+      at(#[
+        20.0, 0.0, 19.0, 34.0, 34.0, 40.0, 56.0, 30.0, 70.0, 40.0, 66.0, 22.0, 58.0, 10.0, 50.0,
+        14.0, 44.0, 2.0, 36.0, 9.0, 28.0, 0.0
+      ]),
+      Bow.wine
+    )
+    Bow.limb(p, 42.0 + o, 72.0, 9.0, 47.0 + o, 82.0, 8.0, k)
+    Bow.soft(
+      p,
+      at(#[
+        36.0, 84.0, 36.0, 95.0, 43.0, 101.0, 52.0, 100.0, 57.0, 94.0, 57.5, 90.5, 61.5, 87.0,
+        58.0, 85.5, 58.5, 81.0, 53.0, 78.0, 44.0, 79.0
+      ]),
+      k
+    )
+    for i in 0..5 {
+      let a = 37.0 + 3.6 * float(i) + o
+      Bow.cut(p, #[a, 97.0 + float(i % 2), a - 2.0, 104.0 + float((i * 3) % 4)], 1.3, k)
+    }
+    Bow.poly(
+      p,
+      at(#[45.0, 84.0, 57.0, 83.0, 60.0, 78.0, 57.0, 69.0, 53.0, 73.0, 50.0, 67.0, 47.0, 75.0]),
+      k
+    )
+    Bow.cut(p, at(#[51.0, 91.6, 53.4, 92.6, 55.6, 91.6, 53.4, 90.6, 51.0, 91.6]), 0.8, clay)
+    Bow.cut(p, at(#[44.0, 88.0, 46.0, 85.0, 51.0, 83.6, 57.0, 84.0]), 0.8, clay)
+    -- a hand held up, and a stick
+    let e = if isopen then 0.0 else 1.0
+    Bow.limb(p, 46.0 + o, 66.0, 9.0, 68.0 + o, 62.0 + 6.0 * e, 6.0, k)
+    Bow.limb(p, 68.0 + o, 62.0 + 6.0 * e, 6.0, 80.0 + o, 62.0 + 28.0 * e, 4.4, k)
+    Bow.cut(p, at(#[14.0, 0.0, 26.0, 84.0]), 2.2, k)
+    Font.draw(
+      u.s, Font.text, 12.0 * s, p.ox + (if isopen then -74.0 else -44.0) * s, p.gy - 118.0 * s,
+      "ΙΡΟΣ", k
+    )
+    ()
+  })
+  let label = if isopen then "Go in" else "Knock"
+  if !isopen {
+    let bw = Ui.button_width(u, label)
+    if Ui.button(u, x + (w - bw) * 0.5, y + fh + px(u, 14.0), label, true) {
+      if Iros.lets_in("a stranger") { opens(4) }
+      else {
+        answer = Iros.says(knocks); knocks += 1; Out.tell(answer); Sound.quiet = 0.0
+        for f in [98.0, 110.0] { Sound.pluck(f, 0.7, 0.5, 0.14, false) }
+      }
+    }
+    if answer != "" {
+      Font.center(
+        u.s, Font.italic, 17.0 * fmin(u.k, w / Ui.measure(u, Font.italic, 17.0, answer)),
+        x + w * 0.5, y + fh + px(u, 70.0), Str.concat(["“", answer, "”"]), u.t.ink
+      )
+    }
+  }
+  fh + px(u, 86.0)
+}
+
+-- ------------------------------------------------------------------ 6. is it he?
+let claim =
+  "theorem it_is_he (Being : Type) (Odysseus stranger : Being)\n    (strings eats god : Being → Prop)\n    (bow : ∀ x, strings x → x = Odysseus ∨ god x)\n    (bread : ∀ x, god x → ¬eats x)\n    (h : strings stranger) (k : eats stranger) :\n    stranger = Odysseus := by"
+type Proof = {
+  ed: Edit.Edit, mut seen: Int, mut wait: Float, mut steps: List<Tactic.Snap>, mut kind: Int,
+  mut note: String
+}
+let proof = {
+  let e = Edit.new("sorry"); e.warp = true; e.gutter = false; e.size = 14.0
+  Proof { ed: e, seen: -1, wait: 0.0, steps: [], kind: 3, note: "" }
+}
+fn examine(p: Proof) { -- what does the kernel say?
+  let mark = Kernel.log; if Vec.size(Warp.shelf) > 0 { Warp.read_all(Vec.top(Warp.shelf)) }
+  match Warp.pieces(Str.concat(
+    [claim, "\n", Str.join(List.map(Str.lines(Edit.text(p.ed)), fn(l) "  " ++ l), "\n")]
+  )) {
+    [c, ..rest] => {
+      let d = Warp.one(c, ""); let n = List.head(d.notes); p.steps = d.steps; p.kind = n.kind
+      p.note = n.text
+      if p.kind == 1 {
+        match Kernel.find("it_is_he") {
+          Some(k) if List.any(k.leans, fn(a) a != "propext" && a != "funext") => {
+            p.kind = 3; p.note = "It leans on something that has not been proved."
+          }
+          _ => ()
+        }
+      }
+      ignore(rest)
+    }
+    [] => ()
+  }
+  Warp.forget(mark)
+}
+fn reason(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  let p = proof; let e = p.ed; let cw = fmin(w, px(u, 860.0))
+  let cx = Math.near(x + (w - cw) * 0.5)
+  var cy = Desk.text(u, cx, y, cw, 14.0, claim, true) + px(u, 6.0)
+  let eh = fmax(px(u, 96.0), Edit.height(u, e) + px(u, 4.0)); if u.focus == 0 { u.focus = e.id }
+  Ui.fill(u, cx, cy, cw, eh, u.t.panel)
+  Ui.fill(u, cx, cy, px(u, 3.0), eh, if p.kind == 1 then u.t.verdigris else u.t.madder)
+  Edit.view(u, e, cx + px(u, 3.0), cy, cw - px(u, 3.0), eh); cy = cy + eh + px(u, 8.0)
+  if e.version != p.seen { p.seen = e.version; p.wait = 0.3 }
+  if p.wait > 0.0 {
+    u.anim = true
+    if u.kind == 22 {
+      p.wait = p.wait - u.dt; if p.wait <= 0.0 { examine(p); if p.kind == 1 { opens(5) } }
+    }
+  }
+  if p.kind == 1 {
+    cy = Desk.title(
+      u, cx, cy, "✓ It is he. The kernel has nothing to say against it.", u.t.verdigris
+    )
+  }
+  else if p.kind == 2 {
+    cy = Desk.title(u, cx, cy, "Not accepted", u.t.madder)
+    cy = Desk.text(u, cx, cy, cw, 13.0, p.note, true) + px(u, 8.0)
+  }
+  -- what is left to prove where the caret stands
+  if p.kind != 1 {
+    var at_ = len(claim) + 1
+    for i in 0..e.cur.ln { at_ += len(Edit.line(e, i)) + 3 }
+    at_ += 2 + e.cur.col; var best = None
+    for s in p.steps {
+      if s.s0 <= at_ {
+        best = match best {
+          Some(b) if (b: Tactic.Snap).s0 > s.s0 || (b.s0 == s.s0 && b.s1 <= s.s1) => best
+          _ => Some(s)
+        }
+      }
+    }
+    match best {
+      Some(s) => {
+        let gs =
+          if at_ >= s.s1 && s.s1 > s.s0 && !Str.contains(Edit.line(e, e.cur.ln), "sorry") then
+            s.now
+          else s.was
+        List.eachi(gs, fn(i, g) {
+          if i < 3 {
+            cy = Desk.title(u, cx, cy, "To prove", u.t.murex)
+            cy = Desk.text(u, cx, cy, cw, 13.0, Tactic.say(g), true) + px(u, 8.0)
+          }
+        })
+      }
+      None => ()
+    }
+  }
+  cy - y
+}
+
+-- ------------------------------------------------------------------ 7. through all the rings
+let wide = 9
+let high = 7
+let mirrors = 5
+let nailed = [(7, 2, 6), (1, 5, 3), (1, 2, 7)]
+let rings = [
+  (2, 0), (3, 0), (6, 0), (1, 1), (7, 1), (2, 2), (3, 2), (5, 2), (7, 3), (8, 3), (7, 4), (3, 5)
+]
+-- put: the mirrors that somebody has placed
+type Way = { b: Board, put: Array<Int>, mut sent: Bool }
+fn new_way() -> Way {
+  let q = Way { b: Light.board(wide, high), put: Arr.make(wide * high, 0), sent: false }
+  lay_out(q); q
+}
+fn lay_out(q: Way) { -- as it is before light has come
+  let b = q.b; for i in 0..wide * high { b.m[i] = q.put[i]; b.turned[i] = 0.0 }
+  for (i, j, m) in nailed { b.m[j * wide + i] = m }
+  b.x = 0; b.y = 2; b.d = 1; b.lit = true; b.ticks = 0; b.frac = 0.0; b.run = 0
+  Vec.clear(b.trail); q.sent = false
+}
+let way = new_way()
+fn passed(b: Board, i: Int, j: Int) -> Bool {
+  for k in 0..Vec.size(b.trail) {
+    let (a, c) = Vec.get(b.trail, k); if a == i && c == j { return true }
+  }
+  false
+}
+fn through(q: Way) -> (Int, Bool) =
+  (List.len(List.filter(rings, fn(r) passed(q.b, fst(r), snd(r)))), q.b.x == wide && q.b.y == 4)
+fn placed(q: Way) -> Int { var n = 0; for m in q.put { if m != 0 { n += 1 } }; n }
+fn board_(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  let q = way; let b = q.b
+  let s = Math.near(fclamp(
+    fmin((w - px(u, 60.0)) / float(wide), (h - px(u, 70.0)) / float(high)), px(u, 24.0),
+    px(u, 64.0)
+  ))
+  let bw = s * float(wide); let bh = s * float(high); let bx = Math.near(x + (w - bw) * 0.5)
+  let by = y + px(u, 6.0); let was = b.run; Light.live(u, b, 13.0)
+  if was > 0 && b.run == 0 && q.sent {
+    let (n, right) = through(q)
+    if n == List.len(rings) && right { opens(6) }
+    else {
+      say(Str.concat([
+        if right then "It came out at the right place, but "
+        else "It came out at the wrong place, and ",
+        if n == 0 then "it has not passed a single ring."
+        else Str.concat(["it has passed only ", Str.of_int(n), " of the twelve rings."])
+      ]))
+    }
+  }
+  Light.draw(u, b, bx, by, s); let gold = if u.t.night then 0xFFD98A else 0xC98A2E
+  for (i, j) in rings {
+    Gfx.ring(
+      u.s, Light.at_x(bx, s, i), Light.at_x(by, s, j), s * 0.33, fmax(1.5, s * 0.06),
+      if passed(b, i, j) then gold else u.t.faint, 256
+    )
+  }
+  -- where it comes in, and where it shall go out
+  for (ax, j, c) in [(bx - s * 0.52, 2, gold), (bx + bw + s * 0.12, 4, u.t.ink)] {
+    let ay = Light.at_x(by, s, j)
+    Gfx.poly(u.s, #[ax, ay - s * 0.2, ax + s * 0.36, ay, ax, ay + s * 0.2], c, 256)
+  }
+  if Ui.over(u, bx, by, bw, bh) {
+    let i = clamp(trunc((u.mx - bx) / s), 0, wide - 1)
+    let j = clamp(trunc((u.my - by) / s), 0, high - 1); let at_ = j * wide + i
+    let free = !List.any(nailed, fn(v) {
+      let (a, c, _) = v; a == i && c == j
+    }) && !List.any(rings, fn(r) fst(r) == i && snd(r) == j)
+    if free {
+      u.cursor = 1
+      if q.put[at_] == 0 && placed(q) < mirrors {
+        Light.cell(u, bx + s * float(i), by + s * float(j), s, 1, 0.0, 60)
+      }
+      if u.pressed && !u.used {
+        u.used = true; hall.said = ""
+        if q.put[at_] == 0 && placed(q) >= mirrors {
+          say("There are only five mirrors. Take one away first.")
+        }
+        else { q.put[at_] = (q.put[at_] + 1) % 3 }
+        lay_out(q); u.again = true
+      }
+    }
+  }
+  let cy = by + bh + px(u, 14.0); let label = if b.run > 0 then "Stop" else "Send the light"
+  if Ui.button(u, bx, cy, label, b.run == 0) {
+    if b.run > 0 { lay_out(q) }
+    else { lay_out(q); hall.said = ""; q.sent = true; b.run = 1; u.anim = true }
+  }
+  var cx = bx + Ui.button_width(u, label) + px(u, 8.0)
+  if placed(q) > 0 {
+    if Ui.button(u, cx, cy, "Take all away", false) {
+      Arr.fill(q.put, 0); lay_out(q); hall.said = ""
+    }
+    cx = cx + Ui.button_width(u, "Take all away") + px(u, 8.0)
+  }
+  let left = mirrors - placed(q)
+  let t = Str.concat([
+    if left == 0 then "no" else Str.of_int(left),
+    if left == 1 then " mirror left" else " mirrors left"
+  ])
+  if cx + Ui.measure(u, Font.text, 14.5, t) < x + w {
+    Ui.label(u, Font.text, 14.5, cx + px(u, 4.0), cy + px(u, 19.0), t, u.t.soft); ()
+  }
+  bh + px(u, 56.0)
+}
+
+-- ------------------------------------------------------------------ 8. what hangs on the wall
+let ends = 12
+let lifts = #[0b0011, 0b0110, 0b1100, 0b1001]      -- which shafts every treadle lifts
+fn digits(s: String) -> Array<Int> = Arr.init(ends, fn(i) s[i] - '1')
+let want_thr = digits("123412143214")
+let want_tre = digits("123432123432")
+let thr = Arr.make(ends, 0)
+let tre = Arr.make(ends, 0)
+fn on_top(a: Array<Int>, b: Array<Int>, i: Int, j: Int) -> Bool = (lifts[b[j]] >> a[i]) & 1 == 1
+fn alike() -> Bool {
+  for i in 0..ends {
+    for j in 0..ends {
+      if on_top(thr, tre, i, j) != on_top(want_thr, want_tre, i, j) { return false }
+    }
+  }
+  true
+}
+fn weaving(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  let slim = w < px(u, 560.0); let n = float(ends)
+  let s = floor(if slim then fmin((w - px(u, 12.0)) / (n + 4.6), px(u, 22.0)) else fclamp(
+    fmin((w - px(u, 90.0)) / (2.0 * n + 5.0), (h - px(u, 40.0)) / (n + 5.0)), px(u, 13.0),
+    px(u, 27.0)
+  ))
+  let fs = float(s); let warp = 0xEFE6D2; let weft = 0x2E4A7D
+  fn cloth(cx: Float, cy: Float, z: Int, a: Array<Int>, b: Array<Int>) {
+    for j in 0..ends {
+      for i in 0..ends {
+        let t = on_top(a, b, i, j)
+        Web.cell(u, trunc(cx) + i * z, trunc(cy) + j * z, z, if t then warp else weft, t)
+      }
+    }
+  }
+  let z = if slim then max(6, s / 2) else s
+  let all_ = if slim then fs * (n + 4.6) else fs * (2.0 * n + 5.0) + px(u, 50.0)
+  let x0 = Math.near(x + (w - all_) * 0.5)
+  let top = y + px(u, 22.0); let y1 = if slim then top + float(z) * n + px(u, 16.0) else y
+  let y2 = y1 + fs * 4.0 + px(u, 6.0)
+  Ui.label(
+    u, Font.italic, 14.0, x0, if slim then y + px(u, 14.0) else y2 - px(u, 9.0), "on the wall",
+    u.t.faint
+  )
+  cloth(x0, if slim then top else y2, z, want_thr, want_tre)
+  let dx = if slim then x0 else x0 + fs * n + px(u, 50.0); let rx = dx + fs * n + px(u, 6.0)
+  let grid = u.t.line
+  fn box(a: Float, b: Float, on: Bool, c: Int) {
+    Ui.fill(u, a, b, fs - 1.0, fs - 1.0, if on then c else grid)
+  }
+  for i in 0..ends {
+    for k in 0..4 { box(dx + fs * float(i), y1 + fs * float(3 - k), thr[i] == k, u.t.ink) }
+  }
+  for t in 0..4 {
+    for k in 0..4 {
+      box(rx + fs * float(t), y1 + fs * float(3 - k), (lifts[t] >> k) & 1 == 1, u.t.madder)
+    }
+  }
+  for j in 0..ends {
+    for t in 0..4 { box(rx + fs * float(t), y2 + fs * float(j), tre[j] == t, u.t.ink) }
+  }
+  cloth(dx, y2, s, thr, tre); let held = u.pressed && !u.used || (u.down && u.active == 8850)
+  if Ui.over(u, dx, y1, fs * n, fs * 4.0) {
+    u.cursor = 4
+    if held {
+      if u.pressed { u.active = 8850; u.used = true }
+      thr[clamp(trunc((u.mx - dx) / fs), 0, ends - 1)] = 3
+        - clamp(trunc((u.my - y1) / fs), 0, 3)
+      u.again = true
+    }
+  }
+  if Ui.over(u, rx, y2, fs * 4.0, fs * n) {
+    u.cursor = 4
+    if held {
+      if u.pressed { u.active = 8850; u.used = true }
+      tre[clamp(trunc((u.my - y2) / fs), 0, ends - 1)] = clamp(trunc((u.mx - rx) / fs), 0, 3)
+      u.again = true
+    }
+  }
+  if alike() { opens(7) }
+  y2 + fs * n + px(u, 8.0) - y
+}
+
+-- ------------------------------------------------------------------ 9. a false line
+type Verse_ = { from: String, line: String, false_: String, says: String, told: String }
+let verses = #[
+  Verse_ {
+    from: "8.580",
+    line: "ἀνθρώποισ’, ἵνα ᾖσι καὶ ἐσσομένοισιν ἀοιδή.",
+    false_: "ἀνθρώποισ’, ὅπως ᾖσι καὶ ἐσσομένοισιν ἀοιδή.",
+    says: "for mankind, so that there might be a song for those who come after.",
+    told: "ἵνα, so that: two short syllables. Somebody wrote ὅπως, and that ends on a long one."
+  },
+  Verse_ {
+    from: "5.219",
+    line: "ἀλλὰ καὶ ὧς ἐθέλω καὶ ἐέλδομαι ἤματα πάντα",
+    false_: "ἀλλὰ καὶ ὧς βούλομαι καὶ ἐέλδομαι ἤματα πάντα",
+    says: "But even so I want it, and long for it, day after day.",
+    told: "ἐθέλω, I want. Somebody wrote βούλομαι, as everybody said later."
+  },
+  Verse_ {
+    from: "9.34",
+    line: "ὣς οὐδὲν γλύκιον ἧς πατρίδος οὐδὲ τοκήων",
+    false_: "ὣς οὐδὲν ἥδιον ἧς πατρίδος οὐδὲ τοκήων",
+    says: "So nothing is sweeter than one’s own country, and one’s parents.",
+    told: "γλύκιον, sweeter. Somebody wrote ἥδιον, which is no less sweet, but limps."
+  },
+  Verse_ {
+    from: "11.488",
+    line: "μὴ δή μοι θάνατόν γε παραύδα, φαίδιμ’ Ὀδυσσεῦ.",
+    false_: "μὴ δή μοι θάνατόν γ’ ἐπαίνει, φαίδιμ’ Ὀδυσσεῦ.",
+    says: "Do not talk death fair to me, shining Odysseus.",
+    told: "παραύδα, talk it fair. Somebody wrote ἐπαίνει, praise it."
+  },
+  Verse_ {
+    from: "12.184",
+    line: "δεῦρ’ ἄγ’ ἰών, πολύαιν’ Ὀδυσεῦ, μέγα κῦδος Ἀχαιῶν,",
+    false_: "δεῦρ’ ἄγ’ ἰών, πολύαιν’ Ὀδυσεῦ, μέγα κλέος Ἀχαιῶν,",
+    says: "Come here, famous Odysseus, great glory of the Achaeans.",
+    told: "κῦδος, glory, and long at its beginning. Somebody wrote κλέος, fame, and that is short."
+  },
+  Verse_ {
+    from: "17.327",
+    line: "αὐτίκ’ ἰδόντ’ Ὀδυσῆα ἐεικοστῷ ἐνιαυτῷ.",
+    false_: "αὐτίκ’ ἰδόντ’ Ὀδυσῆα ἐεικοστῷ ἔτει.",
+    says: "as soon as he had seen Odysseus, in the twentieth year.",
+    told: "ἐνιαυτῷ, in the year. Somebody wrote ἔτει, which is too short by a foot."
+  },
+  Verse_ {
+    from: "19.163",
+    line: "οὐ γὰρ ἀπὸ δρυός ἐσσι παλαιφάτου οὐδ’ ἀπὸ πέτρης.",
+    false_: "οὐ γὰρ ἀπὸ δρυός ἐσσι παλαιτάτης οὐδ’ ἀπὸ πέτρης.",
+    says: "For you do not come from an oak of old tales, nor from a rock.",
+    told: "παλαιφάτου, of which there are old tales. Somebody wrote παλαιτάτης, very old."
+  }
+]
+var forged = -1
+fn hear(s: String) {
+  let a = Singer.hall; Singer.stop(a); Edit.set_text(a.ed, s); a.piece = Singer.yours; a.at = 0
+  Shell.go("world:Singer"); Singer.begin(a)
+}
+fn seven(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  if forged < 0 { forged = Math.below(dice(), len(verses)) }
+  let cw = fmin(w, px(u, 720.0)); let cx = Math.near(x + (w - cw) * 0.5); var cy = y
+  let isopen = open_[8] != 0; let slim = cw < px(u, 480.0)
+  -- where there is little room, what can be pressed gets a line of its own
+  let ly = px(u, if slim then 61.0 else 42.0)
+  for i in 0..len(verses) {
+    let v = verses[i]; let g = if i == forged then v.false_ else v.line; let start = cy
+    fn fit(f: Font.Face, size: Float, s: String, room: Float) -> Float = size
+      * fmin(1.0, room / fmax(1.0, Ui.measure(u, f, size, s)))
+    if isopen && i == forged {
+      Ui.fill(u, cx - px(u, 10.0), cy, px(u, 3.0), px(u, 54.0), u.t.madder)
+    }
+    Ui.label(
+      u, Font.text, fit(Font.text, 20.0, g, cw), cx, cy + px(u, 20.0), g,
+      if isopen && i == forged then u.t.madder else u.t.ink
+    )
+    let room = if slim then cw else cw - px(u, 150.0)
+    Ui.label(
+      u, Font.italic, fit(Font.italic, 14.5, v.says, room), cx, cy + px(u, 42.0), v.says,
+      u.t.soft
+    )
+    if Ui.link(
+      u, Font.text, 13.5, if slim then cx else cx + cw - px(u, 136.0), cy + ly, "hear it",
+      u.t.indigo
+    ) { hear(g); return cy - y }
+    if !isopen {
+      if Ui.link(
+        u, Font.text, 13.5, if slim then cx + px(u, 64.0) else cx + cw - px(u, 72.0), cy + ly,
+        "it is this one",
+        u.t.madder
+      ) {
+        if i == forged { opens(8); say(v.told) }
+        else {
+          say(Str.concat([
+            "No. This one runs as it should: ", Verse.picture(Verse.read(v.line)),
+            ". But now he has done it to another."
+          ]))
+          forged = mod(forged + 1 + Math.below(dice(), len(verses) - 1), len(verses))
+        }
+      }
+    }
+    cy = start + px(u, if slim then 84.0 else 62.0)
+  }
+  cy - y
+}
+
+-- ------------------------------------------------------------------ 10. what stands still
+var hour = 20.5
+var passing = false
+fn pole(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  if passing {
+    u.anim = true
+    if u.kind == 22 {
+      hour = hour + u.dt * 0.55; if hour >= 28.0 { hour = 28.0; passing = false }
+    }
+  }
+  let sh = fclamp(h - px(u, 46.0), px(u, 170.0), px(u, 620.0)); let lon = 20.72
+  let lat = 38.37 * Heaven.deg
+  let e = Sky.Eye {
+    ..Sky.eye, jd: Heaven.day_number(-1177, 4, 16.0) + hour / 24.0 - lon / 360.0, az: 0.0,
+    alt: 36.0 * Heaven.deg, fov: 84.0, lat: lat, lon: lon * Heaven.deg, place: 0, lines: false,
+    names: false
+  }
+  let s = Heaven.look(e.jd, e.lat, e.lon, 0.0); let isopen = open_[9] != 0
+  Ui.clip(u, x, y, w, sh, fn() {
+    let l = Sky.draw(u, e, s, x, y, w, sh); Sky.winds(u, l, x, y, w, sh)
+    let north = Heaven.v3(0.0, 0.0, 1.0)
+    if isopen {
+      let (a, b, _) = Sky.project(l, north)
+      Gfx.ring(u.s, a, b, px(u, 9.0), px(u, 1.6), 0xE5B34F, 256)
+      Ui.label(u, Font.italic, 14.0, a + px(u, 15.0), b + px(u, 5.0), "here", 0xE5B34F); ()
+    }
+    if Ui.over(u, x, y, w, sh) {
+      u.cursor = 4
+      if u.pressed && !u.used {
+        u.used = true; let a = (u.mx - l.cx) / l.r; let b = (l.cy - u.my) / l.r
+        let rho = fmax(1.0e-6, Math.hypot(a, b)); let th = 2.0 * Math.atan(rho * 0.5)
+        let v = Sky.comb(
+          Math.cos(th), l.fo, Math.sin(th) * a / rho, l.ri, Math.sin(th) * b / rho, l.up
+        )
+        let off = Heaven.angle(v, north) / Heaven.deg
+        if off < 2.6 { opens(9) }
+        else {
+          say(Str.concat([
+            "What stands there does not stand still. In a day and a night it goes round in a circle ",
+            Str.of_int(round(2.0 * off)), " degrees wide."
+          ]))
+        }
+      }
+    }
+  })
+  let cy = y + sh + px(u, 10.0); let label = if passing then "Hold" else "Let the night pass"
+  if Ui.button(u, x, cy, label, !passing && !isopen) {
+    passing = !passing; if passing && hour >= 27.9 { hour = 20.5 }
+  }
+  let sx = x + Ui.button_width(u, "Let the night pass") + px(u, 22.0); let cw = px(u, 52.0)
+  let v = Ui.slider(
+    u, 8860, sx, cy + px(u, 4.0), fmax(px(u, 60.0), x + w - sx - cw - px(u, 12.0)), hour, 20.5,
+    28.0
+  )
+  if v != hour { hour = v; passing = false }
+  Font.right(
+    u.s, Font.text, 14.5 * u.k, x + w, cy + px(u, 19.0), Sky.clock(Math.frac(hour / 24.0)),
+    u.t.soft
+  )
+  sh + px(u, 46.0)
+}
+
+-- ------------------------------------------------------------------ 11. from below
+-- the mark left by whoever pressed the bar last, and all marks that were left on this level
+var pressed = 0
+var marks: List<Int> = []
+fn press_bar() {
+  pressed = 1 + mod(
+    Shell.frame_no * 1000003
+      + mod(Shell.u.now, 100000007) * 31 + List.len(marks) * 7 + Mem.peek(0x80),
+    1 << 40
+  )
+  marks = [pressed, ..marks]
+  Sound.quiet = 0.0; Sound.pluck(73.4, 0.8, 0.5, 0.3, false)
+  -- in other words the second time, so that one sees that it has been noticed
+  say(
+    if List.len(marks) % 2 == 1 then "It does not move."
+    else "It does not move this time either."
+  )
+}
+-- has somebody pressed it in the dream? Its word is looked up in there. Nobody in the dream can
+-- know what for
+fn from_below() -> Bool = match Dream.bed.d {
+  Some(d) => {
+    let v = Dream.get(d, (Boot.global("Axes", "pressed")).gaddr)
+    v != 0 && !List.contains(marks, v)
+  }
+  None => false
+}
+fn barred(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  if from_below() { opens(10) }
+  let fh = fclamp(h - px(u, 30.0), px(u, 170.0), px(u, 420.0)); let s = fh / 200.0
+  let cx = x + w * 0.5; let foot = y + fh; let isopen = open_[10] != 0
+  let wood = if u.t.night then 0x6B4A2C else 0x9A6B3E; let dark = Gfx.mix(wood, 0x1A0E06, 120)
+  fn box(a: Float, b: Float, c: Float, d: Float, col: Int) {
+    Ui.fill(u, cx + a * s, foot - d * s, (c - a) * s, (d - b) * s, col)
+  }
+  box(
+    -92.0, 0.0, 92.0, 190.0, if isopen then (if u.t.night then 0x2A3350 else 0xF6E3B4) else dark
+  )
+  if isopen {
+    for i in 0..5 {
+      let k = 0.8 - 0.16 * float(i)
+      Gfx.poly(
+        u.s,
+        #[
+          cx - 80.0 * s * k, foot, cx - 56.0 * s * k, foot - 176.0 * s * k, cx + 56.0 * s * k,
+          foot - 176.0 * s * k, cx + 80.0 * s * k, foot
+        ],
+        0xFFF3CF, 40
+      )
+    }
+  }
+  else {
+    for e in 0..2 {
+      for i in 0..4 {
+        let a = -80.0 + 80.0 * float(e) + 20.0 * float(i)
+        box(a + 0.8, 0.0, a + 19.2, 178.0, wood)
+        for b in [18.0, 160.0] {
+          Gfx.disc(u.s, cx + (a + 10.0) * s, foot - b * s, 1.8 * s, 0x2B2018, 256)
+        }
+      }
+    }
+  }
+  box(-96.0, 0.0, -80.0, 190.0, u.t.ink); box(80.0, 0.0, 96.0, 190.0, u.t.ink)
+  box(-102.0, 180.0, 102.0, 194.0, u.t.ink)
+  -- the bar in its hooks; when it is open it leans beside the door
+  let o = Ui.over(u, cx - 100.0 * s, foot - 104.0 * s, 200.0 * s, 24.0 * s) && !isopen
+  let bar = if o then Gfx.mix(0xB98A4E, 0xFFFFFF, 40) else 0xB98A4E
+  if isopen {
+    Gfx.line(u.s, cx + 118.0 * s, foot, cx + 100.0 * s, foot - 184.0 * s, 15.0 * s, bar, 256)
+  }
+  else {
+    box(-98.0, 84.0, 98.0, 100.0, bar); box(-98.0, 84.0, 98.0, 86.5, Gfx.mix(0xB98A4E, 0, 90))
+    for a in [-88.0, 80.0] { box(a, 78.0, a + 8.0, 104.0, 0x2B2018) }
+    u.name = "the bar"
+    if Ui.click(u, 8870, cx - 100.0 * s, foot - 104.0 * s, 200.0 * s, 24.0 * s) { press_bar() }
+  }
+  Ui.fill(u, cx - 150.0 * s, foot, 300.0 * s, fmax(1.0, s), u.t.soft); fh + px(u, 16.0)
+}
+
+-- ----------------------------------------------------------------- 12. a text that says itself
+let self_ = {
+  let e = Edit.new("let s = \"a program\"\n\"This is \" ++ s"); e.gutter = false; e.size = 14.0
+  e
+}
+var self_out = ""
+var self_bad = false
+var self_seen = -1
+fn is_text() -> Bool = match Dict.get(Boot.world.mods, "Cell") { -- was the last answer a text?
+  Some(m) => match Dict.get(m.vals, "main") {
+    Some(g) => match Ast.resolve(g.gsch.sty) {
+      Ast.TFun(_, r) => (match Ast.resolve(r) {
+        Ast.TCon(d, _) => d.tname == "String", Ast.TTup([]) => true, _ => false
+      })
+      _ => false
+    }
+    None => false
+  }
+  None => false
+}
+fn try_(s: String) {
+  let (ok, out) = Repl.run(s); self_out = out; self_bad = !ok; self_seen = self_.version
+  if !ok { say("It fails.") }
+  else if Str.trim(s) == "" {
+    say("Nothing says nothing. That is true, but it does not count.")
+  }
+  else if out == s {
+    if !is_text() {
+      say(
+        "It says itself. But what comes out is not a text. Numbers and lists always say themselves; that is no art."
+      )
+    }
+    else {
+      opens(11)
+      if Str.contains(s, "msrc") {
+        say("It has looked itself up with the compiler. In here that is possible, too.")
+      }
+    }
+  }
+  else {
+    var i = 0; while i < len(s) && i < len(out) && s[i] == out[i] { i += 1 }
+    say(Str.concat(
+      ["They are not the same. They part at letter ", Str.of_int(Code.columns(s, i) + 1), "."]
+    ))
+  }
+}
+fn itself(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Float {
+  let e = self_; let eh = fmax(px(u, 110.0), Edit.height(u, e) + px(u, 4.0))
+  if u.focus == 0 { u.focus = e.id }
+  if u.focus == e.id
+    && u.kind == 17 && !u.used && u.key == Ui.kEnter
+    && u.mods & Ui.mCtrl != 0 { u.used = true; try_(Edit.text(e)) }
+  Ui.fill(u, x, y, w, eh, u.t.panel); Ui.fill(u, x, y, px(u, 3.0), eh, u.t.madder)
+  Edit.view(u, e, x + px(u, 3.0), y, w - px(u, 3.0), eh); var cy = y + eh + px(u, 10.0)
+  if Ui.button(u, x, cy, "What does it say?", true) { try_(Edit.text(e)) }
+  cy = cy + px(u, 44.0)
+  if self_seen >= 0 {
+    cy =
+      Desk.title(u, x, cy, if self_seen == e.version then "It says" else "It said", u.t.faint)
+    cy = Desk.text(u, x, cy, w, 13.5, self_out, false)
+  }
+  cy - y
+}
+
+-- ------------------------------------------------------------------ what is said about them
+-- done: what is said when it is open; go: a place that helps
+type Axe = {
+  title: String, words: String, hints: List<String>, done: String, go: Option<(String, String)>,
+  stage: fn(Ui, Float, Float, Float, Float) -> Float
+}
+let axes = #[
+  Axe {
+    title: "What cannot be seen", stage: unseen, go: None,
+    words: "In this ring a word is written. You cannot see it, for it has no colour. Look closer, and say what it is.",
+    hints: [
+      "Hold Ctrl and turn the wheel over the middle of the ring (or use two fingers), until every dot is as large as a coin and shows its bits. Esc brings you back.",
+      "A dot has four rows of bits. Red, green and blue make its colour. The fourth row is not used. But somebody has written something into it.",
+      "It is a tree. A bed was once built round it."
+    ],
+    done: "The fourth part of a dot never shows. It is there all the same, on every page."
+  },
+  Axe {
+    title: "What nobody can know", stage: jar, go: None,
+    words: "Under this jar lies a number from 1 to 999. You have one guess. Then the jar is lifted, and another number comes under it.",
+    hints: [
+      "Nobody can know it beforehand. But afterwards everybody does.",
+      "Guess anything, and see what it was. Then move the pointer to the lower edge of the window and pull the thread of time back, to before you guessed. What lies under the jar there is the number that you know."
+    ],
+    done: "You remember something that has not happened. Nobody in here can do that."
+  },
+  Axe {
+    title: "Who was it?", stage: stain, go: None,
+    words: "Eight of the suitors sit round a white cloth, and one of them has spilt his wine. Each swears that it was another. Press the name of the one who did it. But do not guess. There is somebody who knows.",
+    hints: [
+      "Every dot knows who painted it. Hold Alt and press the stain. (Or choose: ask why, at the lower edge of the window.)",
+      "What you see then is the way on which the colour came. Go along it, to where it was called for: there stands Axes, and a name."
+    ],
+    done: "Where nothing is forgotten, nobody can say that he was somewhere else."
+  },
+  Axe {
+    title: "With your own hand", stage: by_hand, go: None,
+    words: "How many are they? His son has counted them for him (Odyssey 16.247). Write down how many that is. No program in here will do it for you: you have to turn the vanes yourself.",
+    hints: [
+      "Press one of the eight bits. The lens takes you to the vane in which it is kept. Press the vane, and it turns. The others lie beside it: turn the wheel back a little, and you see them. Esc brings you home.",
+      "They are 108, and that is 64 + 32 + 8 + 4."
+    ],
+    done: "If somebody asks this word why it is 108, the answer is: you."
+  },
+  Axe {
+    title: "The one at the door", stage: threshold, go: Some(("Go to him", "src:Iros#lets_in")),
+    words: "Iros sits on the threshold of a house that is not his, and lets nobody in (Odyssey 18.1). There is no use in talking to him. He is a program.",
+    hints: [
+      "Go to him. There you can read how he thinks.",
+      "What somebody thinks can be changed in here. Let lets_in be true, or make “a stranger” one of his friends. Then weave it in, come back, and knock."
+    ],
+    done: "He has changed his mind. To be exact, it was you who changed it."
+  },
+  Axe {
+    title: "Is it he?", stage: reason, go: Some(("How one proves things", "warp")),
+    words: "Penelope thinks like this. Whoever strings the bow is Odysseus, or a god. But gods do not eat bread. The stranger has strung it, and he has eaten. Think it to the end for her, and put it in the place of sorry.",
+    hints: [
+      "The bow leaves two possibilities. Take them one by one:\ncases bow stranger h with\n| inl e => sorry\n| inr g => sorry",
+      "In the first case it is just what e says: exact e. In the second two things cannot both be true: exact absurd k (bread stranger g)."
+    ],
+    done: "So it is proved. She will ask him for a sign all the same."
+  },
+  Axe {
+    title: "Through all the rings", stage: board_, go: Some(("The law", "law")),
+    words: "Light comes in on the left. It shall go out on the right, and pass all twelve rings on its way. You have five mirrors. The three vanes are nailed down, but they swing when light has passed.",
+    hints: [
+      "Press a cell to put a mirror there, once more to turn it, once more to take it away. In a ring nothing may stand.",
+      "The light has to run along the upper edge, and come down again on both sides of it. So there are mirrors in the second and in the eighth cell of the first row.",
+      "The other three stand in the eighth cell of the sixth row, and in the last cells of the third and the fifth."
+    ],
+    done: "The same light has passed the same vanes again and again, and each time they knew that it had been there. This universe can do nothing else, and needs nothing else."
+  },
+  Axe {
+    title: "What hangs on the wall", stage: weaving, go: Some(("The great web", "world:Web")),
+    words: "Weave this cloth once more. Every warp thread runs through one of four shafts. At every pick one of four treadles is pressed; which shafts it lifts, the red square says. Choose shafts above and treadles on the right, and see what becomes of them.",
+    hints: [
+      "Threads that look alike all the way down run through the same shaft. Rows that look alike are woven with the same treadle.",
+      "Begin with the first row and the first treadle. It lifts the two lower shafts: light threads run through these, dark ones through the others. The second treadle, for the second row, tells the rest."
+    ],
+    done: "Twenty-four small numbers, and out of them a hundred and forty-four times over or under. There is nothing more to weaving."
+  },
+  Axe {
+    title: "A false line", stage: seven, go: None,
+    words: "Seven lines of Homer. But in one of them somebody has changed a word, because he would have said it like that himself. The sense is the same. Which one is it?",
+    hints: [
+      "The sense is the same, but the line no longer goes into six feet. The singer notices that. Have him sing them.",
+      "Or let a program do it. Any cell in the chapter on Weft understands this:\nVerse.scan((Verse.read(\"...\")).ns)"
+    ],
+    done: "Nearly three thousand years ago somebody counted, and one can still hear it."
+  },
+  Axe {
+    title: "What stands still", stage: pole, go: None,
+    words: "He steers by night and keeps his eyes on the stars (Odyssey 5.270). All of them go round, and only one place stands still. Today there is a star. In his time it was empty. Let the night pass, and show him where it is.",
+    hints: [
+      "Pull the night to and fro. The stars near that place move least.",
+      "It is in the north, a good third of the way up: as many degrees above the horizon as Ithaca lies above the equator."
+    ],
+    done: "The axis of the earth sways like that of a top, once round in 26,000 years. When he sailed, it pointed at nothing at all."
+  },
+  Axe {
+    title: "From below", stage: barred, go: Some(("Fall asleep", "world:Dream")),
+    words: "This bar can only be lifted from below. Whoever presses it here has pressed in vain. But whoever presses it in a dream lifts it for the one who dreams him.",
+    hints: [
+      "Fall asleep, and in the dream go to where you are now: Worlds, and then the twelve axes. Press the bar there. Nothing will happen, there.",
+      "Then take your hands out of the dream and come back here. The dream need not be over. It must only not be gone."
+    ],
+    done: "Somebody you have dreamt has done that for you. He thinks it was in vain."
+  },
+  Axe {
+    title: "A text that says itself", stage: itself,
+    go: Some(("How one writes programs", "weft")),
+    words: "Write a program whose answer is a text, and let this text be the program itself, letter for letter.",
+    hints: [
+      "It cannot simply contain itself, or it would never end. But it can contain a text with a gap, and put this text into its own gap.",
+      "Str.of_char(34) is a quotation mark. Str.sub(s, 0, 8) are the first eight letters of s, and Str.from(s, 8) is all that follows.",
+      "let s = \"let s = ; let q = Str.of_char(34); Str.concat([Str.sub(s, 0, 8), q, s, q, Str.from(s, 8)])\"; and then once more what stands in the quotation marks, from “let q” on."
+    ],
+    done: "What can speak about everything can speak about itself. That is why a compiler can compile itself; and it is how one knows that not everything true can be proved."
+  }
+]
+
+-- ------------------------------------------------------------------ the shot
+fn shoot() {
+  let h = hall; h.phase = 1; h.t = 0.0; h.tail = -18.0; h.rung = 0; h.bird = -1.0; h.said = ""
+}
+fn first_shut() -> Int { for i in 0..many { if open_[i] == 0 { return i } }; -1 }
+fn pass_time(u: Ui, ax: fn(Int) -> Float, out: Float) {
+  let h = hall
+  if Sound.quiet < 2.0 { u.anim = true; if u.kind == 22 { Sound.flow(u.dt) } }
+  if h.bird >= 0.0 { u.anim = true }
+  if h.phase == 1 || h.phase == 2 || h.phase == 3 { u.anim = true }
+  if u.kind != 22 { return () }
+  if h.bird >= 0.0 { h.bird = h.bird + u.dt * 0.2; if h.bird > 1.3 { h.bird = -1.0 } }
+  match h.phase {
+    1 => {
+      h.t = h.t + u.dt * 0.85
+      if h.t >= 1.0 {
+        h.phase = 2; h.bird = 0.0; Sound.quiet = 0.0; Sound.pluck(293.66, 0.5, 0.3, 1.6, false)
+        Sound.pluck(587.33, 0.25, 0.35, 0.9, false)
+      }
+    }
+    2 => {
+      h.tail = h.tail + u.dt * 620.0; let k = first_shut(); let tip = h.tail + 84.0
+      while h.rung < many && h.rung != k && tip > ax(h.rung) {
+        Sound.quiet = 0.0
+        Sound.pluck(
+          Sound.note(220.0, Web.mode, h.rung), 0.34, 0.3 + 0.05 * float(h.rung), 0.9, false
+        )
+        h.rung = h.rung + 1
+      }
+      if k >= 0 && tip > ax(k) {
+        h.tail = ax(k) - 81.0; h.phase = 3; h.t = 0.0; Sound.quiet = 0.0
+        Sound.pluck(98.0, 0.9, 0.7, 0.25, false); Sound.pluck(110.0, 0.5, 0.7, 0.12, false)
+        if h.at != k { stand(k) }
+        say(Str.concat(["The arrow has stuck in the ", List.nth(Bow.nth_, k), " axe."]))
+      }
+      if k < 0 && h.tail > out {
+        h.phase = 4; Sound.quiet = 0.0; Sound.pluck(146.83, 0.6, 0.6, 1.8, false)
+        Sound.pluck(880.0, 0.3, 0.8, 1.4, false); Out.flag("through twelve axes")
+        say("And of all the axes he did not miss one.")
+      }
+    }
+    3 => { h.t = h.t + u.dt; if h.t > 2.4 { h.phase = 0; h.tail = -18.0 } }
+    _ => ()
+  }
+}
+fn stand(i: Int) {
+  hall.at = i; hall.hints = 0; hall.said = ""; hall.st.pos = 0.0; hall.st.goal = 0.0
+  Shell.u.focus = 0
+}
+fn frieze(u: Ui, x: Float, y: Float, w: Float, h: Float) {
+  let q = hall; let (gy, s) = Bow.ground(u, x, y, w, h)
+  let p = Bow.Pot { u: u, ox: x + 128.0 * s, gy: gy, s: s }
+  let c = if u.t.night then Gfx.mix(Bow.clay, 0, 70) else Bow.clay
+  let end_ = (x + w - p.ox) / s; let door = end_ - 54.0; let a0 = fmin(118.0, end_ * 0.21)
+  let gap = (door - 44.0 - a0) / float(many - 1)
+  fn ax(i: Int) -> Float = a0 + gap * float(i)
+  pass_time(u, ax, door + 40.0); Bow.door_(p, door); let top = gy - 143.0 * s
+  for i in 0..many {
+    let a = ax(i); let on = i == q.at; let isopen = open_[i] != 0
+    let bx = p.ox + (a - gap * 0.5) * s; let o = Ui.over(u, bx, top, gap * s, gy - top)
+    if on || o { Ui.fill_a(u, bx, top, gap * s, gy - top, 0xFFE9B8, if on then 90 else 45) }
+    Bow.axe_(p, a, Bow.glaze, c); let v = Vec.new()
+    for k in 0..24 {
+      let t = Math.tau * float(k) / 24.0; Vec.push(v, a + 3.6 * Math.cos(t))
+      Vec.push(v, 100.0 + 8.6 * Math.sin(t))
+    }
+    Bow.poly(p, Vec.to_array(v), if isopen then 0xFFE7A8 else Bow.glaze)
+    Bow.ring_(p, a, 100.0, Bow.glaze, true)
+    let size = fmin(15.0 * s, gap * s * 0.7)
+    Font.center(
+      u.s, if on then Font.bold else Font.text, size, p.ox + a * s, gy - 119.0 * s, letters[i],
+      if on then Bow.wine else Bow.glaze
+    )
+    u.name = Str.concat([
+      "axe ", Str.of_int(i + 1), ": ", (axes[i]).title, if isopen then ", open" else ", closed"
+    ])
+    if Ui.click(u, 8880 + i, bx, top, gap * s, gy - top) { stand(i) }
+  }
+  let gone = q.phase >= 2; let z = if q.phase == 1 then Math.smooth(q.t) else 0.0
+  Bow.archer(p, z, gone)
+  let tail = if gone then q.tail else -18.0 - 52.0 * z
+  let rise = fclamp((tail + 18.0) / 70.0, 0.0, 1.0)
+  let shake = if q.phase == 3 then 0.05 * Math.sin(q.t * 60.0) * Math.exp(-q.t * 5.0) else 0.0
+  if q.phase < 4 {
+    let dy = -shake * 76.0
+    Bow.dart(
+      p, tail, 92.0 + 8.0 * rise + dy, (if rise < 1.0 then 0.03 else 0.0) + shake, Bow.glaze
+    )
+  }
+  for i in 0..many { Bow.ring_(p, ax(i), 100.0, Bow.glaze, false) }
+  if q.bird >= 0.0 && q.bird < 1.25 {
+    let b = q.bird
+    Bow.swallow(
+      p, -40.0 + (end_ + 140.0) * b,
+      146.0 - 16.0 * Math.sin(b * 3.1) + 4.0 * Math.sin(b * 11.0),
+      Math.cos(b * 60.0) * 0.8 + 0.2, -0.12 * Math.cos(b * 3.1)
+    )
+  }
+}
+
+-- ------------------------------------------------------------------ the place
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let room = Desk.share(u, x0, y0, w0, h0, 268.0); let x = room.x; let w = room.w
+  let h = room.h; let m = px(u, if Desk.narrow(u, w0) then 8.0 else 16.0)
+  let fw = Math.near(w - 2.0 * m)
+  Ui.fill(u, x, y0, w, h, u.t.paper); let fh = Math.near(fmin(h * 0.3, fw * 0.2))
+  let fy = y0 + Math.near(m * 0.75)
+  Ui.clip(u, x + m, fy, fw, fh, fn() frieze(u, x + m, fy, fw, fh))
+  let top = fy + fh + px(u, 6.0); let sh = y0 + h - top; let f = (axes[hall.at]).stage
+  -- what is there to be pressed stays clear of the lower edge, where the thread of time may
+  -- show
+  let low = px(u, if Desk.narrow(u, w0) then 26.0 else 80.0)
+  Ui.scrolled(u, hall.st, 8802, x, top, w, sh, fn(t)
+    f(u, x + m, t + px(u, 14.0), fw, sh - low) + px(u, 26.0)
+  )
+  panel(u, room.ax, room.ay, room.aw, room.ah)
+}
+fn panel(u: Ui, x: Float, y: Float, sw: Float, h: Float) {
+  Ui.fill(u, x, y, sw, h, u.t.panel); Ui.vline(u, x + sw - 1.0, y, h, u.t.line)
+  let pad = px(u, 16.0); let w = sw - 2.0 * pad; let l = x + pad; let q = hall
+  Ui.scrolled(u, q.sc, 8801, x, y, sw, h, fn(top) {
+    var cy = top + px(u, 14.0); let a = axes[q.at]; let isopen = open_[q.at] != 0
+    let whole = all_open()
+    fn words(s: String, size: Float, c: Int, after: Float) {
+      cy = Desk.prose(u, Font.text, size, l, cy, w, s, c) + px(u, after)
+    }
+    if q.phase == 4 {
+      if Ui.button(u, l, cy, "Go on", true) {
+        q.phase = 0; q.tail = -18.0; q.said = ""; u.t = Ui.dark; Shell.go("world:Night")
+      }
+    }
+    else if Ui.button(u, l, cy, "Let it fly", whole) { if q.phase == 0 { shoot() } }
+    cy = cy + px(u, 42.0)
+    if first_shut() == 0 && q.at == 0 && q.said == "" {
+      cy = Desk.prose(
+        u, Font.italic, 14.5, l, cy, w,
+        "“Whoever strings the bow most easily, and shoots through all twelve axes, with him I will go.” So says Penelope (Odyssey 21.75). But the axes are closed, each in another way.",
+        u.t.soft
+      ) + px(u, 12.0)
+    }
+    if whole && q.phase != 4 { words("All of them are open.", 15.0, u.t.verdigris, 10.0) }
+    Ui.label(u, Font.text, 19.0, l, cy + px(u, 18.0), a.title, u.t.ink); cy = cy + px(u, 27.0)
+    words(a.words, 14.5, u.t.soft, 8.0)
+    if q.said != "" {
+      words(q.said, 14.5, if isopen || q.phase == 4 then u.t.verdigris else u.t.madder, 8.0)
+    }
+    if isopen { words("It is open. " ++ a.done, 14.5, u.t.verdigris, 8.0) }
+    match a.go {
+      Some((t, to)) if !isopen => {
+        if Ui.link(u, Font.text, 14.5, l, cy + px(u, 14.0), t, u.t.indigo) { Shell.go(to) }
+        cy = cy + px(u, 26.0)
+      }
+      _ => ()
+    }
+    if !isopen {
+      List.eachi(a.hints, fn(k, s) {
+        if k < q.hints {
+          for t in Str.lines(s) {
+            cy = Desk.prose(
+              u,
+              if Str.starts(t, "|") || Str.starts(t, "cases") || Str.starts(t, "Verse.") then
+                Font.mono
+              else Font.italic,
+              if Str.starts(t, "|") || Str.starts(t, "cases") || Str.starts(t, "Verse.") then
+                11.5
+              else 14.0,
+              l, cy, w, t, u.t.murex
+            )
+          }
+          cy = cy + px(u, 8.0)
+        }
+      })
+      if q.hints < List.len(a.hints) {
+        if Ui.link(
+          u, Font.text, 14.5, l, cy + px(u, 14.0),
+          if q.hints == 0 then "Give me a hint" else "One more hint", u.t.indigo
+        ) { q.hints = q.hints + 1; u.again = true }
+        cy = cy + px(u, 26.0)
+      }
+    }
+    cy = cy + px(u, 6.0); Ui.hline(u, l, cy, w, u.t.line); cy = cy + px(u, 8.0)
+    for i in 0..many {
+      let on = i == q.at
+      Ui.label(
+        u, Font.text, 14.0, l, cy + px(u, 14.0), letters[i],
+        if open_[i] != 0 then u.t.verdigris else u.t.faint
+      )
+      if Ui.link(
+        u, if on then Font.bold else Font.text, 14.5, l + px(u, 22.0), cy + px(u, 14.0),
+        (axes[i]).title, if on then u.t.ink else u.t.soft
+      ) { stand(i); u.again = true }
+      if open_[i] != 0 {
+        Font.right(
+          u.s, Font.text, 14.0 * u.k, x + sw - pad, cy + px(u, 14.0), "✓", u.t.verdigris
+        )
+      }
+      cy = cy + px(u, 21.5)
+    }
+    cy - top + px(u, 20.0)
+  })
+}
+let started = {
+  Shell.register("Axes", fn() Shell.Place { title: "Twelve axes", view: view }); true
+}
+-- "world:Axes#3": somebody wants to stand before the third
+let lands = {
+  let before = Shell.landing
+  Shell.landing = fn(p, l) {
+    if p == "world:Axes" { stand(clamp(or_else(Str.to_int(l), 1), 1, many) - 1) }
+    else { before(p, l) }
+  }
+  true
+}
+
+test "every axe can be opened" {
+  let q = new_way()
+  for (i, j, m) in [(1, 0, 1), (7, 0, 2), (7, 5, 1), (8, 2, 2), (8, 4, 2)] {
+    q.put[j * wide + i] = m
+  }
+  lay_out(q)
+  while Light.forth(q.b) { () }
+  let (n, right) = through(q); assert(n == 12 && right, "the light has passed ${n} rings")
+  let p = Proof {
+    ..proof,
+    ed: Edit.new(
+      "cases bow stranger h with\n| inl e => exact e\n| inr g => exact absurd k (bread stranger g)"
+    ),
+    steps: [], kind: 0, note: ""
+  }
+  examine(p); assert(p.kind == 1, p.note); Edit.set_text(p.ed, "sorry"); examine(p)
+  assert(p.kind == 3, "a sorry has been accepted"); Edit.set_text(p.ed, "exact h"); examine(p)
+  assert(p.kind == 2, "a wrong proof has been accepted")
+  for v in verses {
+    fn cost(s: String) -> Float =
+      match Verse.scan((Verse.read(s)).ns) { Some((_, c)) => c, None => 99.0 }
+    assert(cost(v.line) < 2.5, "this line limps: " ++ v.line)
+    assert(cost(v.false_) > 3.4, "nobody notices this one: " ++ v.false_)
+  }
+  let t = "; let q = Str.of_char(34); Str.concat([Str.sub(s, 0, 8), q, s, q, Str.from(s, 8)])"
+  let s = Str.concat(["let s = ", Str.of_char(34), "let s = ", t, Str.of_char(34), t])
+  let (ok, out) = Repl.run(s); assert(ok && out == s && is_text(), out)
+  assert(
+    !alike() && !Iros.lets_in("a stranger") && !from_below(),
+    "something is open from the beginning"
+  )
+}

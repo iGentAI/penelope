@@ -1,0 +1,351 @@
+-- Finding things: in the book, among all definitions and theorems, among the worlds, and in the
+-- very lines of the programs. Nothing has been prepared for this; it asks those who know: the
+-- compiler, the kernel, the pages.
+import Ui (Ui, px)
+
+-- kind: 0 a place, 1 a paragraph of the book, 2 a definition in Weft, 3 a statement in Warp;
+-- low: title and body in small letters
+type Thing = {
+  kind: Int, title: String, note: String, target: String, body: String, low: String
+}
+type Desk_ = {
+  ed: Edit.Edit, mut seen: Int, mut wait: Float, mut q: String, mut things: Array<Thing>,
+  mut stamp: Int, mut hits: List<(Int, List<Thing>, Int)>, mut lines: List<Thing>,
+  mut more: Int, mut sel: Int, sc: Ui.Scroll
+}
+let desk = {
+  let e = Edit.new(""); e.gutter = false; e.size = 19.0
+  Desk_ {
+    ed: e, seen: 0, wait: 0.0, q: "", things: #[], stamp: -1, hits: [], lines: [], more: 0,
+    sel: 0, sc: Ui.new_scroll()
+  }
+}
+let kinds = #["Places", "In the book", "Definitions in Weft", "In the library of Warp"]
+fn odd(n: String) -> Bool = n == "Cell" || n == "Asked"
+
+fn gather() -> Array<Thing> {
+  let v = Vec.new()
+  fn add(kind, title, note, target, body) {
+    Vec.push(v, Thing {
+      kind: kind, title: title, note: note, target: target, body: body,
+      low: Str.lower(Str.concat([title, "\n", body]))
+    })
+  }
+  for d in Doors.doors { add(0, d.title, "", d.target, d.words) }
+  for n in Dict.keys(Shell.texts) { if n != "contents" {
+    var title = n; var head = ""; var par = []; var code = false
+    fn done() {
+      if !List.is_empty(par) {
+        let t =
+          Doc.plain(Doc.inline(Str.join(List.rev(par), " "), 14.0, Font.text, 0, Vec.new()))
+        add(
+          1, if head == "" then title else Str.concat([title, ": ", head]), "",
+          if head == "" then n else Str.concat([n, "#", Doc.slug(head)]), t
+        )
+        par = []
+      }
+    }
+    for l in Str.lines(unwrap(Dict.get(Shell.texts, n), n)) {
+      if Str.starts(l, "```") { done(); code = !code } else if code { () }
+      else if Str.trim(l) == "" { done() }
+      else if Str.starts(l, "# ") { title = Str.trim(Str.from(l, 2)) }
+      else if Str.starts(l, "#") { done(); head = Str.trim(Str.replace(l, "#", "")) }
+      else if Str.starts(l, "!") {
+        let i = Str.index(l, '|', 0)
+        if i > 0 { done(); par = [Str.trim(Str.from(l, i + 1))]; done() }
+      }
+      else if Str.starts(l, "|") {
+        if !Str.contains(l, "|--") {
+          done(); par = [Str.trim(Str.replace(l, "|", " "))]; done()
+        }
+      }
+      else { par = [Str.trim(l), ..par] }
+    }
+    done()
+  } }
+  for (mn, m) in pairs(Boot.world.mods) { if !odd(mn) {
+    add(2, mn, "a module", "src:" ++ mn, m.mdoc)
+    for (n, g) in pairs(m.vals) {
+      add(
+        2, Str.concat([mn, ".", n]), Ast.show_ty(g.gsch.sty), Str.concat(["src:", mn, "#", n]),
+        g.gdoc
+      )
+    }
+  } }
+  for (n, c) in pairs(Kernel.known) {
+    if !Core.same(c, Kernel.gone) && c.src != "" {
+      match c.ck {
+        Core.KCon(_, _) => ()
+        Core.KRec(_) => ()
+        k => add(
+          3, n,
+          Str.concat([
+            match k {
+              Core.KThm => "theorem"
+              Core.KAxiom => "axiom"
+              Core.KInd(_) => "a kind of things"
+              _ => "definition"
+            },
+            ", ", c.src
+          ]),
+          Str.concat(["warp:", c.src, "#", n]),
+          if c.doc == "" then Pretty.show([], c.cty)
+          else Str.concat([c.doc, "  —  ", Pretty.show([], c.cty)])
+        )
+      }
+    }
+  }
+  Vec.to_array(v)
+}
+fn pairs(d: Dict.Dict<a>) -> List<(String, a)> =
+  List.map(List.range(0, d.n), fn(i) (d.keys[i], d.vals[i]))
+
+-- how well a thing answers: every word must occur; a name counts for more than what is said
+-- about it
+fn score(t: Thing, ws: List<String>) -> Int {
+  var s = 0; let tl = len(t.title)
+  for w in ws {
+    var i = Str.find(t.low, w, 0); if i < 0 { return 0 }; var best = 0
+    while i >= 0 {
+      let start = i == 0 || !Lexer.is_ident(t.low[i - 1]); let e = i + len(w)
+      let stop = e >= len(t.low) || !Lexer.is_ident(t.low[e])
+      let v = if i < tl then (if start && stop then 90 else if start then 60 else 35)
+        else if start && stop then 14
+        else if start then 9
+        else 4
+      best = max(best, v); i = if best >= 90 then -1 else Str.find(t.low, w, i + 1)
+    }
+    s += best
+  }
+  max(1, s * 4 - min(40, tl))
+}
+fn seek(d: Desk_) {
+  let q = Str.trim(Edit.text(d.ed)); d.q = q; d.sel = 0; d.hits = []; d.lines = []; d.more = 0
+  d.sc.goal = 0.0; d.sc.pos = 0.0; let ws = Str.words(Str.lower(q))
+  if List.is_empty(ws) { return () }
+  let st = Boot.world.nfun * 1000 + Kernel.made + Dict.size(Shell.texts)
+  if st != d.stamp { d.stamp = st; d.things = gather() }
+  for k in [3, 2, 1, 0] {
+    var hits = []; var n = 0
+    for t in d.things {
+      if t.kind == k { let s = score(t, ws); if s > 0 { hits = [(s, t), ..hits]; n += 1 } }
+    }
+    if n > 0 {
+      let best = List.sort(List.rev(hits), fn(a, b) fst(a) >= fst(b))
+      d.hits = [(k, List.map(List.take(best, if k == 0 then 8 else 7), snd), n), ..d.hits]
+    }
+  }
+  if len(q) >= 3 {
+    for (mn, m) in pairs(Boot.world.mods) {
+      if !odd(mn) && mn != "Stars" {
+        let s = m.msrc; let c = q[0]; let last = len(s) - len(q); var i = 0
+        while i <= last { if s[i] == c && Str.starts_at(s, q, i) {
+          d.more = d.more + 1
+          if d.more <= 14 {
+            var a = i
+            while a > 0 && s[a - 1] != '\n' { a -= 1 }
+            let b = Str.index(s, '\n', i)
+            let l = Str.sub(s, a, (if b < 0 then len(s) else b) - a)
+            let (ln, _) = Ast.line_col(s, i); let from = max(0, i - a - 50)
+            d.lines = [
+              Thing {
+                kind: 4, title: Str.concat([mn, ", line ", Str.of_int(ln)]), note: "",
+                target: Str.concat(["src:", mn, "#", Str.of_int(ln)]),
+                body: Str.trim(cut_(l, from, 150)), low: ""
+              },
+              ..d.lines
+            ]
+          }
+          let e = Str.index(s, '\n', i); i = if e < 0 then last else e
+        }; i += 1 }
+      }
+    }
+  }
+  d.lines = List.rev(d.lines)
+}
+-- never through the middle of a letter
+fn cut_(s: String, from: Int, n: Int) -> String {
+  var a = min(from, len(s))
+  while a < len(s) && s[a] & 0xC0 == 0x80 { a += 1 }
+  var b = min(len(s), a + n)
+  while b < len(s) && s[b] & 0xC0 == 0x80 { b += 1 }
+  Str.sub(s, a, b - a)
+}
+-- the part of a text in which the first word occurs
+fn around(s: String, low: String, ws: List<String>, n: Int) -> String {
+  if len(s) <= n { return s }
+  let off = len(low) - len(s); var i = -1
+  for w in ws { if i < 0 { let k = Str.find(low, w, off); if k >= 0 { i = k - off } } }
+  var a = max(0, i - n / 3)
+  while a > 0 && s[a - 1] != ' ' { a -= 1 }
+  let t = cut_(s, a, n)
+  Str.concat([if a > 0 then "… " else "", t, if a + n < len(s) then " …" else ""])
+}
+-- words in lines, with those that were looked for marked; returns the y below
+fn marked(
+  u: Ui, f: Font.Face, size: Float, x: Float, y0: Float, w: Float, s: String, ws: List<String>,
+  c: Int, most: Int
+) -> Float {
+  let lh = Math.near(size * u.k * 1.42); let sp = size * u.k * 0.26; var y = y0; var cx = x
+  var n = 1
+  for wd in Str.words(s) {
+    let ww = Ui.measure(u, f, size, wd)
+    if cx > x && cx + ww > x + w { if n >= most { return y + lh }; cx = x; y = y + lh; n += 1 }
+    let l = Str.lower(wd)
+    if List.any(ws, fn(q) Str.contains(l, q)) {
+      Ui.fill(u, cx - px(u, 1.0), y + lh * 0.12, ww + px(u, 2.0), lh * 0.86, u.t.sel)
+    }
+    Ui.label(u, f, size, cx, y + lh * 0.74, wd, c); cx = cx + ww + sp
+  }
+  y + lh
+}
+let ideas =
+  ["eclipse", "heap sort", "reversible", "Cuccaro", "swallow", "ithaca", "undo", "kerning"]
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h: Float) {
+  let d = desk; let w = fmin(px(u, 760.0), w0 - px(u, 48.0))
+  let x = Math.near(x0 + (w0 - w) * 0.5); let top = y0 + px(u, 24.0); let fh = px(u, 48.0)
+  if u.focus == 0 { u.focus = d.ed.id }
+  let all_ = List.append(List.flat_map(d.hits, fn(g) { let (_, ts, _) = g; ts }), d.lines)
+  let n = List.len(all_)
+  if u.kind == 17 && !u.used && u.focus == d.ed.id {
+    if u.key == Ui.kDown { d.sel = min(n - 1, d.sel + 1); u.used = true }
+    else if u.key == Ui.kUp { d.sel = max(0, d.sel - 1); u.used = true }
+    else if u.key == Ui.kEnter {
+      u.used = true
+      if d.wait > 0.0 { d.wait = 0.0; seek(d); u.again = true }
+      else if n > 0 { Shell.go((List.nth(all_, d.sel)).target); return () }
+    }
+  }
+  Ui.fill(u, x, top, w, fh, u.t.panel); Ui.fill(u, x, top, px(u, 3.0), fh, u.t.madder)
+  Edit.view(u, d.ed, x + px(u, 6.0), top + px(u, 0.0), w - px(u, 12.0), fh)
+  if len(Edit.text(d.ed)) == 0 {
+    Ui.label(
+      u, Font.italic, 18.0, x + px(u, 28.0), top + px(u, 30.0), "a word, or several", u.t.faint
+    )
+    ()
+  }
+  if d.ed.version != d.seen { d.seen = d.ed.version; d.wait = 0.12 }
+  if d.wait > 0.0 {
+    u.anim = true
+    if u.kind == 22 { d.wait = d.wait - u.dt; if d.wait <= 0.0 { seek(d); u.again = true } }
+  }
+  let ws = Str.words(Str.lower(d.q)); let ry = top + fh + px(u, 10.0)
+  Ui.scrolled(u, d.sc, 6601, x0, ry, w0, y0 + h - ry, fn(t0) {
+    var y = t0 + px(u, 8.0); var i = 0
+    if List.is_empty(ws) {
+      y = Desk.prose(
+        u, Font.text, 16.0, x, y, w,
+        Str.concat([
+          "Everything in here can be looked for: the chapters of the book, every definition in every program, every statement that has been proved, and the lines of the programs themselves. Enter leads to the first thing found. From everywhere else ",
+          "Ctrl+K leads here."
+        ]),
+        u.t.soft
+      ) + px(u, 12.0)
+      var cx = x
+      for s in ideas {
+        let ww = Ui.button_width(u, s)
+        if cx + ww > x + w { cx = x; y = y + px(u, 36.0) }
+        if Ui.button(u, cx, y, s, false) {
+          Edit.set_text(d.ed, s); Edit.go_to(u, d.ed, 0, len(s)); u.again = true
+        }
+        cx = cx + ww + px(u, 8.0)
+      }
+      return y - t0 + px(u, 60.0)
+    }
+    if n == 0 {
+      y = Desk.prose(
+        u, Font.text, 16.0, x, y, w,
+        if d.wait > 0.0 then "…" else "There is nothing in here that answers to that.",
+        u.t.soft
+      )
+    }
+    fn item(t: Thing, k: Int) {
+      let sel = k == d.sel; let start = y; let est = px(u, if t.body == "" then 25.0 else 46.0)
+      let on = Ui.over(u, x - px(u, 10.0), y, w + px(u, 20.0), est)
+      if sel {
+        Ui.fill(u, x - px(u, 12.0), y + px(u, 2.0), px(u, 3.0), est - px(u, 6.0), u.t.madder)
+      }
+      let e = Ui.label(
+        u, if t.kind >= 2 then Font.mono else Font.text, if t.kind >= 2 then 13.5 else 16.5, x,
+        y + px(u, 18.0), t.title, if on then u.t.madder else u.t.indigo
+      )
+      if t.note != "" {
+        let room = x + w - e - px(u, 16.0); var s = t.note
+        if Ui.measure(u, Font.text, 13.0, s) > room {
+          var m = len(s)
+          while m > 4 && Ui.measure(u, Font.text, 13.0, s) > room {
+            m = m * 9 / 10; s = cut_(t.note, 0, m) ++ " …"
+          }
+        }
+        Ui.label(u, Font.text, 13.0, e + px(u, 12.0), y + px(u, 18.0), s, u.t.faint); ()
+      }
+      y = y + px(u, 24.0)
+      if t.body != "" {
+        y = marked(
+          u, if t.kind == 4 then Font.mono else Font.text, if t.kind == 4 then 12.5 else 14.5,
+          x, y, w, if t.kind == 4 then t.body else around(t.body, t.low, ws, 210), ws, u.t.soft,
+          2
+        )
+      }
+      y = y + px(u, 5.0)
+      if Ui.click(
+        u, Ui.ident(t.target) + k * 3, x - px(u, 10.0), start, w + px(u, 20.0), y - start
+      ) { Shell.go(t.target) }
+    }
+    for (k, ts, all_n) in d.hits {
+      y = y + px(u, 14.0); let m = List.len(ts)
+      Ui.label(
+        u, Font.italic, 15.0, x, y + px(u, 14.0),
+        Str.concat([
+          kinds[k],
+          if all_n > m then
+            Str.concat([": ", Str.of_int(all_n), ", the nearest ", Str.of_int(m)])
+          else ""
+        ]),
+        u.t.faint
+      )
+      y = y + px(u, 24.0)
+      for t in ts { item(t, i); i += 1 }
+    }
+    if !List.is_empty(d.lines) {
+      y = y + px(u, 14.0)
+      Ui.label(
+        u, Font.italic, 15.0, x, y + px(u, 14.0),
+        Str.concat([
+          "Lines of programs",
+          if d.more > List.len(d.lines) then Str.concat(
+            [": ", Str.of_int(d.more), ", the first ", Str.of_int(List.len(d.lines))]
+          )
+          else ""
+        ]),
+        u.t.faint
+      )
+      y = y + px(u, 24.0)
+      for t in d.lines { item(t, i); i += 1 }
+    }
+    y - t0 + px(u, 80.0)
+  })
+}
+let started = { Shell.register("Find", fn() Shell.Place { title: "Find", view: view }); true }
+
+test "everything can be found" {
+  let d = desk; Edit.set_text(d.ed, "heap sort"); seek(d)
+  assert(
+    List.any(d.hits, fn(g) {
+      let (_, ts, _) = g; List.any(ts, fn(t) t.target == "src:Arr#sort")
+    }),
+    "heap sort"
+  )
+  Edit.set_text(d.ed, "everything_can_be_unwoven"); seek(d)
+  assert(
+    List.any(d.hits, fn(g) {
+      let (k, ts, _) = g
+      k == 3 && (List.head(ts)).target == "warp:law#everything_can_be_unwoven"
+    }),
+    "a theorem"
+  )
+  -- put together only now: written out, it would be found here
+  Edit.set_text(d.ed, Str.concat(["xyz", "zyq"])); seek(d);
+   assert(List.is_empty(d.hits) && List.is_empty(d.lines), "nothing"); Edit.set_text(d.ed, "")
+   seek(d)
+}

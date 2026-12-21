@@ -1,0 +1,112 @@
+-- The band on the first page. This universe weaves while it lives: for everything that happens
+-- to it one thread goes across, and most of what happens to it is whoever looks at it. Nobody
+-- has to unravel the band when time is turned back. It only shows what has been.
+import Ui (Ui, px)
+
+let edge = 2                                       -- threads of the border on either side
+let rows = 15 + 2 * edge
+-- to and fro between 0 and n - 1
+fn sway(i: Int, n: Int) -> Int { let m = mod(i, 2 * n - 2); if m < n then m else 2 * n - 2 - m }
+-- Eight shafts, threaded to and fro and trodden to and fro, and so there are diamonds. Does
+-- thread r of the warp lie on top at pick j?
+fn on_top(r: Int, j: Int) -> Bool =
+  if r < edge || r >= rows - edge then (r + j) & 1 == 0
+  else (0b00010111 >> ((sway(r - edge, 8) + sway(j, 8)) & 7)) & 1 == 1
+
+-- what happened, in words and in its colour
+fn said(kind: Int) -> String = match kind {
+  16 => "the window took its size"
+  17 => "a key"
+  18 => "you moved the pointer"
+  19 => "you pressed"
+  20 => "and let go"
+  21 => "you turned the wheel"
+  22 => "time went by"
+  23 => "a text was brought in"
+  32 => "a link was followed"
+  _ => "something happened"
+}
+fn dye(t: Ui.Theme, kind: Int) -> Int = match kind {
+  17 | 23 => t.weld
+  18 => t.indigo
+  19 | 20 => t.madder
+  21 => t.verdigris
+  22 => Gfx.mix(t.paper, t.ink, 110)
+  16 | 32 => t.murex
+  _ => t.soft
+}
+
+fn view(u: Ui, x: Float, y: Float, w: Float) {
+  let s = max(3, round(px(u, 4.0))); let x0 = round(x); let y0 = round(y); let h = rows * s
+  let all_ = trunc(w) / s; let n = Shell.woven()
+  -- the first three diamonds are woven by time alone; then it waits for somebody
+  if n < 42 { u.anim = true }
+  -- so many threads can be seen; behind the last one the warp is still bare
+  let k = min(n, all_ * 5 / 6); let first = n - k
+  let wool = if u.t.night then 0xCFC4AE else 0xF6EEDC
+  let line = Gfx.mix(u.t.paper, u.t.ink, 60)
+  let border = if u.t.night then Gfx.mix(u.t.madder, 0, 40) else u.t.madder
+  for r in 0..rows {
+    let c = if r < edge || r >= rows - edge then Gfx.mix(border, u.t.paper, 70) else line
+    Gfx.rect(u.s, x0 + k * s, y0 + r * s + s / 2, (all_ - k) * s, max(1, s / 4), c)
+  }
+  -- all threads that go across, and then the pieces of the warp that lie on them
+  for i in 0..k {
+    let c = dye(u.t, Shell.lived(first + i)); let tx = x0 + i * s
+    Gfx.rect(u.s, tx, y0, s, h, c)
+    Gfx.rect(u.s, tx + s - 1, y0, 1, h, Gfx.mix(c, 0, 90))
+  }
+  for r in 0..rows {
+    let ty = y0 + r * s; let c = if r < edge || r >= rows - edge then border else wool
+    let light = Gfx.mix(c, 0xFFFFFF, 90); let dark = Gfx.mix(c, 0, 70); var i = 0
+    while i < k {
+      if on_top(r, first + i) {
+        var e = i + 1
+        while e < k && on_top(r, first + e) { e += 1 }
+        let tx = x0 + i * s; let tw = (e - i) * s; Gfx.rect(u.s, tx, ty, tw, s - 1, c)
+        Gfx.rect(u.s, tx + 1, ty, tw - 2, 1, light); Gfx.rect(u.s, tx, ty + s - 1, tw, 1, dark)
+        i = e
+      }
+      else { i += 1 }
+    }
+  }
+  if k > 0 { Gfx.rect(u.s, x0 + k * s, y0, 1, h, Gfx.mix(u.t.paper, u.t.ink, 150)) }
+  -- a thread leads back to where it was woven
+  if k == 0 { return () }
+  let o = Ui.over(u, float(x0), float(y0), float(k * s), float(h))
+  let i = if o then clamp((trunc(u.mx) - x0) / s, 0, k - 1) else max(0, k - 11)
+  let ago = k - 1 - i
+  if o {
+    Ui.rounded_frame(
+      u, float(x0 + i * s) - 1.0, float(y0) - px(u, 3.0), float(s) + 2.0,
+      float(h) + px(u, 6.0), 1.0, u.t.ink
+    )
+    Ui.tooltip(u, Str.concat([
+      said(Shell.lived(first + i)),
+      if ago == 0 then ", just now"
+      else
+        Str.concat([", ", Str.of_int(ago), if ago == 1 then " thread ago" else " threads ago"])
+    ]))
+  }
+  -- (for the keyboard it is ten threads)
+  u.name = Str.concat(["the band: back by ", Str.of_int(ago), " threads"])
+  if Ui.click(u, 7650, float(x0), float(y0), float(k * s), float(h)) { Out.back(ago) }
+}
+let started = {
+  Exhibit.register("band", fn(_) Exhibit.Exhibit {
+    height: fn(w) float(rows) * 4.0 + 10.0,
+    view: fn(u, x, y, w, h) view(u, x, y + px(u, 4.0), w)
+  })
+  true
+}
+
+test "the band has the same pattern read from either side" {
+  for r in 0..rows {
+    for j in 0..40 {
+      assert(on_top(r, j) == on_top(r, j + 28), "it does not repeat")
+      if r >= edge && r < rows - edge {
+        assert(on_top(r, j) == on_top(rows - 1 - r, j), "above and below differ")
+      }
+    }
+  }
+}

@@ -1,0 +1,125 @@
+-- How to show that one knows something, without saying it.
+--
+-- A web says of any two threads which one lies on top where they cross. The threads stand
+-- in the same order in the warp and in the weft; weavers call that "as drawn in". Two webs
+-- hang on the wall, and both of them are the same threads, only in another order. Which
+-- order? That is the secret.
+
+def Web (T : Type) : Type := T → T → Bool
+
+-- An order: where every thread goes to, and from where it came.
+structure Order (T : Type) where
+  to : T → T
+  back : T → T
+  back_to : ∀ x, back (to x) = x
+  to_back : ∀ x, to (back x) = x
+
+-- first one order, then another; and the way back
+def Order.before (p q : Order T) : Order T :=
+  ⟨fun x => q.to (p.to x), fun x => p.back (q.back x),
+   fun x => by rw [q.back_to, p.back_to], fun x => by rw [p.to_back, q.to_back]⟩
+def Order.undo (p : Order T) : Order T := ⟨p.back, p.to, p.to_back, p.back_to⟩
+
+-- the same threads in another order
+def Web.under (w : Web T) (p : Order T) : Web T := fun i j => w (p.back i) (p.back j)
+
+theorem under_twice (w : Web T) (p q : Order T) :
+    (w.under p).under q = w.under (p.before q) := rfl
+theorem under_back (w : Web T) (p : Order T) : (w.under p).under p.undo = w := by
+  funext i
+  funext j
+  show w (p.back (p.to i)) (p.back (p.to j)) = w i j
+  rw [p.back_to, p.back_to]
+
+-- ------------------------------------------------------------------ what is said and seen
+-- He who claims to know the secret weaves a third web. Then he is asked one of two things.
+inductive Ask
+| left                      -- how does the left web become this one?
+| right                     -- how does the right web become this one?
+
+structure Seen (T : Type) where
+  web : Web T
+  asked : Ask
+  answer : Order T
+
+-- everybody can check whether an answer fits
+def Seen.fits (s : Seen T) (A B : Web T) : Prop := match s.asked with
+| left => A.under s.answer = s.web
+| right => B.under s.answer = s.web
+
+-- He who knows the secret weaves the left web in an order thrown with dice, and has an
+-- answer for both questions.
+def honest (A : Web T) (secret dice : Order T) : Ask → Seen T
+| left => ⟨A.under dice, left, dice⟩
+| right => ⟨A.under dice, right, secret.undo.before dice⟩
+
+theorem the_honest_one_passes {A B : Web T} {secret : Order T} (h : A.under secret = B) (dice : Order T) (q : Ask) :
+    (honest A secret dice q).fits A B := by
+  cases q with
+  | left => exact rfl
+  | right =>
+    show B.under (secret.undo.before dice) = A.under dice
+    rw [← h, ← under_twice, under_back]
+
+-- Whoever can answer both questions about one and the same web holds the secret in his
+-- hands.
+theorem two_answers_give_the_secret {A B C : Web T} {a b : Order T} (h : A.under a = C) (k : B.under b = C) :
+    A.under (a.before b.undo) = B := by
+  rw [← under_twice, h, ← k, under_back]
+
+-- ----------------------------------------------------- and yet nobody has learned anything
+-- He who knows nothing, but knows what is going to be asked, can get through as well.
+def forged (A B : Web T) (dice : Order T) : Ask → Seen T
+| left => ⟨A.under dice, left, dice⟩
+| right => ⟨B.under dice, right, dice⟩
+
+theorem the_forger_passes (A B : Web T) (dice : Order T) (q : Ask) :
+    (forged A B dice q).fits A B := by cases q <;> exact rfl
+
+-- two proofs of the same statement are one and the same
+theorem one_proof {p : Prop} (a b : p) : a = b :=
+  Eq.rw (fun q : Prop => ∀ a b : q, a = b) (eq_true a) (fun a b => by cases a; cases b; rfl) a b
+theorem Order.ext {p q : Order T} (h : p.to = q.to) (k : p.back = q.back) : p = q := by
+  cases p with
+  | mk f g a b =>
+    cases q with
+    | mk f' g' a' b' =>
+      have h2 : f = f' := h
+      have k2 : g = g' := k
+      subst h2
+      subst k2
+      rw [one_proof a a', one_proof b b']
+
+-- To every throw of the one belongs exactly one throw of the other,
+theorem there_and_back (secret dice : Order T) :
+    secret.undo.before (secret.before dice) = dice := by
+  apply Order.ext
+  · funext x
+    show dice.to (secret.to (secret.back x)) = dice.to x
+    rw [secret.to_back]
+  · funext x
+    show secret.to (secret.back (dice.back x)) = dice.back x
+    rw [secret.to_back]
+theorem back_and_there (secret dice : Order T) :
+    secret.before (secret.undo.before dice) = dice := by
+  apply Order.ext
+  · funext x
+    show dice.to (secret.back (secret.to x)) = dice.to x
+    rw [secret.back_to]
+  · funext x
+    show secret.back (secret.to (dice.back x)) = dice.back x
+    rw [secret.back_to]
+
+-- and both leave behind the same web, the same question and the same answer. So whatever
+-- could be read from what was said and seen, somebody who knows nothing could have written
+-- there.
+theorem nobody_can_tell {A B : Web T} {secret : Order T} (h : A.under secret = B) (dice : Order T) :
+    honest A secret (secret.before dice) right = forged A B dice right := by
+  show Seen.mk (A.under (secret.before dice)) right (secret.undo.before (secret.before dice)) = Seen.mk (B.under dice) right dice
+  rw [there_and_back, ← under_twice, h]
+theorem nobody_can_tell_left (A B : Web T) (secret dice : Order T) :
+    honest A secret dice left = forged A B dice left := rfl
+
+-- What is not proved here, nor anywhere: that it is hard to find the secret by looking at
+-- the two webs. Nobody knows a quick way that always works, and nobody knows that there is
+-- none.

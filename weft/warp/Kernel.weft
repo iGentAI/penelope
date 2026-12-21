@@ -1,0 +1,343 @@
+-- The kernel: the only part of Warp that has to be right for its theorems to be true.  It takes
+-- finished terms, checks every one from scratch and keeps the list of what is known. It never
+-- sees a hole, does not know about tactics, and computes with recursors only. Read it together
+-- with Core: nothing else is trusted.
+import Core (..)
+
+let known: Dict.Dict<Const> = Dict.new()
+-- names in the order they were accepted, the newest first
+var log: List<String> = []
+fn find(n: String) -> Option<Const> = Dict.get(known, n)
+
+type K = { tys: List<Val>, env: List<Val>, l: Int }
+let top = K { tys: [], env: [], l: 0 }
+fn under(k: K, a: Val) -> K = K { tys: [a, ..k.tys], env: [var_(k.l), ..k.env], l: k.l + 1 }
+fn under_let(k: K, a: Val, v: Val) -> K = K { tys: [a, ..k.tys], env: [v, ..k.env], l: k.l + 1 }
+fn no(s: String) -> a = fail("the kernel refuses this: " ++ s)
+
+-- a is at most b: equal, or the same up to universes growing
+fn below(l: Int, a0: Val, b0: Val) -> Bool {
+  let a = whnf(a0); let b = whnf(b0)
+  match (a, b) {
+    (VU(i), VU(j)) => i <= j
+    (VPi(_, s, c), VPi(_, t, d)) => {
+      let x = var_(l); conv(no_holes, l, s, t) && below(l + 1, inst(c, x), inst(d, x))
+    }
+    _ => conv(no_holes, l, a, b)
+  }
+}
+fn sort_of(k: K, t: Tm) -> Int =
+  match whnf(infer(k, t)) { VU(n) => n, _ => no("a type was expected") }
+fn infer(k: K, t: Tm) -> Val = match t {
+  V(i) => List.nth(k.tys, i)
+  U(n) => VU(n + 1)
+  -- Prop does not mind what it speaks about
+  Pi(_, a, b) => {
+    let s = sort_of(k, a); let r = sort_of(under(k, eval(k.env, a)), b)
+    VU(if r == 0 then 0 else max(s, r))
+  }
+  Lam(b, a, c) => {
+    ignore(sort_of(k, a)); let va = eval(k.env, a); let q = under(k, va)
+    let r = quote(q.l, infer(q, c)); VPi(b, va, CT(k.env, r))
+  }
+  App(f, a, _) => match whnf(infer(k, f)) {
+    VPi(_, s, c) => { check(k, a, s); inst(c, eval(k.env, a)) }
+    _ => no("something that is not a function is applied")
+  }
+  Let(_, s, a, c) => {
+    ignore(sort_of(k, s)); let vs = eval(k.env, s); check(k, a, vs); let v = eval(k.env, a)
+    let q = under_let(k, vs, v); eval([v, ..k.env], quote_out(q, infer(q, c)))
+  }
+  C(c) => match Dict.get(known, c.cn) {
+    Some(d) if same(c, d) => type_of(c), _ => no("an unknown constant " ++ c.cn)
+  }
+  M(_) => no("a hole is left")
+  F(_) => no("a name without a binder")
+}
+fn quote_out(q: K, v: Val) -> Tm = quote(q.l, v)
+fn check(k: K, t: Tm, want: Val) {
+  let have = infer(k, t); if !below(k.l, have, want) { no("types do not agree") }
+}
+
+-- run f with the kernel's own way of computing
+fn strictly(f: fn() -> a) -> a {
+  let s = by_lines; let lim = limit; by_lines = false; limit = 0
+  match attempt(f) {
+    Ok(r) => { by_lines = s; limit = lim; r }, Err(e) => { by_lines = s; limit = lim; fail(e) }
+  }
+}
+
+fn enter(c: Const) -> Const { Dict.put(known, c.cn, c); log = [c.cn, ..log]; c }
+fn fresh(n: String) {
+  if Dict.has(known, n) && !same(gone, unwrap(Dict.get(known, n), n)) {
+    fail(n ++ " is already defined")
+  }
+}
+var made = 0
+fn make(n: String, k: Kind, ty: Tm, def: Option<Tm>, h: Int, leans: List<String>) -> Const {
+  made += 1
+  Const {
+    cn: n, ck: k, cty: ty, ctv: None, cdef: def, cdv: None, ktv: None, kdv: None, ht: h,
+    eqs: [], narg: 0, doc: "", src: "", spos: 0, leans: leans, uses: [], cno: made, cval: None
+  }
+}
+-- stands in the table where a name was taken back
+let gone = make("", KAxiom, U(0), None, 0, [])
+-- forget everything entered after `mark` (a value of `log`)
+fn rollback(mark: List<String>) {
+  while !same(log, mark) {
+    match log { [n, ..r] => { Dict.put(known, n, gone); log = r }, [] => return () }
+  }
+}
+
+-- the height of a definition: one more than anything it mentions; the axioms it leans on; and
+-- the names of all that it mentions
+fn survey(ts: List<Tm>) -> (Int, List<String>, List<String>) {
+  var h = 0; var ax = []; let seen = Dict.new()
+  for t in ts {
+    occurs(t, fn(x, _) {
+      match x {
+        C(c) => if !Dict.has(seen, c.cn) {
+          Dict.put(seen, c.cn, 1)
+          match c.ck {
+            KDef => { h = max(h, c.ht + 1) }
+            KThm => { h = max(h, c.ht + 1) }
+            KAxiom => { ax = add_name(ax, c.cn) }
+            _ => ()
+          }
+          for a in c.leans { ax = add_name(ax, a) }
+        }
+        _ => ()
+      }
+      false
+    })
+    ()
+  }
+  (h, ax, Dict.keys(seen))
+}
+fn add_name(xs: List<String>, x: String) -> List<String> =
+  if List.any(xs, fn(y) x == y) then xs else [x, ..xs]
+
+fn axiom(n: String, ty: Tm) -> Const {
+  fresh(n); strictly(fn() ignore(sort_of(top, ty))); let (_, _, us) = survey([ty])
+  let c = make(n, KAxiom, ty, None, 0, []); c.uses = us; enter(c)
+}
+fn define(n: String, ty: Tm, def: Tm, thm: Bool) -> Const {
+  fresh(n); let (h, ax, us) = survey([ty, def])
+  strictly(fn() {
+    let s = sort_of(top, ty)
+    if thm && s != 0 { no("a theorem must state a proposition") }
+    check(top, def, eval([], ty))
+  })
+  let c = make(n, if thm then KThm else KDef, ty, Some(def), h, ax); c.uses = us; enter(c)
+}
+
+-- ------------------------------------------------------------------ inductive types
+-- n: the name; ps: the parameters, each depending on those before (as free names); full: the
+-- type of the family over the parameters; cs: names and types of the constructors, over the
+-- parameters, mentioning the new type by its constant.
+var names = 1000
+fn name_() -> Int { names += 1; names }
+-- a row of binders, opened: name, free name, type
+type Tele = List<(Bind, Int, Tm)>
+fn pis(t: Tele, b: Tm) -> Tm =
+  List.foldr(t, b, fn(p, r) { let (b, x, a) = p; Pi(b, a, close(r, x)) })
+fn lams(t: Tele, b: Tm) -> Tm =
+  List.foldr(t, b, fn(p, r) { let (b, x, a) = p; Lam(b, a, close(r, x)) })
+fn args(t: Tele) -> List<(Tm, Bool)> = List.map(t, fn(p) { let (b, x, _) = p; (F(x), b.bi) })
+fn open_pis(t: Tm, most: Int) -> (Tele, Tm) {
+  var r = []; var b = t; var n = 0
+  loop {
+    match b {
+      Pi(q, a, c) if n < most => {
+        let x = name_(); r = [(q, x, a), ..r]; b = open(c, F(x)); n += 1
+      }
+      _ => return (List.rev(r), b)
+    }
+  }
+}
+fn mentions(t: Tm, c: Const) -> Bool =
+  occurs(t, fn(x, _) match x { C(d) => same(c, d), _ => false })
+
+fn inductive(n: String, ty: Tm, np: Int, cs: fn(Const) -> List<(String, Tm)>) -> Const {
+  fresh(n)
+  let (ps, rest) = open_pis(ty, np); if List.len(ps) != np { no("too few parameters") }
+  let (is, s) = open_pis(rest, 1000)
+  let srt = match s { U(k) => k, _ => no("an inductive type must live in a universe") }
+  strictly(fn() ignore(sort_of(top, ty)))
+  let i = Ind {
+    ind: n, np: np, ni: List.len(is), isort: srt, cons: [], rec: None, nf: [], recf: [],
+    rules: [], bodies: [], back: None
+  }
+  let me = enter(make(n, KInd(i), ty, None, 0, []))
+  match attempt(fn() {
+    -- of every constructor: fields, which are recursive (with their own binders and indices),
+    -- indices of the result
+    var kinds = []
+    List.eachi(cs(me), fn(j, c) {
+      let (cn, ct) = c; fresh(cn); strictly(fn() ignore(sort_of(top, ct)))
+      let (qs, body) = open_pis(ct, np)
+      if List.len(qs) != np { no("a constructor lacks parameters") }
+      let (fs, res) = open_pis(body, 1000); let idx = result(me, qs, res)
+      let fields = List.map(fs, fn(f) {
+        let (_, _, a) = f
+        if !mentions(a, me) { return None }
+        let (xs, r) = open_pis(a, 1000)
+        if List.any(xs, fn(x) {
+          let (_, _, t) = x; mentions(t, me)
+        }) { no(cn ++ " uses the type it is defining to the left of an arrow") }
+        Some((xs, result(me, qs, r)))
+      })
+      strictly(fn() universes(ct, np, srt, cn))
+      kinds = [(qs, fs, fields, idx), ..kinds]
+      i.cons = List.append(i.cons, [enter(make(cn, KCon(i, j), ct, None, 0, []))])
+      i.nf = List.append(i.nf, [List.len(fs)])
+      i.recf = List.append(i.recf, [List.map(fields, is_some)])
+    })
+    recursor(me, i, ps, is, List.rev(kinds))
+    -- whoever uses it leans on all that its constructors speak of
+    let (_, ax, us) = survey([ty, ..List.map(i.cons, fn(c) c.cty)])
+    for c in [me, unwrap(i.rec, "recursor"), ..i.cons] { c.leans = ax; c.uses = us }
+  }) { Ok(_) => me, Err(e) => { rollback(List.tail(drop_until(log, n))); fail(e) } }
+}
+fn drop_until(xs: List<String>, n: String) -> List<String> =
+  match xs { [x, ..r] => if x == n then xs else drop_until(r, n), [] => fail("lost " ++ n) }
+-- a type that must be the new one applied to exactly its parameters; gives back the indices
+fn result(me: Const, ps: Tele, t: Tm) -> List<(Tm, Bool)> {
+  let (h, xs) = unapp(t)
+  (match h {
+    C(c) if same(c, me) => (), _ => no("the new type is used in a way that is not allowed")
+  })
+  let (own, idx) = split_at(xs, List.len(ps))
+  if List.len(own) != List.len(ps) { no("the new type lacks arguments") }
+  for (p, a) in List.zip(ps, own) {
+    let (_, x, _) = p
+    match fst(a) {
+      F(y) if x == y => (), _ => no("the parameters of the new type must stay the same")
+    }
+  }
+  if List.any(idx, fn(a) mentions(fst(a), me)) { no("an index mentions the new type") }
+  idx
+}
+-- fields must not live in a higher universe than the type itself (unless that is Prop)
+fn universes(ct: Tm, np: Int, srt: Int, cn: String) {
+  var k = top; var t = ct; var n = 0
+  loop {
+    match t {
+      Pi(_, a, b) => {
+        let s = sort_of(k, a)
+        if n >= np && srt > 0 && s > srt { no(cn ++ " has a field that is too large") }
+        k = under(k, eval(k.env, a)); t = b; n += 1
+      }
+      _ => return ()
+    }
+  }
+}
+
+fn recursor(
+  me: Const, i: Ind, ps: Tele, is: Tele,
+  kinds: List<(Tele, Tele, List<Option<(Tele, List<(Tm, Bool)>)>>, List<(Tm, Bool)>)>
+) {
+  -- May it be used to make things that are not proofs? For a proposition only if it holds
+  -- nothing to look at.
+  let small = i.isort == 0 && !harmless(kinds); let goal = if small then 0 else 3
+  let t = name_(); let self = apps(C(me), List.append(args(ps), args(is)))
+  let mot = name_(); let mty = pis(is, Pi(ex("t"), self, U(goal)))
+  fn motive(idx: List<(Tm, Bool)>, x: Tm) -> Tm =
+    App(apps(F(mot), List.map(idx, fn(a) (fst(a), false))), x, false)
+  let mots: Tele = [(ex("motive"), mot, mty)]
+  let made = List.map(List.zip(i.cons, kinds), fn(p) {
+    -- the constructor's own names for the parameters become ours
+    let (c, (qs, fs, rs, idx)) = p
+    fn sub(x: Tm) -> Tm = List.fold(List.zip(qs, ps), x, fn(t, pr) {
+      let ((_, a, _), (_, b, _)) = pr; open(close(t, a), F(b))
+    })
+    let fs2: Tele =
+      List.map(fs, fn(f) { let (b, x, a) = f; (Bind { bn: b.bn, bi: false }, x, sub(a)) })
+    let hs = List.filter_map(List.zip(fs2, rs), fn(q) {
+      let ((b, x, _), r) = q
+      match r {
+        None => None
+        Some((xs, ix)) => {
+          let ys: Tele = List.map(xs, fn(y) { let (b, z, a) = y; (b, z, sub(a)) })
+          Some((ex(b.bn ++ "_ih"), x, ys, List.map(ix, fn(a) (sub(fst(a)), snd(a)))))
+        }
+      }
+    })
+    let ihs: Tele = List.map(hs, fn(h) {
+      let (b, x, ys, ix) = h; (b, name_(), pis(ys, motive(ix, apps(F(x), args(ys)))))
+    })
+    let val = apps(C(c), List.append(args(ps), args2(fs, fs2))); let m = name_()
+    (
+      (ex(last_name(c.cn)), m, pis(
+        fs2, pis(ihs, motive(List.map(idx, fn(a) (sub(fst(a)), snd(a))), val))
+      )),
+      fs2, hs
+    )
+  })
+  let mins: Tele = List.map(made, fn(q) { let (m, _, _) = q; m })
+  let implicit: Tele =
+    List.map(ps, fn(p) { let (b, x, a) = p; (Bind { bn: b.bn, bi: true }, x, a) })
+  let is2: Tele = List.map(is, fn(p) { let (b, x, a) = p; (Bind { bn: b.bn, bi: true }, x, a) })
+  let front = List.append(implicit, List.append(mots, mins))
+  let whole = List.append(front, List.append(is2, [(ex("t"), t, self)]))
+  let rty = pis(whole, motive(args(is), F(t))); let rn = me.cn ++ ".rec"; fresh(rn)
+  strictly(fn() ignore(sort_of(top, rty)))
+  let r = enter(make(rn, KRec(i), rty, None, 0, [])); i.rec = Some(r)
+  -- what it does with a constructor: hand its fields to the minor, together with what the
+  -- recursor makes of the recursive ones
+  i.rules = List.map(made, fn(q) {
+    let ((_, m, _), fs2, hs) = q
+    let ihs = List.map(hs, fn(h) {
+      let (_, x, ys, ix) = h
+      (
+        lams(ys, App(
+          apps(C(r), List.append(args(front), List.map(ix, fn(a) (fst(a), true)))),
+          apps(F(x), args(ys)), false
+        )),
+        false
+      )
+    })
+    lams(front, lams(fs2, apps(apps(F(m), args(fs2)), ihs)))
+  })
+  -- If every recursive field is itself a thing of the type, and not a function that gives one,
+  -- the evaluator can follow the rule without reading it.
+  let plain = List.is_empty(is) && List.all(kinds, fn(k) {
+    let (_, _, rs, _) = k
+    List.all(rs, fn(r) match r { Some((xs, _)) => List.is_empty(xs), None => true })
+  })
+  if plain { i.back = Some(List.map(i.recf, List.rev)) }
+}
+fn args2(fs: Tele, fs2: Tele) -> List<(Tm, Bool)> =
+  List.map2(fs, fs2, fn(a, b) { let (b0, _, _) = a; let (_, x, _) = b; (F(x), b0.bi) })
+fn last_name(s: String) -> String {
+  var i = len(s) - 1; while i >= 0 && s[i] != '.' { i -= 1 }; Str.from(s, i + 1)
+}
+-- no constructor, or one whose fields are all determined by the indices or are proofs
+-- themselves
+fn harmless(kinds: List<(Tele, Tele, a, List<(Tm, Bool)>)>) -> Bool = match kinds {
+  [] => true
+  [(qs, fs, _, idx)] => List.all(fs, fn(f) {
+    let (_, x, a) = f
+    List.any(idx, fn(p) match fst(p) { F(y) => x == y, _ => false })
+      || is_prop(List.append(qs, fs), a)
+  })
+  _ => false
+}
+fn is_prop(names: Tele, a: Tm) -> Bool {
+  -- the type of a, seen among the names before it, is Prop
+  var k = top; var sub = []
+  for (_, x, t) in names {
+    if same(t, a) {
+      return match attempt(fn() sort_of(k, bind_all(a, sub))) {
+        Ok(s) => s == 0, Err(_) => false
+      }
+    }
+    k = under(k, eval(k.env, bind_all(t, sub))); sub = [x, ..sub]
+  }
+  false
+}
+fn bind_all(t: Tm, xs: List<Int>) -> Tm = map_tm(t, 0, fn(x, d) match x {
+  F(y) => { let i = List.index_of(xs, fn(z) z == y); if i < 0 then None else Some(V(i + d)) }
+  _ => None
+})

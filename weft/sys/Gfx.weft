@@ -1,0 +1,325 @@
+-- Drawing. A surface is a rectangle of 32-bit pixels anywhere in memory; the screen is one of
+-- them. Colours are 0xRRGGBB integers with an optional separate opacity 0..256.
+import Math (hypot)
+
+type Surf = {
+  base: Int, stride: Int, w: Int, h: Int, mut cx0: Int, mut cy0: Int, mut cx1: Int, mut cy1: Int
+}
+
+let screen_base = 0x01000000
+fn screen() -> Surf {
+  let w = Mem.peek(0x200); let h = Mem.peek(0x208); surf(screen_base, 4096, w, h)
+}
+fn surf(base: Int, stride: Int, w: Int, h: Int) -> Surf =
+  Surf { base: base, stride: stride, w: w, h: h, cx0: 0, cy0: 0, cx1: w, cy1: h }
+
+-- memory holds R in the low byte
+fn word(c: Int) -> Int = 0xFF000000 | ((c & 255) << 16) | (c & 0xFF00) | ((c >> 16) & 255)
+fn rgb(r: Int, g: Int, b: Int) -> Int = (r << 16) | (g << 8) | b
+fn frgb(r: Float, g: Float, b: Float) -> Int {
+  fn q(x) = trunc(fclamp(x, 0.0, 1.0) * 255.0 + 0.5); (q(r) << 16) | (q(g) << 8) | q(b)
+}
+-- blend two colours, t in 0..256
+fn mix(a: Int, b: Int, t: Int) -> Int {
+  let s = 256 - t
+  ((((a & 0xFF00FF) * s + (b & 0xFF00FF) * t) >> 8) & 0xFF00FF)
+    | ((((a & 0xFF00) * s + (b & 0xFF00) * t) >> 8) & 0xFF00)
+}
+fn hsv(h: Float, s: Float, v: Float) -> Int {
+  let x = Math.fmod(h, 1.0) * 6.0; let i = trunc(x); let f = x - float(i)
+  let p = v * (1.0 - s); let q = v * (1.0 - s * f); let t = v * (1.0 - s * (1.0 - f))
+  match i {
+    0 => frgb(v, t, p), 1 => frgb(q, v, p), 2 => frgb(p, v, t), 3 => frgb(p, q, v)
+    4 => frgb(t, p, v), _ => frgb(v, p, q)
+  }
+}
+
+-- run f with the clip rectangle narrowed
+fn clipped(s: Surf, x: Int, y: Int, w: Int, h: Int, f: fn() -> a) -> a {
+  let a = s.cx0; let b = s.cy0; let c = s.cx1; let d = s.cy1
+  s.cx0 = max(a, x); s.cy0 = max(b, y); s.cx1 = max(s.cx0, min(c, x + w))
+  s.cy1 = max(s.cy0, min(d, y + h))
+  let r = f()
+  s.cx0 = a; s.cy0 = b; s.cx1 = c; s.cy1 = d
+  r
+}
+
+fn rect(s: Surf, x: Int, y: Int, w: Int, h: Int, c: Int) {
+  let x0 = max(x, s.cx0); let x1 = min(x + w, s.cx1); let y0 = max(y, s.cy0)
+  let y1 = min(y + h, s.cy1)
+  if x1 > x0 {
+    let v = word(c); var p = s.base + 4 * (y0 * s.stride + x0)
+    for _ in y0..y1 { @fill32(p, v, x1 - x0); p += 4 * s.stride }
+  }
+}
+-- blend n pixels at address p towards word v with opacity a (0..256)
+fn blend_run(p: Int, n: Int, v: Int, a: Int) {
+  let s = 256 - a; let rb = (v & 0xFF00FF) * a; let g = (v & 0xFF00) * a
+  var q = p; let e = p + 4 * n
+  while q < e {
+    let d = @ld32(q, 0)
+    @st32(q, 0, 0xFF000000 | ((((d & 0xFF00FF) * s + rb) >> 8) & 0xFF00FF) | (
+      (((d & 0xFF00) * s + g) >> 8) & 0xFF00
+    ))
+    q += 4
+  }
+}
+fn rect_a(s: Surf, x: Int, y: Int, w: Int, h: Int, c: Int, a: Int) {
+  if a >= 256 { rect(s, x, y, w, h, c); return () }
+  let x0 = max(x, s.cx0); let x1 = min(x + w, s.cx1); let y0 = max(y, s.cy0)
+  let y1 = min(y + h, s.cy1)
+  if x1 > x0 && a > 0 {
+    let v = word(c)
+    for j in y0..y1 { blend_run(s.base + 4 * (j * s.stride + x0), x1 - x0, v, a) }
+  }
+}
+fn frame(s: Surf, x: Int, y: Int, w: Int, h: Int, c: Int) {
+  rect(s, x, y, w, 1, c); rect(s, x, y + h - 1, w, 1, c); rect(s, x, y, 1, h, c)
+  rect(s, x + w - 1, y, 1, h, c)
+}
+fn pixel(s: Surf, x: Int, y: Int, c: Int) {
+  if x >= s.cx0 && x < s.cx1 && y >= s.cy0 && y < s.cy1 {
+    @st32(s.base + 4 * (y * s.stride + x), 0, word(c))
+  }
+}
+fn plot(s: Surf, x: Int, y: Int, c: Int, a: Int) {
+  if x >= s.cx0 && x < s.cx1 && y >= s.cy0 && y < s.cy1 {
+    blend_run(s.base + 4 * (y * s.stride + x), 1, word(c), a)
+  }
+}
+-- vertical gradient
+fn gradient(s: Surf, x: Int, y: Int, w: Int, h: Int, top: Int, bottom: Int) {
+  for j in 0..h { rect(s, x, y + j, w, 1, mix(top, bottom, j * 256 / max(1, h - 1))) }
+}
+-- move a block of pixels within a surface (scrolling)
+fn scroll(s: Surf, x: Int, y: Int, w: Int, h: Int, dy: Int) {
+  if dy < 0 {
+    for j in 0..h + dy {
+      @copy(
+        s.base + 4 * ((y + j) * s.stride + x), s.base + 4 * ((y + j - dy) * s.stride + x), 4 * w
+      )
+    }
+  }
+  else {
+    var j = h - 1
+    while j >= dy {
+      @copy(
+        s.base + 4 * ((y + j) * s.stride + x), s.base + 4 * ((y + j - dy) * s.stride + x), 4 * w
+      )
+      j -= 1
+    }
+  }
+}
+
+-- draw a w x h picture (words at src, `stride` to a row) over a rectangle of the surface; the
+-- nearest dot is taken
+fn stretch(s: Surf, src: Int, stride: Int, w: Int, h: Int, x: Int, y: Int, dw: Int, dh: Int) {
+  let x0 = max(x, s.cx0); let x1 = min(x + dw, s.cx1); let y0 = max(y, s.cy0)
+  let y1 = min(y + dh, s.cy1)
+  if x1 <= x0 || dw < 1 || dh < 1 { return () }
+  let fx = (w << 16) / dw; let fy = (h << 16) / dh; var last = -1
+  for j in y0..y1 {
+    let sy = min(h - 1, ((j - y) * fy) >> 16); let q = s.base + 4 * (j * s.stride)
+    -- the same row of the picture again
+    if sy == last { @copy(q + 4 * x0, q - 4 * s.stride + 4 * x0, 4 * (x1 - x0)) }
+    else {
+      last = sy; let r = src + 4 * (sy * stride); var a = (x0 - x) * fx; var p = q + 4 * x0
+      let e = q + 4 * x1
+      while p < e { @st32(p, 0, @ld32(r + 4 * (a >> 16), 0)); a += fx; p += 4 }
+    }
+  }
+}
+
+-- ------------------------------------------------------------------ anti-aliased shapes
+-- Exact area coverage by signed accumulation: every edge adds, per row, how much of each pixel
+-- lies to its right; a running sum along the row gives coverage. Overlapping parts of equal
+-- orientation clamp. lo, hi: of every row, from where to where anything was written, so that
+-- thin things in a large box cost little
+type Mask = {
+  mut x: Int, mut y: Int, mut w: Int, mut h: Int, mut acc: Array<Float>, mut lo: Array<Int>,
+  mut hi: Array<Int>
+}
+
+let scratch = Mask {
+  x: 0, y: 0, w: 0, h: 0, acc: Arr.raw(65536, 0.0), lo: Arr.raw(2048, 0), hi: Arr.raw(2048, 0)
+}
+fn let_go() { scratch.acc = Arr.raw(65536, 0.0) }  -- give back a large workspace
+fn mask_begin(x: Int, y: Int, w: Int, h: Int) -> Mask {
+  let m = scratch; m.x = x; m.y = y; m.w = max(0, w); m.h = max(0, h)
+  let n = (m.w + 2) * m.h
+  if n > len(m.acc) { m.acc = #[]; m.acc = Arr.raw(n + n / 4, 0.0) }
+  @fill32(Mem.addr(m.acc) + 8, 0, 2 * n)
+  if m.h > len(m.lo) { m.lo = Arr.raw(m.h + 256, 0); m.hi = Arr.raw(m.h + 256, 0) }
+  @fill32(Mem.addr(m.lo) + 8, 0x7FFFFFFF, 2 * m.h); @fill32(Mem.addr(m.hi) + 8, 0, 2 * m.h)
+  m
+}
+-- an edge from (ax, ay) to (bx, by) in surface coordinates; parts outside the mask count at its
+-- border
+fn edge(m: Mask, ax: Float, ay: Float, bx: Float, by: Float) {
+  let l = float(m.x); let r = float(m.x + m.w)
+  if ax >= l && bx >= l && ax <= r && bx <= r { edge_in(m, ax, ay, bx, by) }
+  else if ax <= l && bx <= l { edge_in(m, l, ay, l, by) }
+  else if ax >= r && bx >= r { edge_in(m, r, ay, r, by) }
+  else {
+    let c = if (ax < l) != (bx < l) then l else r
+    let y = ay + (by - ay) * (c - ax) / (bx - ax)
+    let first = if c == l then ax < l else ax > r
+    if first { edge_in(m, c, ay, c, y); edge(m, c, y, bx, by) }
+    else { edge(m, ax, ay, c, y); edge_in(m, c, y, c, by) }
+  }
+}
+fn edge_in(m: Mask, ax: Float, ay: Float, bx: Float, by: Float) {
+  if ay == by { return () }
+  let oy = float(m.y); let ox = float(m.x)
+  var x0 = ax - ox; var y0 = ay - oy; var x1 = bx - ox; var y1 = by - oy; var dir = 1.0
+  if y0 > y1 { let t = x0; x0 = x1; x1 = t; let u = y0; y0 = y1; y1 = u; dir = -1.0 }
+  let hf = float(m.h)
+  if y1 <= 0.0 || y0 >= hf || y0 == y1 { return () } -- equal only after rounding: no area
+  let dxdy = (x1 - x0) / (y1 - y0)
+  if y0 < 0.0 { x0 = x0 - y0 * dxdy; y0 = 0.0 }
+  if y1 > hf { y1 = hf }
+  let wf = float(m.w); let base = Mem.addr(m.acc) + 8; let stride = m.w + 2
+  let los = Mem.addr(m.lo) + 8; let his = Mem.addr(m.hi) + 8
+  var y = trunc(y0); var x = x0
+  while float(y) < y1 {
+    let ya = fmax(y0, float(y)); let yb = fmin(y1, float(y + 1)); let dy = yb - ya
+    let xn = x + dxdy * dy
+    let row = base + 8 * (y * stride)
+    let d = dy * dir
+    var l = fmin(x, xn); var r = fmax(x, xn)
+    l = fclamp(l, 0.0, wf); r = fclamp(r, 0.0, wf)
+    let li = trunc(l); let rn = @ceil(r); let ri = trunc(rn)
+    if li < @ld64(los + 8 * y, 0) { @st64(los + 8 * y, 0, li) }
+    if ri >= @ld64(his + 8 * y, 0) { @st64(his + 8 * y, 0, ri + 1) }
+    if ri <= li + 1 {
+      let xm = 0.5 * (l + r) - float(li)
+      let p = row + 8 * li
+      @st64(p, 0, (@ld64(p, 0): Float) + d - d * xm)
+      @st64(p, 1, (@ld64(p, 1): Float) + d * xm)
+    } else {
+      let s = 1.0 / (r - l); let x0f = l - float(li)
+      let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f)
+      let x1f = r - rn + 1.0; let am = 0.5 * s * x1f * x1f
+      let p = row + 8 * li
+      @st64(p, 0, (@ld64(p, 0): Float) + d * a0)
+      if ri == li + 2 { @st64(p, 1, (@ld64(p, 1): Float) + d * (1.0 - a0 - am)) }
+      else {
+        let a1 = s * (1.5 - x0f)
+        @st64(p, 1, (@ld64(p, 1): Float) + d * (a1 - a0))
+        var i = li + 2
+        while i < ri - 1 {
+          let q = row + 8 * i; @st64(q, 0, (@ld64(q, 0): Float) + d * s); i += 1
+        }
+        let a2 = a1 + float(ri - li - 3) * s
+        let q = row + 8 * (ri - 1); @st64(q, 0, (@ld64(q, 0): Float) + d * (1.0 - a2 - am))
+      }
+      let q = row + 8 * ri; @st64(q, 0, (@ld64(q, 0): Float) + d * am)
+    }
+    x = xn; y += 1
+  }
+}
+fn coverage(x: Float) -> Int {
+  let a = if x < 0.0 then -x else x; if a >= 1.0 then 256 else @ftoi(a * 256.0)
+}
+-- paint the accumulated mask
+fn mask_fill(s: Surf, m: Mask, c: Int, alpha: Int) {
+  let v = word(c); let stride = m.w + 2; let base = Mem.addr(m.acc) + 8
+  for j in 0..m.h {
+    let y = m.y + j
+    if y >= s.cy0 && y < s.cy1 {
+      let i0 = m.lo[j]; let i1 = min(m.w, m.hi[j] + 1)
+      var sum = 0.0; var p = base + 8 * (j * stride + i0)
+      var q = s.base + 4 * (y * s.stride + m.x + i0)
+      for i in i0..i1 {
+        sum = sum + (@ld64(p, 0): Float); p += 8
+        let a = (coverage(sum) * alpha) >> 8; let x = m.x + i
+        if a > 0 && x >= s.cx0 && x < s.cx1 {
+          if a >= 255 { @st32(q, 0, v) } else { blend_run(q, 1, v, a) }
+        }
+        q += 4
+      }
+    }
+  }
+}
+
+-- Polygons are flat arrays of coordinates x0 y0 x1 y1 ...
+fn bounds(ps: Array<Float>) -> (Float, Float, Float, Float) {
+  var a = 1.0e30; var b = 1.0e30; var c = -1.0e30; var d = -1.0e30; var i = 0
+  while i + 1 < len(ps) {
+    a = fmin(a, ps[i]); c = fmax(c, ps[i]); b = fmin(b, ps[i + 1]); d = fmax(d, ps[i + 1])
+    i += 2
+  }
+  (a, b, c, d)
+}
+fn mask_for(s: Surf, x0: Float, y0: Float, x1: Float, y1: Float) -> Mask {
+  let a = max(s.cx0, floor(x0)); let b = max(s.cy0, floor(y0))
+  let c = min(s.cx1, floor(x1) + 2); let d = min(s.cy1, floor(y1) + 2)
+  mask_begin(a, b, c - a, d - b)
+}
+fn poly_edges(m: Mask, ps: Array<Float>) {
+  let n = len(ps); if n < 6 { return () }
+  var i = 0
+  while i + 3 < n { edge(m, ps[i], ps[i + 1], ps[i + 2], ps[i + 3]); i += 2 }
+  edge(m, ps[n - 2], ps[n - 1], ps[0], ps[1])
+}
+fn poly(s: Surf, ps: Array<Float>, c: Int, a: Int) {
+  let (x0, y0, x1, y1) = bounds(ps); let m = mask_for(s, x0, y0, x1, y1); poly_edges(m, ps)
+  mask_fill(s, m, c, a)
+}
+fn line(s: Surf, x0: Float, y0: Float, x1: Float, y1: Float, w: Float, c: Int, a: Int) {
+  let dx = x1 - x0; let dy = y1 - y0; let l = hypot(dx, dy)
+  if l > 0.0 {
+    let k = 0.5 * w / l; let nx = -dy * k; let ny = dx * k
+    poly(s, #[x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny], c, a)
+  }
+}
+fn arc_points(v: Vec.Vec<Float>, x: Float, y: Float, r: Float, a0: Float, a1: Float) {
+  let n = max(2, trunc(fabs(a1 - a0) * @sqrt(r + 1.0) * 1.6) + 2)
+  for i in 0..n + 1 {
+    let t = a0 + (a1 - a0) * float(i) / float(n); Vec.push(v, x + r * Math.cos(t))
+    Vec.push(v, y + r * Math.sin(t))
+  }
+}
+fn disc(s: Surf, x: Float, y: Float, r: Float, c: Int, a: Int) {
+  let v = Vec.new(); arc_points(v, x, y, r, 0.0, Math.tau); poly(s, Vec.to_array(v), c, a)
+}
+fn ring(s: Surf, x: Float, y: Float, r: Float, w: Float, c: Int, a: Int) {
+  let v = Vec.new(); let u = Vec.new(); let o = r + 0.5 * w; let i = fmax(0.0, r - 0.5 * w)
+  arc_points(v, x, y, o, 0.0, Math.tau); arc_points(u, x, y, i, Math.tau, 0.0)
+  let m = mask_for(s, x - o, y - o, x + o, y + o); poly_edges(m, Vec.to_array(v))
+  poly_edges(m, Vec.to_array(u)); mask_fill(s, m, c, a)
+}
+-- an arc stroke from angle a0 to a1
+fn arc(s: Surf, x: Float, y: Float, r: Float, w: Float, a0: Float, a1: Float, c: Int, a: Int) {
+  let v = Vec.new(); arc_points(v, x, y, r + 0.5 * w, a0, a1)
+  arc_points(v, x, y, fmax(0.0, r - 0.5 * w), a1, a0); poly(s, Vec.to_array(v), c, a)
+}
+fn round_rect(s: Surf, x: Float, y: Float, w: Float, h: Float, r: Float, c: Int, a: Int) {
+  let v = Vec.new(); let q = Math.pi * 0.5
+  arc_points(v, x + r, y + r, r, Math.pi, 3.0 * q)
+  arc_points(v, x + w - r, y + r, r, 3.0 * q, 4.0 * q)
+  arc_points(v, x + w - r, y + h - r, r, 0.0, q); arc_points(v, x + r, y + h - r, r, q, 2.0 * q)
+  poly(s, Vec.to_array(v), c, a)
+}
+-- an open polyline with a given width; where a thick one bends, its pieces reach a little into
+-- each other
+fn polyline(s: Surf, ps: Array<Float>, w: Float, c: Int, a: Int) {
+  let n = len(ps); if n < 4 { return () }
+  let (x0, y0, x1, y1) = bounds(ps); let m = mask_for(s, x0 - w, y0 - w, x1 + w, y1 + w)
+  let over = if w > 3.0 then 0.22 * w else 0.0
+  var i = 0
+  while i + 3 < n {
+    let px_ = ps[i]; let py = ps[i + 1]; let qx = ps[i + 2]; let qy = ps[i + 3]
+    let l = hypot(qx - px_, qy - py)
+    if l > 0.0 {
+      let e = over / l; let dx = (qx - px_) * e; let dy = (qy - py) * e
+      let ax = if i > 0 then px_ - dx else px_; let ay = if i > 0 then py - dy else py
+      let bx = if i + 5 < n then qx + dx else qx; let by = if i + 5 < n then qy + dy else qy
+      let k = 0.5 * w / l; let nx = (py - qy) * k; let ny = (qx - px_) * k
+      edge(m, ax + nx, ay + ny, bx + nx, by + ny); edge(m, bx + nx, by + ny, bx - nx, by - ny)
+      edge(m, bx - nx, by - ny, ax - nx, ay - ny); edge(m, ax - nx, ay - ny, ax + nx, ay + ny)
+    }
+    i += 2
+  }
+  mask_fill(s, m, c, a)
+}

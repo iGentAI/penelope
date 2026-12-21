@@ -1,0 +1,81 @@
+-- Adding, as the Loom does it: three gates up at every place, three gates down again, and
+-- one spare bit for the carry. The proof holds for numbers of any length.
+
+def bit : Bool → Nat
+| false => 0
+| true => 1
+-- a number is a row of bits, the lowest first
+def value : List Bool → Nat
+| [] => 0
+| b :: r => bit b + 2 * value r
+
+-- at least two of three
+def most (a b c : Bool) : Bool := (a && b) || (c && (a ^^ b))
+theorem one_place (a b c : Bool) :
+    bit ((a ^^ b) ^^ c) + 2 * bit (most a b c) = bit a + bit b + bit c := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+-- Two numbers at once: a row of pairs. What adding makes of it: a stays, b becomes the sum.
+-- c is the carry.
+def sums : Bool → List (Bool × Bool) → List (Bool × Bool)
+| _, [] => []
+| c, (a, b) :: r => (a, (a ^^ b) ^^ c) :: sums (most a b c) r
+def last_carry : Bool → List (Bool × Bool) → Bool
+| c, [] => c
+| c, (a, b) :: r => last_carry (most a b c) r
+-- two to the power of the number of places
+def size : List (Bool × Bool) → Nat
+| [] => 1
+| _ :: r => 2 * size r
+
+def xs_of (r : List (Bool × Bool)) : Nat := value (r.map Prod.fst)
+def ys_of (r : List (Bool × Bool)) : Nat := value (r.map Prod.snd)
+
+theorem sums_add (c : Bool) (r : List (Bool × Bool)) :
+    ys_of (sums c r) + size r * bit (last_carry c r) = xs_of r + ys_of r + bit c := by
+  induction r generalizing c with
+  | nil => simp [ys_of, xs_of, sums, size, last_carry, value]
+  | cons p r ih =>
+    cases p with
+    | mk a b =>
+      calc ys_of (sums c ((a, b) :: r)) + size ((a, b) :: r) * bit (last_carry c ((a, b) :: r))
+          = bit ((a ^^ b) ^^ c) + 2 * (ys_of (sums (most a b c) r) + size r * bit (last_carry (most a b c) r)) := by
+            simp only [ys_of, sums, size, last_carry, value, List.map]
+            ring
+        _ = bit ((a ^^ b) ^^ c) + 2 * (xs_of r + ys_of r + bit (most a b c)) := by rw [ih]
+        _ = (bit ((a ^^ b) ^^ c) + 2 * bit (most a b c)) + 2 * (xs_of r + ys_of r) := by ring
+        _ = (bit a + bit b + bit c) + 2 * (xs_of r + ys_of r) := by rw [one_place]
+        _ = xs_of ((a, b) :: r) + ys_of ((a, b) :: r) + bit c := by
+            simp only [ys_of, xs_of, value, List.map]
+            ring
+
+-- The gates themselves. Every line is one gate: a bit is turned over if the bits after it
+-- say so. Only turning over is allowed, for that can be undone; this is why the carry has
+-- to be cleared away again on the way down.
+def loom_add : Bool → List (Bool × Bool) → Bool × List (Bool × Bool)
+| c, [] => (c, [])
+| c, (a, b) :: r =>
+  let b1 := b ^^ a
+  let c1 := c ^^ a
+  let a1 := a ^^ (c1 && b1)       -- now a holds the carry for the next place
+  let up := loom_add a1 r         -- which gives it back when it is done
+  let a2 := up.1 ^^ (c1 && b1)
+  let c2 := c1 ^^ a2
+  let b2 := b1 ^^ c2
+  (c2, (a2, b2) :: up.2)
+
+theorem loom_adds (c : Bool) (r : List (Bool × Bool)) : loom_add c r = (c, sums c r) := by
+  induction r generalizing c with
+  | nil => rfl
+  | cons p r ih =>
+    cases p with
+    | mk a b => cases a <;> cases b <;> cases c <;> simp [loom_add, sums, most, ih]
+
+-- What the Loom leaves behind is the sum, the first number and the carry are as they were,
+-- and nothing is lost but the carry out of the highest place.
+theorem the_loom_can_add (c : Bool) (r : List (Bool × Bool)) :
+    ys_of (loom_add c r).2 + size r * bit (last_carry c r) = xs_of r + ys_of r + bit c ∧ (loom_add c r).1 = c := by
+  rw [loom_adds]
+  exact ⟨sums_add c r, rfl⟩
+
+#eval value ((loom_add false [(true, false), (true, true), (false, true), (true, false)]).2.map Prod.snd)

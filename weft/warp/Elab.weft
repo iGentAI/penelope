@@ -1,0 +1,1022 @@
+-- From what is written to what is meant. Whatever is left out becomes a hole; holes are filled
+-- when two things have to be the same. Nothing here is trusted: the finished term goes to the
+-- kernel.
+import Core (..)
+import Syn (
+  Rx, RK, RVar, RAt, RNum, RSort, RHole, RAsk, RApp, RFun, RPi, RArrow, REx, RLet, RBin, RUn,
+  RAnn, RProj, RField, RIf, RMatch, RTup, RPair, RList, RBy, RHave, RShow, RCalc, RB, Alt, Tac,
+  oops
+)
+
+-- ------------------------------------------------------------------ places and names
+fn bind(cx: Cx, n: String, ty: Val) -> Cx = Cx {
+  locs: [Loc { ln: n, lty: ty, lval: None, limp: false, lbi: false }, ..cx.locs],
+  env: [var_(cx.n), ..cx.env], n: cx.n + 1
+}
+-- there, but not to be named
+fn bind_dark(cx: Cx, n: String, ty: Val) -> Cx = Cx {
+  locs: [Loc { ln: n, lty: ty, lval: None, limp: true, lbi: false }, ..cx.locs],
+  env: [var_(cx.n), ..cx.env], n: cx.n + 1
+}
+fn define(cx: Cx, n: String, ty: Val, v: Val) -> Cx = Cx {
+  locs: [Loc { ln: n, lty: ty, lval: Some(v), limp: false, lbi: false }, ..cx.locs],
+  env: [v, ..cx.env], n: cx.n + 1
+}
+fn local(cx: Cx, n: String) -> Option<(Int, Loc)> {
+  var i = 0; for l in cx.locs { if l.ln == n && !l.limp { return Some((i, l)) }; i += 1 }; None
+}
+var opens: List<String> = []
+let shorts: Dict.Dict<List<String>> = Dict.new()   -- constructors by their last name
+let fields: Dict.Dict<List<String>> = Dict.new()   -- of a structure: its projections
+let simps: Dict.Dict<Int> = Dict.new()             -- theorems marked for simp
+-- if not 0, names made later than this are not seen: for looking at old proofs again
+var horizon = 0
+fn seen(n: String) -> Option<Const> = match Kernel.find(n) {
+  Some(c) if !same(c, Kernel.gone) && (horizon == 0 || c.cno <= horizon) => Some(c), _ => None
+}
+fn global(n: String) -> Option<Const> {
+  match seen(n) { Some(c) => return Some(c), None => () }
+  for o in opens {
+    match seen(Str.concat([o, ".", n])) { Some(c) => return Some(c), None => () }
+  }
+  None
+}
+fn the(n: String) -> Const =
+  match global(n) { Some(c) => c, None => fail("the library lacks " ++ n) }
+fn head_name(v: Val) -> String = match whnf(v) { VN(HC(c), _) => c.cn, _ => "" }
+-- all the names a type goes by, while its definitions are unfolded one after the other
+fn heads(v0: Val) -> List<String> {
+  var v = force(v0); var r = []
+  loop {
+    match v {
+      VN(HC(c), _) => {
+        r = [c.cn, ..r]
+        match step(v) { Some(w) => { v = force(w) }, None => return List.rev(r) }
+      }
+      VPi(_, _, _) => return List.rev(["Function", ..r])
+      _ => return List.rev(r)
+    }
+  }
+}
+
+-- ------------------------------------------------------------------ holes
+var count = 0
+var made: List<Meta> = []                          -- since the current definition began
+type Post = { pcx: Int, pa: Val, pb: Val }
+var posts: List<Post> = []                         -- equations that could not be decided yet
+-- proofs by tactics, done when everything else is known
+var work: List<(Meta, List<Tac>)> = []
+fn new_meta(cx: Cx, ty: Val, pos: Int, kind: Int, name: String) -> Meta {
+  tick(); count += 1
+  let m = Meta { mid: count, mname: name, sol: None, mcx: cx, mty: ty, mpos: pos, mkind: kind }
+  made = [m, ..made]; m
+}
+-- a hole may use every name around it
+fn use_meta(m: Meta) -> Tm {
+  var args = []; var i = 0
+  for l in m.mcx.locs {
+    match l.lval { None => { args = [(V(i), false), ..args] }, _ => () }; i += 1
+  }
+  apps(M(m), args)
+}
+fn hole(cx: Cx, ty: Val, pos: Int) -> Tm = use_meta(new_meta(cx, ty, pos, 0, ""))
+fn fill(m: Meta, v: Val) { m.sol = Some(v); trail = [m, ..trail] }
+
+-- A value rewritten for another place: `ren` says which names (by level) may appear and what
+-- they are called there.
+-- names from level `from` on are bound inside the value itself
+type Ren = { from: Int, keep: List<(Int, Int)>, me: Int }
+fn rename(r: Ren, l: Int, to_: Int, v0: Val) -> Tm = match force(v0) {
+  VT(t) => rename(r, l, to_, now(t))
+  VU(n) => U(n)
+  VPi(b, a, c) => Pi(b, rename(r, l, to_, a), rename(r, l + 1, to_ + 1, inst(c, var_(l))))
+  VLam(b, a, c) => Lam(b, rename(r, l, to_, a), rename(r, l + 1, to_ + 1, inst(c, var_(l))))
+  VF(_, _) => shut()
+  VN(h, sp) => {
+    let ht = match h {
+      HV(i) => if i >= r.from then V(l - 1 - i)
+        else match List.find(r.keep, fn(p) fst(p) == i) {
+          Some((_, j)) => V(to_ - 1 - j), None => fail("out of reach")
+        }
+      HC(c) => C(c)
+      HM(m) => if m.mid == r.me then fail("around in a circle") else M(m)
+    }
+    List.foldr(sp, ht, fn(a, f) App(f, rename(r, l, to_, a.av), a.ai))
+  }
+}
+-- names that are not abbreviations, from the outside
+fn bounds(cx: Cx) -> List<(Int, Loc)> {
+  var r = []; var i = cx.n - 1
+  for l in cx.locs { match l.lval { None => { r = [(i, l), ..r] }, _ => () }; i -= 1 }
+  r
+}
+-- the closed function a hole stands for, given its body over the hole's own names (and `more`
+-- further arguments)
+fn abstracted(m: Meta, more: Int, body: fn(List<(Int, Int)>) -> Tm) -> Val {
+  let bs = bounds(m.mcx); var keep = []; var doms = []; var k = 0
+  for (lv, l) in bs {
+    doms = [
+      (ex(l.ln), rename(Ren { from: m.mcx.n, keep: keep, me: m.mid }, m.mcx.n, k, l.lty)),
+      ..doms
+    ]
+    keep = [(lv, k), ..keep]; k += 1
+  }
+  var ty = m.mty; var lv = m.mcx.n
+  for _ in 0..more {
+    match whnf(ty) {
+      VPi(b, a, c) => {
+        doms = [(b, rename(Ren { from: 1000000, keep: keep, me: m.mid }, lv, k, a)), ..doms]
+        keep = [(lv, k), ..keep]; ty = inst(c, var_(lv)); lv += 1; k += 1
+      }
+      _ => fail("too many arguments")
+    }
+  }
+  eval([], List.fold(doms, body(keep), fn(t, d) { let (b, a) = d; Lam(b, a, t) }))
+}
+-- give a hole its content, a term over the hole's own names
+fn assign(m: Meta, t: Tm) {
+  let v = eval(m.mcx.env, t)
+  fill(m, abstracted(m, 0, fn(keep)
+    rename(Ren { from: m.mcx.n, keep: keep, me: m.mid }, m.mcx.n, List.len(keep), v)
+  ))
+}
+
+-- hole m applied to sp shall be v. Possible at once if sp are different names.
+fn solve(l: Int, m: Meta, sp: List<Arg>, v: Val) -> Bool {
+  var keep = []; var ok = true; var k = List.len(sp) - 1; let nb = List.len(bounds(m.mcx))
+  for a in sp {
+    match force(a.av) {
+      VN(HV(i), []) => {
+        if List.any(keep, fn(p) fst(p) == i) { ok = false }; keep = [(i, k), ..keep]
+      }
+      _ => { ok = false }
+    }
+    k -= 1
+  }
+  if !ok || List.len(sp) < nb {
+    posts = [Post { pcx: l, pa: VN(HM(m), sp), pb: v }, ..posts]; return true
+  }
+  let n = List.len(sp)
+  match attempt(fn() {
+    let body = rename(Ren { from: l, keep: keep, me: m.mid }, l, n, v)
+    abstracted(m, n - nb, fn(_) body)
+  }) {
+    Ok(s) => { fill(m, s); true }
+    Err(_) => {
+      -- perhaps v only looks as if it used something out of reach
+      let w = whnf(v)
+      if same(w, v) then false
+      else match attempt(fn() {
+        let body = rename(Ren { from: l, keep: keep, me: m.mid }, l, n, w)
+        abstracted(m, n - nb, fn(_) body)
+      }) { Ok(s) => { fill(m, s); true }, Err(_) => false }
+    }
+  }
+}
+fn unify(l: Int, a: Val, b: Val) -> Bool {
+  let mark = trail; let ps = posts
+  if conv(solve, l, a, b) && settle(false) then true else { undo(mark); posts = ps; false }
+}
+-- look again at the equations that were put aside
+fn settle(last: Bool) -> Bool {
+  var again = true
+  while again {
+    again = false; let todo = posts; posts = []
+    for p in todo {
+      let t = trail
+      if !conv(solve, p.pcx, p.pa, p.pb) { return false }
+      if !same(t, trail) { again = true }
+    }
+    if !again && last && !List.is_empty(posts) { -- guess: f x = g y is solved by f = g, x = y
+      let p = List.head(posts); posts = List.tail(posts)
+      if first_order(p) { again = true } else { posts = [p, ..posts]; return false }
+    }
+  }
+  true
+}
+fn first_order(p: Post) -> Bool = match (force(p.pa), force(p.pb)) {
+  (VN(HM(m), [a, ..r]), VN(h, [b, ..q])) => conv(solve, p.pcx, VN(HM(m), r), VN(h, q))
+    && conv(solve, p.pcx, a.av, b.av)
+  _ => false
+}
+
+-- a may be used where b is wanted
+fn fits(l: Int, a0: Val, b0: Val) -> Bool {
+  let a = whnf(a0); let b = whnf(b0)
+  match (a, b) {
+    (VU(i), VU(j)) => i <= j
+    (VPi(_, s, c), VPi(_, t, d)) => {
+      let x = var_(l); unify(l, s, t) && fits(l + 1, inst(c, x), inst(d, x))
+    }
+    _ => unify(l, a0, b0)
+  }
+}
+
+-- ------------------------------------------------------------------ terms
+fn wrong(cx: Cx, pos: Int, t: Tm, have: Val, want: Val) -> a = oops(pos, Str.concat([
+  Pretty.show(Pretty.names(cx), quote(cx.n, eval(cx.env, t))), "\n  is of type  ",
+  Pretty.val(cx, have), "\n  but this is needed:  ", Pretty.val(cx, want)
+]))
+fn app1(cx: Cx, t: Tm, a: Tm, i: Bool) -> Tm = App(t, a, i)
+
+fn check(cx: Cx, e: Rx, want: Val) -> Tm {
+  match e.k {
+    RHole => return hole(cx, want, e.p)
+    RAsk => return use_meta(new_meta(cx, want, e.p, 1, "goal"))
+    RBy(ts) => {
+      let m = new_meta(cx, want, e.p, 2, ""); work = [(m, ts), ..work]; return use_meta(m)
+    }
+    RFun(bs, b) => return check_fun(cx, bs, b, want, e)
+    RLet(n, ty, v, b) => {
+      let (vt, t) = with_type(cx, ty, v); let vv = eval(cx.env, vt)
+      return Let(ex(n), quote(cx.n, t), vt, check(define(cx, n, t, vv), b, want))
+    }
+    RHave(n, ty, v, b) => {
+      let (vt, t) = with_type(cx, ty, v)
+      return App(Lam(ex(n), quote(cx.n, t), check(bind(cx, n, t), b, want)), vt, false)
+    }
+    RTup(xs) => return tuple(cx, e, xs, want)
+    RMatch(es, as_) => return match_(cx, es, as_, want, e.p)
+    RIf(c, a, b) => {
+      let ct = check(cx, c, con(the("Bool"))); let at = check(cx, a, want)
+      let bt = check(cx, b, want)
+      return apps(
+        C(the("cond")), [(quote(cx.n, want), true), (ct, false), (at, false), (bt, false)]
+      )
+    }
+    RCalc(cs) => {
+      let (t, ty) = calc(cx, cs)
+      if !fits(cx.n, ty, want) { wrong(cx, e.p, t, ty, want) }
+      return t
+    }
+    RNum(n) => match head_name(want) {
+      "" => ()
+      "Nat" => return numeral(n)
+      h => match global(h ++ ".ofNat") {
+        Some(c) => return App(C(c), numeral(n), false), None => ()
+      }
+    }
+    RList(xs) => match whnf(want) {
+      VN(HC(c), [a]) if c.cn == "List" => {
+        let at = quote(cx.n, a.av)
+        return List.foldr(xs, App(C(the("List.nil")), at, true), fn(x, r)
+          apps(C(the("List.cons")), [(at, true), (check(cx, x, a.av), false), (r, false)])
+        )
+      }
+      _ => ()
+    }
+    RVar(s) => match local(cx, s) {
+      None => match pick(s, want) {
+        Some(c) => {
+          let (t, ty) = spread(cx, C(c), type_of(c), [], Some(want), e.p)
+          if !fits(cx.n, ty, want) { wrong(cx, e.p, t, ty, want) }
+          return t
+        }
+        None => ()
+      }
+      _ => ()
+    }
+    _ => ()
+  }
+  -- a function type with arguments that may be left out: take them first
+  match whnf(want) {
+    VPi(b, a, c) if b.bi && !is_at(e) => {
+      let q = bind_dark(cx, b.bn, a)
+      return Lam(b, quote(cx.n, a), check(q, e, inst(c, var_(cx.n))))
+    }
+    _ => ()
+  }
+  let (t, ty) = infer_to(cx, e, Some(want))
+  if fits(cx.n, ty, want) { return t }
+  -- a yes-or-no value where a statement is wanted: that it is yes
+  match (whnf(ty), whnf(want)) {
+    (VN(HC(c), []), VU(0)) if c.cn == "Bool" =>
+      return apps(C(the("Eq")), [(C(c), true), (t, false), (C(the("Bool.true")), false)])
+    _ => ()
+  }
+  wrong(cx, e.p, t, ty, want)
+}
+fn is_at(e: Rx) -> Bool = match e.k { RAt(_) => true, RApp(f, _) => is_at(f), _ => false }
+fn with_type(cx: Cx, ty: Option<Rx>, v: Rx) -> (Tm, Val) = match ty {
+  Some(t) => { let (tt, _) = sort(cx, t); let tv = eval(cx.env, tt); (check(cx, v, tv), tv) }
+  None => infer(cx, v)
+}
+fn sort(cx: Cx, e: Rx) -> (Tm, Int) {
+  let (t, ty) = infer(cx, e)
+  match whnf(ty) {
+    VU(n) => (t, n)
+    VN(HM(_), _) => { ignore(unify(cx.n, ty, VU(1))); (t, 1) }
+    VN(HC(c), []) if c.cn == "Bool" =>
+      (apps(C(the("Eq")), [(C(c), true), (t, false), (C(the("Bool.true")), false)]), 0)
+    _ =>
+      oops(e.p, Str.concat([Pretty.show(Pretty.names(cx), t), " is not a type or a statement"]))
+  }
+}
+fn check_fun(cx: Cx, bs: List<RB>, b: Rx, want: Val, e: Rx) -> Tm = match bs {
+  [] => check(cx, b, want)
+  [x, ..r] => match whnf(want) {
+    VPi(q, a, c) => {
+      if q.bi && !x.bimp {
+        let k = bind_dark(cx, q.bn, a)
+        return Lam(q, quote(cx.n, a), check_fun(k, bs, b, inst(c, var_(cx.n)), e))
+      }
+      match x.btype {
+        Some(t) => {
+          let (tt, _) = sort(cx, t)
+          if !unify(cx.n, eval(cx.env, tt), a) {
+            oops(x.bpos, Str.concat([
+              x.bname, " is given the type ", Pretty.show(Pretty.names(cx), tt),
+              " but must have ", Pretty.val(cx, a)
+            ]))
+          }
+        }
+        None => ()
+      }
+      Lam(Bind { bn: x.bname, bi: q.bi }, quote(cx.n, a), check_fun(
+        bind(cx, x.bname, a), r, b, inst(c, var_(cx.n)), e
+      ))
+    }
+    VN(HM(_), _) => {
+      let (t, ty) = infer_fun(cx, bs, b)
+      if !fits(cx.n, ty, want) { wrong(cx, e.p, t, ty, want) }
+      t
+    }
+    _ => oops(e.p, "a function is given where this is needed:  " ++ Pretty.val(cx, want))
+  }
+}
+fn infer_fun(cx: Cx, bs: List<RB>, b: Rx) -> (Tm, Val) = match bs {
+  [] => infer(cx, b)
+  [x, ..r] => {
+    let a = match x.btype { Some(t) => fst(sort(cx, t)), None => hole(cx, VU(1), x.bpos) }
+    let av = eval(cx.env, a); let k = bind(cx, x.bname, av); let (t, ty) = infer_fun(k, r, b)
+    let q = Bind { bn: x.bname, bi: x.bimp }
+    (Lam(q, a, t), VPi(q, av, CT(cx.env, quote(k.n, ty))))
+  }
+}
+fn numeral(n: Int) -> Tm {
+  var t = C(the("Nat.zero")); let s = C(the("Nat.succ"))
+  if n > 2000 { fail("numbers are written with strokes here; this one is too long") }
+  for _ in 0..n { t = App(s, t, false) }
+  t
+}
+-- the constant a bare name stands for; constructors may be called by their last name, the
+-- wanted type decides between them
+fn pick(s: String, want: Val) -> Option<Const> = match global(s) {
+  Some(c) => Some(c)
+  None => match Dict.get(shorts, s) {
+    None => None
+    Some(ns) => {
+      let h = result_head(want, 0)
+      match List.find(ns, fn(n) Str.starts(n, h ++ ".") && is_some(global(n))) {
+        Some(n) => global(n)
+        None =>
+          match List.find(ns, fn(n) is_some(global(n))) { Some(n) => global(n), None => None }
+      }
+    }
+  }
+}
+fn result_head(v: Val, l: Int) -> String = match whnf(v) {
+  VPi(_, _, c) => result_head(inst(c, var_(1000000 + l)), l + 1), VN(HC(c), _) => c.cn, _ => "?"
+}
+
+fn infer(cx: Cx, e: Rx) -> (Tm, Val) = infer_to(cx, e, None)
+fn infer_to(cx: Cx, e: Rx, want: Option<Val>) -> (Tm, Val) = match e.k {
+  RVar(_) => head_app(cx, e, [], want)
+  RAt(_) => head_app(cx, e, [], want)
+  RApp(f, xs) => head_app(cx, f, xs, want)
+  RProj(_, _) => head_app(cx, e, [], want)
+  RField(_, _) => head_app(cx, e, [], want)
+  RNum(n) => (numeral(n), con(the("Nat")))
+  RSort(n) => (U(n), VU(n + 1))
+  RArrow(a, b) => {
+    let (at, i) = sort(cx, a); let (bt, j) = sort(bind_dark(cx, "a", eval(cx.env, at)), b)
+    (Pi(ex("a"), at, bt), VU(if j == 0 then 0 else max(i, j)))
+  }
+  RPi(bs, b) => pi(cx, bs, b)
+  REx(bs, b) => exists_(cx, bs, b)
+  RAnn(a, t) => { let (tt, _) = sort(cx, t); let tv = eval(cx.env, tt); (check(cx, a, tv), tv) }
+  RShow(t, a) => {
+    let (tt, _) = sort(cx, t); let tv = eval(cx.env, tt); (check(cx, a, tv), tv)
+  }
+  RBin(s, a, b) => binary(cx, s, a, b, want, e.p)
+  RUn("¬", a) => (App(C(the("Not")), check(cx, a, VU(0)), false), VU(0))
+  RUn(_, a) => { let b = con(the("Bool")); (App(C(the("not")), check(cx, a, b), false), b) }
+  RPair(xs) => pair(cx, xs, want)
+  RFun(bs, b) => infer_fun(cx, bs, b)
+  RCalc(cs) => calc(cx, cs)
+  RLet(n, ty, v, b) => {
+    let (vt, t) = with_type(cx, ty, v); let q = define(cx, n, t, eval(cx.env, vt))
+    let (bt, bty) = infer(q, b); (Let(ex(n), quote(cx.n, t), vt, bt), bty)
+  }
+  RList([x, ..r]) => {
+    let (xt, ty) = infer(cx, x); let a = quote(cx.n, ty)
+    let l = VN(HC(the("List")), [Arg { av: ty, ai: false }])
+    (
+      apps(C(the("List.cons")), [
+        (a, true), (xt, false), (check(cx, Rx { p: e.p, e: e.e, k: RList(r) }, l), false)
+      ]),
+      l
+    )
+  }
+  RIf(c, a, b) => {
+    let ct = check(cx, c, con(the("Bool"))); let (at, ty) = infer(cx, a)
+    let bt = check(cx, b, ty)
+    (apps(C(the("cond")), [(quote(cx.n, ty), true), (ct, false), (at, false), (bt, false)]), ty)
+  }
+  _ => match want {
+    Some(w) => (check(cx, e, w), w)
+    None => { let t = hole(cx, VU(1), e.p); let tv = eval(cx.env, t); (check(cx, e, tv), tv) }
+  }
+}
+fn pi(cx: Cx, bs: List<RB>, b: Rx) -> (Tm, Val) = match bs {
+  [] => { let (t, n) = sort(cx, b); (t, VU(n)) }
+  [x, ..r] => {
+    let (a, i) = match x.btype { Some(t) => sort(cx, t), None => (hole(cx, VU(1), x.bpos), 1) }
+    let (c, s) = pi(bind(cx, x.bname, eval(cx.env, a)), r, b)
+    let j = match s { VU(j) => j, _ => 1 }
+    (Pi(Bind { bn: x.bname, bi: x.bimp }, a, c), VU(if j == 0 then 0 else max(i, j)))
+  }
+}
+fn exists_(cx: Cx, bs: List<RB>, b: Rx) -> (Tm, Val) = match bs {
+  [] => { let (t, _) = sort(cx, b); (t, VU(0)) }
+  [x, ..r] => {
+    let a = match x.btype { Some(t) => fst(sort(cx, t)), None => hole(cx, VU(1), x.bpos) }
+    let (c, _) = exists_(bind(cx, x.bname, eval(cx.env, a)), r, b)
+    (apps(C(the("Exists")), [(a, true), (Lam(ex(x.bname), a, c), false)]), VU(0))
+  }
+}
+-- which of two sides says more about its type
+fn vague(e: Rx) -> Bool = match e.k {
+  RNum(_) => true
+  RHole => true
+  RAsk => true
+  RFun(_, _) => true
+  RList([]) => true
+  RTup(_) => true
+  RBin(s, a, b) => s != "=" && vague(a) && vague(b)
+  RVar(s) => is_some(Dict.get(shorts, s)) && s != "true" && s != "false"
+  _ => false
+}
+fn sides(cx: Cx, a: Rx, b: Rx) -> (Tm, Tm, Val) =
+  if vague(a) && !vague(b) {
+    let (bt, ty) = infer(cx, b); let at = check(cx, a, ty); (at, bt, ty)
+  }
+  else { let (at, ty) = infer(cx, a); let bt = check(cx, b, ty); (at, bt, ty) }
+let words = {
+  let d = Dict.new()
+  for (s, n) in [
+    ("+", "add"), ("-", "sub"), ("*", "mul"), ("/", "div"), ("%", "mod"), ("^", "pow"),
+    ("++", "append"), ("<", "lt"), ("≤", "le")
+  ] { Dict.put(d, s, n) }
+  d
+}
+fn binary(cx: Cx, s: String, a: Rx, b: Rx, want: Option<Val>, pos: Int) -> (Tm, Val) {
+  fn two(n, x, y) = apps(C(the(n)), [(x, false), (y, false)])
+  match s {
+    "∧" => return (two("And", check(cx, a, VU(0)), check(cx, b, VU(0))), VU(0))
+    "∨" => return (two("Or", check(cx, a, VU(0)), check(cx, b, VU(0))), VU(0))
+    "↔" => return (two("Iff", check(cx, a, VU(0)), check(cx, b, VU(0))), VU(0))
+    "=" => {
+      let (x, y, ty) = sides(cx, a, b)
+      return (apps(C(the("Eq")), [(quote(cx.n, ty), true), (x, false), (y, false)]), VU(0))
+    }
+    "≠" => {
+      let (x, y, ty) = sides(cx, a, b)
+      return (apps(C(the("Ne")), [(quote(cx.n, ty), true), (x, false), (y, false)]), VU(0))
+    }
+    "×" => return (two("Prod", check(cx, a, VU(1)), check(cx, b, VU(1))), VU(1))
+    "&&" => {
+      let t = con(the("Bool")); return (two("and", check(cx, a, t), check(cx, b, t)), t)
+    }
+    "||" => {
+      let t = con(the("Bool")); return (two("or", check(cx, a, t), check(cx, b, t)), t)
+    }
+    "^^" => {
+      let t = con(the("Bool")); return (two("xor", check(cx, a, t), check(cx, b, t)), t)
+    }
+    "::" => return head_app(
+      cx, Rx { p: pos, e: pos, k: RVar("List.cons") }, [(false, a), (false, b)], want
+    )
+    "∘" => return head_app(
+      cx, Rx { p: pos, e: pos, k: RVar("comp") }, [(false, a), (false, b)], want
+    )
+    "▸" => return head_app(
+      cx, Rx { p: pos, e: pos, k: RVar("Eq.subst'") }, [(false, a), (false, b)], want
+    )
+    ">" => return binary(cx, "<", b, a, want, pos)
+    "≥" => return binary(cx, "≤", b, a, want, pos)
+    _ => ()
+  }
+  let (x, y, ty) = match want {
+    Some(w) if s != "<" && s != "≤" && vague(a) && vague(b) && head_name(w) != "" =>
+      (check(cx, a, w), check(cx, b, w), w)
+    _ => sides(cx, a, b)
+  }
+  let h = match head_name(ty) {
+    "" => { ignore(unify(cx.n, ty, con(the("Nat")))); head_name(ty) }, h => h
+  }
+  match (Dict.get(words, s), h) {
+    (Some(w), h) if h != "" => match global(Str.concat([h, ".", w])) {
+      Some(c) => {
+        let (t, r) = spread(cx, C(c), type_of(c), [], None, pos)
+        let t2 = App(App(t, x, false), y, false)
+        match whnf(r) {
+          VPi(_, p, q) => {
+            ignore(unify(cx.n, p, ty))
+            match whnf(inst(q, eval(cx.env, x))) {
+              VPi(_, _, q2) => (t2, inst(q2, eval(cx.env, y))), _ => fail("odd operator")
+            }
+          }
+          _ => fail("odd operator")
+        }
+      }
+      None => oops(
+        pos, Str.concat(["there is no ", s, " for ", h, ": ", h, ".", w, " is not defined"])
+      )
+    }
+    _ => oops(pos, "it is not clear what " ++ s ++ " means here")
+  }
+}
+fn pair(cx: Cx, xs: List<Rx>, want: Option<Val>) -> (Tm, Val) = match xs {
+  [x] => match want { Some(w) => (check(cx, x, w), w), None => infer(cx, x) }
+  [x, ..r] => {
+    let (wa, wb) = match want {
+      Some(w) => match whnf(w) {
+        VN(HC(c), [b, a]) if c.cn == "Prod" => (Some(a.av), Some(b.av)), _ => (None, None)
+      }
+      None => (None, None)
+    }
+    let (xt, a) = match wa { Some(w) => (check(cx, x, w), w), None => infer(cx, x) }
+    let (rt, b) = pair(cx, r, wb)
+    (
+      apps(C(the("Prod.mk")), [
+        (quote(cx.n, a), true), (quote(cx.n, b), true), (xt, false), (rt, false)
+      ]),
+      VN(HC(the("Prod")), [Arg { av: b, ai: false }, Arg { av: a, ai: false }])
+    )
+  }
+  [] => fail("an empty pair")
+}
+-- ⟨a, b, c⟩: whatever single constructor the wanted type has
+fn tuple(cx: Cx, e: Rx, xs: List<Rx>, want: Val) -> Tm = match whnf(want) {
+  VN(HC(c), sp) => match c.ck {
+    KInd(i) => match i.cons {
+      [k] => {
+        let n = List.head(i.nf)
+        let ys =
+          if List.len(xs) > n && n > 0 then {
+            let (a, b) = split_at(xs, n - 1)
+            List.append(a, [Rx { p: (List.head(b)).p, e: e.e, k: RTup(b) }])
+          }
+          else xs
+        let (t, ty) =
+          spread(cx, C(k), type_of(k), List.map(ys, fn(y) (false, y)), Some(want), e.p)
+        if !fits(cx.n, ty, want) { wrong(cx, e.p, t, ty, want) }
+        t
+      }
+      _ => oops(e.p, Str.concat(
+        ["⟨ ⟩ needs a type with one constructor, not ", Pretty.val(cx, want)]
+      ))
+    }
+    _ => oops(e.p, "⟨ ⟩ does not fit  " ++ Pretty.val(cx, want))
+  }
+  _ => oops(e.p, "it is not clear what ⟨ ⟩ should make here")
+}
+-- a name or other head with arguments
+fn head_app(cx: Cx, f: Rx, xs: List<(Bool, Rx)>, want: Option<Val>) -> (Tm, Val) = match f.k {
+  RVar(s) => match local(cx, s) {
+    Some((i, l)) => spread(cx, V(i), l.lty, xs, want, f.p)
+    None => match pick(s, match want {
+      Some(w) if List.is_empty(xs) => w, Some(w) => w, None => VU(0)
+    }) {
+      Some(c) => spread(cx, C(c), type_of(c), xs, want, f.p)
+      None => dotted(cx, f, s, xs, want)
+    }
+  }
+  RAt(s) => {
+    let (t, ty) = match local(cx, s) {
+      Some((i, l)) => (V(i), l.lty)
+      None => match pick(s, VU(0)) { Some(c) => (C(c), type_of(c)), None => unknown(f.p, s) }
+    }
+    plain_args(cx, t, ty, xs, f.p)
+  }
+  RProj(a, n) => {
+    let (t, ty) = infer(cx, a); let h = head_name(ty)
+    match Dict.get(fields, h) {
+      Some(ps) if n <= List.len(ps) =>
+        method(cx, the(List.nth(ps, n - 1)), t, ty, h, xs, want, f.p)
+      _ => oops(f.p, Str.concat([
+        "there is no part number ", Str.of_int(n), " of something of type ", Pretty.val(cx, ty)
+      ]))
+    }
+  }
+  RField(a, m) => { let (t, ty) = infer(cx, a); field(cx, t, ty, m, xs, want, f.p) }
+  RApp(g, ys) => head_app(cx, g, List.append(ys, xs), want)
+  _ => { let (t, ty) = infer(cx, f); spread(cx, t, ty, xs, want, f.p) }
+}
+fn unknown(p: Int, s: String) -> a = oops(p, "nothing here is called " ++ s)
+fn dotted(cx: Cx, f: Rx, s: String, xs: List<(Bool, Rx)>, want: Option<Val>) -> (Tm, Val) {
+  -- h.symm where h is a local name
+  let i = Str.index(s, '.', 0); if i < 0 { unknown(f.p, s) }
+  match local(cx, Str.sub(s, 0, i)) {
+    Some((j, l)) => {
+      let (t, ty) = spread(cx, V(j), l.lty, [], None, f.p)
+      let parts = Str.split(Str.from(s, i + 1), '.'); var t1 = t; var ty1 = ty; var k = 0
+      let n = List.len(parts)
+      for m in parts {
+        k += 1
+        let (a, b) =
+          field(cx, t1, ty1, m, if k == n then xs else [], if k == n then want else None, f.p)
+        t1 = a; ty1 = b
+      }
+      (t1, ty1)
+    }
+    None => unknown(f.p, s)
+  }
+}
+fn field(
+  cx: Cx, t: Tm, ty: Val, m: String, xs: List<(Bool, Rx)>, want: Option<Val>, p: Int
+) -> (Tm, Val) {
+  for h in heads(ty) {
+    match global(Str.concat([h, ".", m])) {
+      Some(c) => return method(cx, c, t, ty, h, xs, want, p), None => ()
+    }
+  }
+  oops(p, Str.concat([m, " is not known for something of type ", Pretty.val(cx, ty)]))
+}
+-- T.f applied so that t becomes its first argument of type T
+fn method(
+  cx: Cx, c: Const, t: Tm, ty: Val, h: String, xs0: List<(Bool, Rx)>, want: Option<Val>, p: Int
+) -> (Tm, Val) {
+  -- arguments before it are taken from those that follow
+  var f = C(c); var fy = type_of(c); var xs = xs0
+  loop {
+    match whnf(fy) {
+      VPi(b, a, r) =>
+        if !b.bi && List.contains(heads(a), h) {
+          if !unify(cx.n, a, ty) { oops(p, c.cn ++ " does not fit here") }
+          return spread(cx, App(f, t, false), inst(r, eval(cx.env, t)), xs, want, p)
+        }
+        else {
+          let x = match xs {
+            [(imp, e), ..q] if b.bi == imp => { xs = q; check(cx, e, a) }, _ => hole(cx, a, p)
+          }
+          f = App(f, x, b.bi); fy = inst(r, eval(cx.env, x))
+        }
+      _ => oops(p, c.cn ++ " takes no such argument")
+    }
+  }
+}
+fn plain_args(cx: Cx, t0: Tm, ty0: Val, xs: List<(Bool, Rx)>, p: Int) -> (Tm, Val) {
+  var t = t0; var ty = ty0
+  for (_, x) in xs {
+    match whnf(ty) {
+      VPi(b, a, c) => {
+        let y = check(cx, x, a); t = App(t, y, b.bi); ty = inst(c, eval(cx.env, y))
+      }
+      _ => oops(x.p, "too many arguments")
+    }
+  }
+  (t, ty)
+}
+fn late(e: Rx) -> Bool = match e.k {
+  RFun(_, _) => true
+  RBy(_) => true
+  RTup(_) => true
+  RMatch(_, _) => true
+  RCalc(_) => true
+  RList(_) => true
+  RNum(_) => true
+  RVar(s) => is_some(Dict.get(shorts, s))
+  _ => false
+}
+-- Apply t to arguments, putting holes where they are left out. Arguments whose meaning depends
+-- on what is wanted come last.
+fn spread(
+  cx: Cx, t0: Tm, ty0: Val, args: List<(Bool, Rx)>, want: Option<Val>, p: Int
+) -> (Tm, Val) {
+  var t = t0; var ty = ty0; var xs = args; var after = []
+  loop {
+    match whnf(ty) {
+      VPi(b, a, c) => {
+        match xs {
+          [(imp, x), ..r] if !b.bi || imp => {
+            let y = if late(x) then hole(cx, a, x.p) else check(cx, x, a)
+            if late(x) { after = [(y, x, a), ..after] }
+            t = App(t, y, b.bi); ty = inst(c, eval(cx.env, y)); xs = r
+          }
+          _ =>
+            if b.bi && (!List.is_empty(xs) || !wants_implicit(want)) {
+              let y = hole(cx, a, p); t = App(t, y, true); ty = inst(c, eval(cx.env, y))
+            }
+            else { break }
+        }
+      }
+      -- go on with what was assumed: the equation may have been put aside
+      VN(HM(_), _) if !List.is_empty(xs) => {
+        let a = hole(cx, VU(1), p); let av = eval(cx.env, a); let q = bind(cx, "x", av)
+        let b = hole(q, VU(1), p); let f = VPi(ex("x"), av, CT(cx.env, b))
+        if !unify(cx.n, ty, f) { oops(p, "this cannot be applied") }
+        ty = f
+      }
+      _ => match xs {
+        [(_, x), .._] => oops(x.p, Str.concat([
+          Pretty.show(Pretty.names(cx), quote(cx.n, eval(cx.env, t))),
+          " takes no more arguments; it is of type  ", Pretty.val(cx, ty)
+        ]))
+        [] => break
+      }
+    }
+  }
+  match want {
+    Some(w) if !List.is_empty(after) => { ignore(attempt(fn() fits(cx.n, ty, w))) }, _ => ()
+  }
+  for (y, x, a) in List.rev(after) {
+    let v = check(cx, x, a)
+    if !unify(cx.n, eval(cx.env, y), eval(cx.env, v)) {
+      oops(x.p, "this argument does not fit")
+    }
+  }
+  (t, ty)
+}
+fn wants_implicit(w: Option<Val>) -> Bool =
+  match w { Some(v) => (match whnf(v) { VPi(b, _, _) => b.bi, _ => false }), None => false }
+fn eq_parts(v: Val) -> Option<(Val, Val, Val)> =
+  match whnf(v) { VN(HC(c), [b, a, t]) if c.cn == "Eq" => Some((t.av, a.av, b.av)), _ => None }
+-- a = b := why, _ = c := why, ...
+fn calc(cx: Cx, cs: List<(Rx, Rx)>) -> (Tm, Val) {
+  var acc = None
+  for (s, w) in cs {
+    let st = match (acc, s.k) {
+      (Some((_, ty)), RBin(o, l, r)) if (match l.k { RHole => true, _ => false }) =>
+        match eq_parts(ty) {
+          Some((t, _, b)) => {
+            let (x, y) = (quote(cx.n, b), check(cx, r, t))
+            apps(C(the("Eq")), [(quote(cx.n, t), true), (x, false), (y, false)])
+          }
+          None => fst(sort(cx, s))
+        }
+      _ => fst(sort(cx, s))
+    }
+    let sv = eval(cx.env, st); let pf = check(cx, w, sv)
+    acc = match acc {
+      None => Some((pf, sv))
+      Some((q, qv)) => match (eq_parts(qv), eq_parts(sv)) {
+        (Some((t, a, b)), Some((_, b2, c))) => {
+          if !unify(cx.n, b, b2) {
+            oops(s.p, "this step does not begin where the last one ended")
+          }
+          Some((
+            apps(C(the("Eq.trans")), [
+              (quote(cx.n, t), true), (quote(cx.n, a), true), (quote(cx.n, b), true),
+              (quote(cx.n, c), true), (q, false), (pf, false)
+            ]),
+            VN(HC(the("Eq")), [Arg { av: c, ai: false }, Arg { av: a, ai: false }, Arg {
+              av: t, ai: true
+            }])
+          ))
+        }
+        _ => oops(s.p, "steps must be equations")
+      }
+    }
+  }
+  unwrap(acc, "an empty calculation")
+}
+
+-- ------------------------------------------------------------------ patterns
+-- What a pattern written as a term means for a value of type ty: a pattern, with the names it
+-- binds in order.
+type Pn = NV(String) | NC(Const, List<Pn>)
+fn pattern(cx: Cx, e: Rx, ty: Val) -> Pn {
+  let h = head_name(ty)
+  fn ctor(n: String, xs: List<Rx>) -> Pn {
+    let c = unwrap(global(n), n)
+    let i = match c.ck { KCon(i, _) => i, _ => oops(e.p, n ++ " is not a constructor") }
+    if i.ind != h {
+      oops(e.p, Str.concat([Pretty.name_of(c), " does not make ", Pretty.val(cx, ty)]))
+    }
+    let ts = field_types(cx, c, i, ty)
+    if List.len(ts) != List.len(xs) {
+      oops(e.p, Str.concat([
+        Pretty.name_of(c), " has ", Str.of_int(List.len(ts)), " parts, not ",
+        Str.of_int(List.len(xs))
+      ]))
+    }
+    NC(c, List.map2(xs, ts, fn(x, t) pattern(cx, x, t)))
+  }
+  match e.k {
+    RHole => NV("_")
+    RVar(s) => if s == "Unit.unit" { ctor(s, []) }
+      else if h != "" && is_ctor(h ++ "." ++ s) { ctor(h ++ "." ++ s, []) }
+      else if is_ctor(s) { ctor(s, []) }
+      else { NV(s) }
+    RApp(f, xs) => match f.k {
+      RVar(s) => ctor(if is_ctor(h ++ "." ++ s) then h ++ "." ++ s else s, List.map(xs, snd))
+      _ => oops(e.p, "this is not a pattern")
+    }
+    RNum(n) => {
+      var q = NC(the("Nat.zero"), []); for _ in 0..n { q = NC(the("Nat.succ"), [q]) }; q
+    }
+    RBin("+", a, b) => match b.k {
+      RNum(n) => {
+        var q = pattern(cx, a, ty); for _ in 0..n { q = NC(the("Nat.succ"), [q]) }; q
+      }
+      _ => oops(e.p, "this is not a pattern")
+    }
+    RBin("::", a, b) => ctor("List.cons", [a, b])
+    RList(xs) => List.foldr(xs, NC(the("List.nil"), []), fn(x, r) {
+      let el = match whnf(ty) { VN(_, [a, .._]) => a.av, _ => VU(0) }
+      NC(the("List.cons"), [pattern(cx, x, el), r])
+    })
+    RPair([a, b]) => ctor("Prod.mk", [a, b])
+    RPair([a, ..r]) => ctor("Prod.mk", [a, Rx { p: e.p, e: e.e, k: RPair(r) }])
+    RTup(xs) => match whnf(ty) {
+      VN(HC(c), _) => match c.ck {
+        KInd(i) => match i.cons {
+          [k] => {
+            let n = List.head(i.nf)
+            ctor(
+              k.cn,
+              if List.len(xs) > n && n > 0 then {
+                let (a, b) = split_at(xs, n - 1)
+                List.append(a, [Rx { p: e.p, e: e.e, k: RTup(b) }])
+              }
+              else xs
+            )
+          }
+          _ => oops(e.p, "⟨ ⟩ needs a type with one constructor")
+        }
+        _ => oops(e.p, "⟨ ⟩ does not fit here")
+      }
+      _ => oops(e.p, "⟨ ⟩ does not fit here")
+    }
+    _ => oops(e.p, "this is not a pattern")
+  }
+}
+fn is_ctor(n: String) -> Bool =
+  match global(n) { Some(c) => (match c.ck { KCon(_, _) => true, _ => false }), None => false }
+fn params(i: Ind, ty: Val) -> List<Arg> =
+  match whnf(ty) { VN(_, sp) => List.take(List.rev(sp), i.np), _ => [] }
+fn field_types(cx: Cx, c: Const, i: Ind, ty: Val) -> List<Val> {
+  var t = type_of(c)
+  for a in params(i, ty) { t = match whnf(t) { VPi(_, _, r) => inst(r, a.av), _ => t } }
+  var r = []; var l = cx.n + 500000
+  loop {
+    match whnf(t) {
+      VPi(_, a, q) => { r = [a, ..r]; t = inst(q, var_(l)); l += 1 }, _ => return List.rev(r)
+    }
+  }
+}
+
+-- Rows of patterns against values, taken apart from the left. `leaf` finishes a row whose
+-- patterns are all plain names.
+-- pattern, value, type still to do; names bound so far, the last first
+type Row = { rps: List<(Pn, Val, Val)>, rgot: List<(String, Val, Val)>, rid: Int }
+type Goal = fn(Cx, Row, Val) -> Tm
+fn cases(cx: Cx, rows: List<Row>, want: Val, leaf: Goal, pos: Int, miss: fn(Cx) -> a) -> Tm =
+  match rows {
+    [] => { miss(cx); fail("a case is missing") }
+    [r, .._] => match List.find(r.rps, fn(p) {
+      let (q, _, _) = p; match q { NC(_, _) => true, _ => false }
+    }) {
+      None => leaf(
+        cx,
+        Row {
+          ..r,
+          rgot: List.fold(r.rps, r.rgot, fn(g, p) {
+            let (q, v, t) = p; match q { NV(n) => [(n, v, t), ..g], _ => g }
+          })
+        },
+        want
+      )
+      Some((_, v, ty)) => split(cx, rows, v, ty, want, leaf, pos, miss)
+    }
+  }
+fn split(
+  cx: Cx, rows: List<Row>, v: Val, ty: Val, want: Val, leaf: Goal, pos: Int, miss: fn(Cx) -> a
+) -> Tm {
+  let i = match whnf(ty) {
+    VN(HC(c), _) => match c.ck { KInd(i) => i, _ => oops(pos, "this cannot be taken apart") }
+    _ => oops(pos, "this cannot be taken apart: its type is not known")
+  }
+  if i.ni > 0 { oops(pos, "things of type " ++ i.ind ++ " can only be taken apart by tactics") }
+  let rec = unwrap(i.rec, "recursor"); let ps = params(i, ty)
+  let mot = match force(v) {
+    VN(HV(k), []) => {
+      let wt = quote(cx.n, want)
+      VLam(ex("t"), ty, CF(fn(x) eval(replace(cx.env, cx.n - 1 - k, x), wt)))
+    }
+    _ => VLam(ex("t"), ty, CF(fn(_) want))
+  }
+  var t = List.fold(ps, C(rec), fn(t, a) App(t, quote(cx.n, a.av), true)); var rt = type_of(rec)
+  for a in ps { rt = match whnf(rt) { VPi(_, _, c) => inst(c, a.av), _ => rt } }
+  t = App(t, quote(cx.n, mot), false)
+  rt = match whnf(rt) { VPi(_, _, c) => inst(c, mot), _ => rt }
+  List.eachi(i.cons, fn(j, c) {
+    match whnf(rt) { VPi(_, a, r) => {
+      let nf = List.nth(i.nf, j); let nr = List.len(List.filter(List.nth(i.recf, j), id))
+      var q = cx; var mt = a; var lam = []; var xs = []
+      for n in 0..nf + nr {
+        match whnf(mt) {
+          VPi(b, d, e) => {
+            lam = [(b, quote(q.n, d)), ..lam]
+            if n < nf { xs = [(var_(q.n), d), ..xs] }
+            mt = inst(e, var_(q.n)); q = bind_dark(q, b.bn, d)
+          }
+          _ => ()
+        }
+      }
+      let fs = List.rev(xs)
+      let val =
+        vapps(vapps(con(c), List.rev(ps)), List.map(xs, fn(x) Arg { av: fst(x), ai: false }))
+      let same_v = fn(w) same(w, v)
+      let mine = List.filter_map(rows, fn(row) special(row, v, val, c, fs))
+      let body = cases(q, mine, mt, leaf, pos, miss)
+      t = App(t, List.fold(lam, body, fn(b, p) { let (x, d) = p; Lam(x, d, b) }), false)
+      rt = inst(r, VU(0)); ignore(same_v)
+    }, _ => () }
+  })
+  App(t, quote(cx.n, v), false)
+}
+fn special(r: Row, v: Val, val: Val, c: Const, fs: List<(Val, Val)>) -> Option<Row> {
+  -- what is left of a row when v turns out to be made by c
+  var out = []; var got = r.rgot
+  for (p, w, t) in r.rps {
+    if !same(w, v) { out = [(p, w, t), ..out] }
+    else {
+      match p {
+        NV(n) => { out = [(NV(n), val, t), ..out] }
+        NC(d, qs) =>
+          if same(c, d) { for ((x, xt), q) in List.zip(fs, qs) { out = [(q, x, xt), ..out] } }
+          else { return None }
+      }
+    }
+  }
+  Some(Row { rps: List.rev(out), rgot: got, rid: r.rid })
+}
+fn replace(env: List<Val>, i: Int, x: Val) -> List<Val> =
+  List.mapi(env, fn(j, v) if i == j then x else v)
+fn match_(cx: Cx, es: List<Rx>, as_: List<Alt>, want: Val, pos: Int) -> Tm {
+  let vs = List.map(es, fn(e) { let (t, ty) = infer(cx, e); (eval(cx.env, t), ty) })
+  ignore(settle(false)); let used = Dict.new()
+  let rows = List.mapi(as_, fn(i, a) Row {
+    rps: List.map2(a.pats, vs, fn(p, v) (pattern(cx, p, snd(v)), fst(v), snd(v))), rgot: [],
+    rid: i
+  })
+  let t = cases(
+    cx, rows, want,
+    fn(q, r, w) {
+      Dict.put(used, Str.of_int(r.rid), 1); let a = List.nth(as_, r.rid); var k = q
+      for (n, v, ty) in List.rev(r.rgot) { if n != "_" { k = define(k, n, ty, v) } }
+      let b = check(k, a.rhs, w); quote(q.n, eval_in(k, b, q))
+    },
+    pos, fn(_) oops(pos, "not every case is covered")
+  )
+  List.eachi(as_, fn(i, a) if !Dict.has(used, Str.of_int(i)) {
+    oops(a.apos, "this case can never happen; an earlier one covers it")
+  })
+  t
+}
+-- the value of a term written inside `k`, whose extra names are all abbreviations, for use in
+-- `q`
+fn eval_in(k: Cx, b: Tm, q: Cx) -> Val = eval(k.env, b)
+
+-- ------------------------------------------------------------------ finishing
+fn zonk(l: Int, env: List<Val>, t: Tm) -> Tm = match t {
+  M(_) => quote(l, eval(env, t))
+  App(_, _, _) => {
+    let (h, xs) = unapp(t)
+    match h {
+      M(m) => if is_some(m.sol) then zonk(l, env, quote(l, eval(env, t))) else t
+      _ => apps(zonk(l, env, h), List.map(xs, fn(x) (zonk(l, env, fst(x)), snd(x))))
+    }
+  }
+  Pi(b, a, c) => Pi(b, zonk(l, env, a), zonk(l + 1, [var_(l), ..env], c))
+  Lam(b, a, c) => Lam(b, zonk(l, env, a), zonk(l + 1, [var_(l), ..env], c))
+  Let(b, a, v, c) => Let(b, zonk(l, env, a), zonk(l, env, v), zonk(l + 1, [var_(l), ..env], c))
+  _ => t
+}
+var prover: fn(Meta, List<Tac>) -> () = fn(m, _) oops(m.mpos, "there are no tactics yet")
+fn finish() { -- settle everything that is still open
+  loop {
+    ignore(settle(false))
+    match work {
+      [] => break
+      _ => {
+        let todo = List.rev(work); work = []; for (m, ts) in todo { let f = prover; f(m, ts) }
+      }
+    }
+  }
+  if !settle(true) {
+    let p = List.head(posts)
+    oops((match p.pa { VN(HM(m), _) => m.mpos, _ => 0 }), "it is not clear what is meant here")
+  }
+  for m in List.rev(made) {
+    if !is_some(m.sol) {
+      oops(m.mpos, Str.concat(
+        ["something is left out here that cannot be found:  ", Pretty.val(m.mcx, m.mty)]
+      ))
+    }
+  }
+}
+fn begin() { made = []; posts = []; work = []; trail = [] }

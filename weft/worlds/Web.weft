@@ -1,0 +1,376 @@
+-- The great web. A weaver's draft has three parts: which shaft every warp thread runs through
+-- (threading), which shafts every treadle lifts (tie-up), and which treadle is pressed at every
+-- pick (treadling). The cloth is their product, as with matrices, only with "or" for plus and
+-- "and" for times. By day it is woven, by night it is taken apart again.
+import Ui (Ui, px)
+
+type Draft = {
+  name: String, shafts: Int, threading: String, tie: String, treadling: String, warp: String,
+  weft: String, words: String
+}
+-- threading and treadling: rows of digits, repeated; tie-up: for every treadle the shafts it
+-- lifts; colours: letters of the palette
+let drafts = [
+  Draft {
+    name: "Tabby", shafts: 4, threading: "1234", tie: "13 24", treadling: "12", warp: "a",
+    weft: "b", words: "Over one, under one. The simplest cloth there is, and the oldest."
+  },
+  Draft {
+    name: "Twill", shafts: 4, threading: "1234", tie: "12 23 34 41", treadling: "1234",
+    warp: "c", weft: "a",
+    words: "Every pick begins one thread further on, and a slanting line appears. Jeans are made like this."
+  },
+  Draft {
+    name: "Herringbone", shafts: 4, threading: "1234123412343214321432", tie: "12 23 34 41",
+    treadling: "1234", warp: "e", weft: "a",
+    words: "The threading turns back every eleven threads, and so does the slant."
+  },
+  Draft {
+    name: "Rosepath", shafts: 4, threading: "123432", tie: "12 23 34 41", treadling: "123432",
+    warp: "a", weft: "d",
+    words: "Threading and treadling both walk to and fro. Where they meet, eyes open."
+  },
+  Draft {
+    name: "Goose eye", shafts: 4, threading: "12341234123432143214321432", tie: "12 23 34 41",
+    treadling: "12341234123432143214321432", warp: "a", weft: "c",
+    words: "The rosepath, walked with longer steps."
+  },
+  Draft {
+    name: "Hound's tooth", shafts: 4, threading: "1234", tie: "12 23 34 41", treadling: "1234",
+    warp: "eeeeaaaa", weft: "eeeeaaaa",
+    words: "The same twill as before. Only the colours take turns, four dark and four light, and the eye sees teeth."
+  },
+  Draft {
+    name: "Log cabin", shafts: 2, threading: "12", tie: "1 2", treadling: "12",
+    warp: "cacacacacacaacacacacacac", weft: "cacacacacacaacacacacacac",
+    words: "Nothing but tabby. Dark and light take turns, and where they stumble the pattern turns by a quarter."
+  },
+  Draft {
+    name: "Satin", shafts: 8, threading: "12345678", tie: "1 4 7 2 5 8 3 6",
+    treadling: "12345678", warp: "f", weft: "d",
+    words: "Every weft thread hides under one of eight, never next to where the last one hid. What is left is nothing but shine."
+  },
+  Draft {
+    name: "Waves", shafts: 8,
+    threading: "1112233445566778881234567812345678112233445567788812345678",
+    tie: "1234 2345 3456 4567 5678 6781 7812 8123", treadling: "12345678", warp: "a", weft: "c",
+    words: "A twill whose threads dwell on some shafts longer than on others. Straight lines begin to swing."
+  },
+  Draft {
+    name: "Snowflake", shafts: 8, threading: "12345678765432",
+    tie: "1258 2367 3478 1458 1256 2367 3478 1458", treadling: "12345678765432", warp: "c",
+    weft: "a", words: "A long way to and fro over eight shafts."
+  },
+  Draft {
+    name: "Scales", shafts: 8, threading: "123423453456456756786781781281238123",
+    tie: "123 234 345 456 567 678 781 812", treadling: "123423453456456756786781781281238123",
+    warp: "b", weft: "g",
+    words: "Four steps forward, three back, over and over. Weavers call it an advancing twill."
+  }
+]
+-- the dyes: name and colour by day
+let dyes = [
+  ("wool", 0xEFE6D2), ("oak", 0xB9925A), ("woad", 0x2E4A7D), ("madder", 0xA63A28),
+  ("walnut", 0x40302A), ("weld", 0xD9A93A), ("lichen", 0x6E8A5E), ("murex", 0x74487E),
+  ("kermes", 0xC2506A)
+]
+let dye = Arr.of_list(List.map(dyes, snd))
+
+type Web = {
+  mut shafts: Int, thr: Array<Int>, tie: Array<Int>, mut treadles: Int, tre: Array<Int>,
+  wc: Array<Int>, fc: Array<Int>, mut words: String, mut name: String,
+  mut pos: Float, mut dir: Int, mut run: Bool, mut speed: Float, mut night: Float,
+  mut sound: Bool, mut colour: Int, mut struck: Int, mut size: Float, sc: Ui.Scroll,
+  mut seed: Int, mut paint: Int
+}
+let ends = 160
+let picks = 120
+let web = Web {
+  shafts: 4, thr: Arr.make(ends, 0), tie: Arr.make(8, 0), treadles: 4, tre: Arr.make(picks, 0),
+  wc: Arr.make(ends, 0), fc: Arr.make(picks, 1), words: "", name: "", pos: 40.0, dir: 1,
+  run: false, speed: 7.0, night: 0.0, sound: false, colour: 3, struck: -1, size: 9.0,
+  sc: Ui.new_scroll(), seed: 1, paint: 0
+}
+fn digit(s: String, i: Int) -> Int = s[i % len(s)] - '1'
+fn load(w: Web, d: Draft) {
+  w.shafts = d.shafts; w.name = d.name; w.words = d.words
+  for i in 0..ends { w.thr[i] = digit(d.threading, i); w.wc[i] = d.warp[i % len(d.warp)] - 'a' }
+  for i in 0..8 { w.tie[i] = 0 }
+  let ts = Str.words(d.tie); w.treadles = List.len(ts)
+  List.eachi(ts, fn(t, s) { for c in s { w.tie[t] = w.tie[t] | (1 << (c - '1')) } })
+  for j in 0..picks {
+    w.tre[j] = digit(d.treadling, j); w.fc[j] = d.weft[j % len(d.weft)] - 'a'
+  }
+}
+let begun = { load(web, List.nth(drafts, 4)); true }
+-- does warp thread i lie on top at pick j? The whole of weaving
+fn up(w: Web, i: Int, j: Int) -> Bool = (w.tie[w.tre[j]] >> w.thr[i]) & 1 == 1
+-- a draft that nobody has thought of
+fn dream(w: Web) {
+  w.seed = w.seed + 1; let r = Math.rng(w.seed * 7919 + 17)
+  let n = if Math.below(r, 3) == 0 then 4 else 8; w.shafts = n; w.treadles = n; w.name = ""
+  w.words = Str.concat(["Dreamt, not chosen: number ", Str.of_int(w.seed), "."])
+  let base = 1 | (if Math.below(r, 2) == 0 then 2 else 4) | (
+    if n == 8 then 1 << (3 + Math.below(r, 4)) else 0
+  ) | (if n == 8 && Math.below(r, 2) == 0 then 32 else 0)
+  let turn = 1 + 2 * Math.below(r, 2)
+  for t in 0..n {
+    let k = (t * turn) % n; w.tie[t] = ((base << k) | (base >>> (n - k))) & ((1 << n) - 1)
+  }
+  fn walk(a: Array<Int>, m: Int) {
+    let kind = Math.below(r, 4); let len_ = 5 + Math.below(r, 14); var x = 0; var d = 1
+    var left = len_
+    for i in 0..m {
+      a[i] = mod(x, n); left -= 1
+      if left == 0 {
+        left = len_
+        match kind {
+          0 => { d = -d }, 1 => { x -= d * (len_ - 1) }, 2 => { d = -d; x += 1 }, _ => ()
+        }
+      }
+      if kind != 3 || i % (2 + (i / 12) % 3) == 0 { x += d }
+    }
+  }
+  walk(w.thr, ends)
+  if Math.below(r, 3) == 0 { walk(w.tre, picks) }
+  else { for j in 0..picks { w.tre[j] = w.thr[j] } }
+  let a = Math.below(r, 9); let b = (a + 1 + Math.below(r, 8)) % 9
+  let stripe = 4 + 2 * Math.below(r, 12); let c = Math.below(r, 9)
+  let striped = Math.below(r, 2) == 0
+  for i in 0..ends { w.wc[i] = if striped && (i / stripe) % 3 == 1 then c else a }
+  for j in 0..picks { w.fc[j] = if striped && (j / stripe) % 3 == 1 then c else b }
+}
+
+-- ------------------------------------------------------------------ the cloth
+fn shade(c: Int, night: Float) -> Int { let k = trunc(night * 150.0); Gfx.mix(c, 0x0B1026, k) }
+fn cell(u: Ui, x: Int, y: Int, s: Int, c: Int, upright: Bool) {
+  -- a thread on top: light in the middle, dark where it dives
+  let d = Gfx.mix(c, 0x000000, 80); let l = Gfx.mix(c, 0xFFFFFF, 46); let e = max(1, s / 5)
+  Gfx.rect(u.s, x, y, s, s, c)
+  if upright {
+    Gfx.rect(u.s, x, y, e, s, d); Gfx.rect(u.s, x + s - e, y, e, s, Gfx.mix(c, 0, 50))
+    if s > 4 { Gfx.rect(u.s, x + s / 2 - e / 2, y + e, e, s - 2 * e, l) }
+    Gfx.rect(u.s, x, y, s, max(1, e / 2), d)
+    Gfx.rect(u.s, x, y + s - max(1, e / 2), s, max(1, e / 2), d)
+  }
+  else {
+    Gfx.rect(u.s, x, y, s, e, d); Gfx.rect(u.s, x, y + s - e, s, e, Gfx.mix(c, 0, 50))
+    if s > 4 { Gfx.rect(u.s, x + e, y + s / 2 - e / 2, s - 2 * e, e, l) }
+    Gfx.rect(u.s, x, y, max(1, e / 2), s, d)
+    Gfx.rect(u.s, x + s - max(1, e / 2), y, max(1, e / 2), s, d)
+  }
+}
+let mode = #[0, 2, 3, 5, 7, 9, 10] -- dorian
+fn strike(w: Web, j: Int) { -- the sound of a pick: the shafts it lifts, from left to right
+  let t = w.tre[j]; let b = w.dir < 0; let root = if b then 98.0 else 110.0
+  Sound.pluck(Sound.note(root * 0.5, mode, (t * 2) % 7), 0.42, 0.5, 1.6, b)
+  for s in 0..w.shafts {
+    if (w.tie[t] >> s) & 1 == 1 {
+      Sound.pluck(
+        Sound.note(root * 2.0, mode, s * 2 + (j / 16) % 2), 0.2,
+        0.15 + 0.7 * float(s) / float(w.shafts), 0.9, b
+      )
+    }
+  }
+}
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let w = web; let room = Desk.share(u, x0, y0, w0, h0, 214.0); let side = room.side
+  let h = room.h
+  -- time in this world
+  let rows0 = trunc((h - px(u, 30.0)) / px(u, w.size)) - w.shafts - 3
+  let rows = clamp(rows0, 8, picks)
+  if u.kind == 22 && w.run {
+    let was = floor(w.pos); w.pos = w.pos + u.dt * w.speed * float(w.dir)
+    if w.pos >= float(rows) { w.pos = float(rows) - 0.001; w.dir = -1 }
+    if w.pos <= 0.0 { w.pos = 0.0; w.dir = 1 }
+    let now = floor(w.pos)
+    if w.sound {
+      if now != was || w.struck < 0 {
+        let j = clamp(now, 0, picks - 1); strike(w, j); w.struck = j
+      }
+      Sound.flow(u.dt)
+    }
+  }
+  if u.kind == 22 {
+    let goal = if w.dir < 0 && w.run then 1.0 else 0.0
+    w.night = w.night + (goal - w.night) * (1.0 - Math.exp(-u.dt * 2.5))
+    if fabs(goal - w.night) > 0.004 { u.anim = true } else { w.night = goal }
+  }
+  if w.run { u.anim = true }
+  let sky = Gfx.mix(u.t.paper, 0x0E1220, trunc(w.night * 215.0))
+  let ink = Gfx.mix(u.t.ink, 0xE9E2D3, trunc(w.night * 256.0))
+  let grid = Gfx.mix(u.t.line, 0x2B2F3B, trunc(w.night * 256.0))
+  Ui.fill(u, x0, y0, w0, h, sky)
+  -- the draft, cloth below and treadling to the right of it
+  let s = max(4, round(px(u, w.size))); let fs = float(s); let gx = x0 + side + px(u, 22.0)
+  let gy = y0 + px(u, 14.0); let cb = s
+  let cols = clamp(trunc((x0 + w0 - gx - px(u, 24.0)) / fs) - w.treadles - 4, 8, ends)
+  let tx = gx; let ty = gy + fs + 4.0; let cy = ty + fs * float(w.shafts) + 8.0
+  let rx = gx + fs * float(cols) + 8.0; let fx = rx + fs * float(w.treadles) + 4.0
+  fn box(x: Float, y: Float, on: Bool, c: Int) {
+    Ui.fill(u, x, y, fs - 1.0, fs - 1.0, if on then c else grid)
+  }
+  for i in 0..cols {
+    box(tx + fs * float(i), gy, true, shade(dye[w.wc[i]], w.night))
+    for k in 0..w.shafts {
+      box(tx + fs * float(i), ty + fs * float(w.shafts - 1 - k), w.thr[i] == k, ink)
+    }
+  }
+  for t in 0..w.treadles {
+    for k in 0..w.shafts {
+      box(
+        rx + fs * float(t), ty + fs * float(w.shafts - 1 - k), (w.tie[t] >> k) & 1 == 1,
+        u.t.madder
+      )
+    }
+  }
+  let done = clamp(floor(w.pos), 0, rows)
+  for j in 0..rows {
+    for t in 0..w.treadles {
+      box(
+        rx + fs * float(t), cy + fs * float(j), w.tre[j] == t,
+        if j == done && w.run then u.t.madder else ink
+      )
+    }
+    box(fx, cy + fs * float(j), true, shade(dye[w.fc[j]], w.night))
+  }
+  let ix = round(tx); let iy = round(cy)
+  let wcs = Arr.init(cols, fn(i) shade(dye[w.wc[i]], w.night))
+  for j in 0..done {
+    let fcol = shade(dye[w.fc[j]], w.night)
+    for i in 0..cols {
+      let t = up(w, i, j); cell(u, ix + i * s, iy + j * s, s, if t then wcs[i] else fcol, t)
+    }
+  }
+  -- bare warp below the fell, and the shuttle on its way
+  let e = max(1, s / 5)
+  for i in 0..cols {
+    Gfx.rect(
+      u.s, ix + i * s + e, iy + done * s, s - 2 * e, (rows - done) * s, Gfx.mix(wcs[i], 0, 30)
+    )
+  }
+  if done < rows {
+    let f = Math.frac(w.pos); let right = done & 1 == 0; let g = if right then f else 1.0 - f
+    let sx = tx + fs * float(cols) * g; let my = cy + fs * (float(done) + 0.5)
+    let fcol = shade(dye[w.fc[done]], w.night); let from = if right then tx else sx
+    Ui.fill(
+      u, from, my - fs * 0.2, if right then sx - tx else tx + fs * float(cols) - sx, fs * 0.4,
+      fcol
+    )
+    Gfx.poly(
+      u.s,
+      #[
+        sx - fs * 2.2, my, sx - fs * 0.8, my - fs * 0.6, sx + fs * 0.8, my - fs * 0.6,
+        sx + fs * 2.2, my, sx + fs * 0.8, my + fs * 0.6, sx - fs * 0.8, my + fs * 0.6
+      ],
+      Gfx.mix(0x7A5230, 0x0B1026, trunc(w.night * 90.0)), 256
+    )
+    Gfx.poly(
+      u.s, #[sx - fs * 0.9, my, sx, my - fs * 0.3, sx + fs * 0.9, my, sx, my + fs * 0.3], fcol,
+      256
+    )
+  }
+  -- hands on the draft
+  fn hit(x: Float, y: Float, nx: Int, ny: Int) -> Option<(Int, Int)> =
+    if Ui.over(u, x, y, fs * float(nx), fs * float(ny)) then
+      Some((trunc((u.mx - x) / fs), trunc((u.my - y) / fs)))
+    else None
+  let held = u.pressed && !u.used || (u.down && u.active == 4242)
+  match hit(tx, ty, cols, w.shafts) {
+    Some((i, k)) => {
+      u.cursor = 4; if held { grab(u); w.thr[clamp(i, 0, ends - 1)] = w.shafts - 1 - k }
+    }
+    None => ()
+  }
+  match hit(rx, cy, w.treadles, rows) {
+    Some((t, j)) => { u.cursor = 4; if held { grab(u); w.tre[clamp(j, 0, picks - 1)] = t } }
+    None => ()
+  }
+  match hit(rx, ty, w.treadles, w.shafts) {
+    Some((t, k)) => {
+      u.cursor = 1
+      if u.pressed && !u.used { u.used = true; w.tie[t] = w.tie[t] ^ (1 << (w.shafts - 1 - k)) }
+    }
+    None => ()
+  }
+  match hit(tx, gy, cols, 1) {
+    Some((i, _)) => {
+      u.cursor = 4; if held { grab(u); w.wc[clamp(i, 0, ends - 1)] = w.colour }
+    }
+    None => ()
+  }
+  match hit(fx, cy, 1, rows) {
+    Some((_, j)) => {
+      u.cursor = 4; if held { grab(u); w.fc[clamp(j, 0, picks - 1)] = w.colour }
+    }
+    None => ()
+  }
+  panel(u, w, room.ax, room.ay, room.aw, room.ah)
+}
+fn grab(u: Ui) { if u.pressed { u.active = 4242; u.used = true } }
+fn panel(u: Ui, w: Web, x: Float, y: Float, sw: Float, h: Float) {
+  Ui.fill(u, x, y, sw, h, u.t.panel); Ui.vline(u, x + sw - 1.0, y, h, u.t.line)
+  let pad = px(u, 16.0)
+  Ui.scrolled(u, w.sc, 4343, x, y, sw, h, fn(top) {
+    var cy = top + px(u, 14.0)
+    if Ui.button(
+      u, x + pad, cy, if w.run then "Hold" else if w.dir > 0 then "Weave" else "Unravel", !w.run
+    ) { w.run = !w.run; w.struck = -1; if !w.run { Sound.silence() } }
+    if Ui.button(u, x + pad + px(u, 86.0), cy, "Turn", false) {
+      w.dir = -w.dir; if w.pos <= 0.5 { w.dir = 1 }; w.run = true
+    }
+    cy = cy + px(u, 40.0)
+    w.sound = Ui.toggle(u, x + pad, cy, "Let it sound", w.sound); cy = cy + px(u, 30.0)
+    Ui.label(u, Font.text, 13.0, x + pad, cy + px(u, 13.0), "pace", u.t.faint)
+    w.speed = Ui.slider(
+      u, 4344, x + pad + px(u, 48.0), cy, sw - 2.0 * pad - px(u, 48.0), w.speed, 1.5, 40.0
+    )
+    cy = cy + px(u, 24.0)
+    Ui.label(u, Font.text, 13.0, x + pad, cy + px(u, 13.0), "thread", u.t.faint)
+    w.size = Ui.slider(
+      u, 4345, x + pad + px(u, 48.0), cy, sw - 2.0 * pad - px(u, 48.0), w.size, 4.0, 18.0
+    )
+    cy = cy + px(u, 34.0)
+    for d in drafts {
+      let on = d.name == w.name
+      if Ui.link(
+        u, if on then Font.bold else Font.text, 15.0, x + pad, cy + px(u, 15.0), d.name,
+        if on then u.t.ink else u.t.soft
+      ) { load(w, d); u.again = true }
+      cy = cy + px(u, 22.0)
+    }
+    cy = cy + px(u, 6.0)
+    if Ui.button(u, x + pad, cy, "Dream another", false) { dream(w); u.again = true }
+    cy = cy + px(u, 40.0)
+    cy = Desk.prose(u, Font.italic, 15.0, x + pad, cy, sw - 2.0 * pad, w.words, u.t.soft)
+      + px(u, 14.0)
+    List.eachi(dyes, fn(i, d) {
+      let dx = x + pad + px(u, 20.0) * float(i % 9); let on = i == w.colour
+      Gfx.disc(
+        u.s, dx + px(u, 8.0), cy + px(u, 8.0), px(u, if on then 8.5 else 6.5), snd(d), 256
+      )
+      if on {
+        Gfx.ring(u.s, dx + px(u, 8.0), cy + px(u, 8.0), px(u, 9.0), px(u, 1.2), u.t.ink, 256)
+      }
+      if Ui.click(u, 4400 + i, dx, cy, px(u, 18.0), px(u, 18.0)) { w.colour = i }
+    })
+    cy = cy + px(u, 26.0)
+    cy = Desk.prose(
+      u, Font.text, 13.0, x + pad, cy, sw - 2.0 * pad,
+      Str.concat([
+        "The dye is ", fst(List.nth(dyes, w.colour)),
+        ". Paint with it on the bars above the threading and beside the treadling. Draw in the threading and the treadling; press the red squares of the tie-up."
+      ]),
+      u.t.faint
+    )
+    cy - top + px(u, 16.0)
+  })
+}
+let started = {
+  Shell.register("Web", fn() Shell.Place { title: "The great web", view: view }); true
+}
+test "cloth is a product" {
+  let w = web; let d = List.head(drafts); load(w, d)
+  for i in 0..20 { for j in 0..20 { assert(up(w, i, j) == ((i + j) & 1 == 0), "tabby") } }
+  load(w, List.nth(drafts, 4))
+}

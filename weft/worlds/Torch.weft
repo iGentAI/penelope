@@ -1,0 +1,401 @@
+-- By torchlight. A picture found by following light backwards: from the eye through every dot
+-- of the picture, off the things it meets, until it reaches the torch or is lost. One path says
+-- little; the mean of many is the picture. On the loom hangs the cloth that was last woven in
+-- the great web.
+import Ui (Ui, px)
+import Math (sin, cos)
+
+-- ------------------------------------------------------------------ the chamber
+-- balls: x y z radius, red green blue, kind (0 dull, 1 bronze mirror, 2 glass, 3 shining)
+let balls = #[
+  -0.95, 0.3, -0.55, 0.3, 0.62, 0.2, 0.14, 0.0, -0.35, 0.22, -0.1, 0.22, 0.72, 0.5, 0.14, 0.0,
+  -1.35, 0.2, 0.05, 0.2, 0.16, 0.26, 0.45, 0.0,
+  0.55, 0.42, -0.75, 0.42, 0.93, 0.72, 0.42, 1.0, 0.15, 0.17, 0.35, 0.17, 0.97, 0.99, 0.98, 2.0,
+  1.75, 1.86, -1.0, 0.085, 40.0, 19.0, 6.4, 3.0, 1.755, 1.93, -1.0, 0.074, 34.0, 14.0, 3.6, 3.0,
+  1.758, 2.0, -1.0, 0.055, 30.0, 11.0, 2.4, 3.0, 1.75, 2.06, -1.0, 0.036, 26.0, 8.0, 1.6, 3.0,
+  1.735, 2.11, -1.0, 0.018, 22.0, 6.0, 1.0, 3.0 ]
+let all_balls = 10
+-- the first of the balls that make the flame; its light is looked for directly, and stands for
+-- that of all
+let torch = 5
+-- boxes: two corners, red green blue
+let boxes = #[
+  -1.32, 0.0, -2.36, -1.2, 2.6, -2.24, 0.36, 0.23, 0.13, 1.2, 0.0, -2.36, 1.32, 2.6, -2.24,
+  0.36, 0.23, 0.13, -1.46, 2.5, -2.38, 1.46, 2.62, -2.22, 0.4, 0.26, 0.15,
+  1.72, 0.0, -1.03, 1.78, 1.76, -0.97, 0.12, 0.1, 0.08, -0.3, 0.0, -1.75, 0.3, 0.42, -1.4, 0.42,
+  0.28, 0.17 ]
+let cloth_top = 2.5
+let cloth_x = 1.12
+-- what the light meets: distance, normal, colour, kind; one place for all, so that nothing has
+-- to be made anew
+let hit = Arr.raw(10, 0.0)
+let nothing = 1.0e30
+fn set_hit(t: Float, nx: Float, ny: Float, nz: Float, r: Float, g: Float, b: Float, k: Float) {
+  hit[0] = t; hit[1] = nx; hit[2] = ny; hit[3] = nz; hit[4] = r; hit[5] = g; hit[6] = b
+  hit[7] = k
+}
+
+fn ball(i: Int, ox: Float, oy: Float, oz: Float, dx: Float, dy: Float, dz: Float) -> Float {
+  let q = i * 8; let x = balls[q] - ox; let y = balls[q + 1] - oy; let z = balls[q + 2] - oz
+  let r = balls[q + 3]; let b = x * dx + y * dy + z * dz; let c = x * x + y * y + z * z - r * r
+  let d = b * b - c
+  if d <= 0.0 { return nothing }
+  let s = sqrt(d); let t = b - s
+  if t > 0.0006 then t else if b + s > 0.0006 then b + s else nothing
+}
+fn slab(i: Int, ox: Float, oy: Float, oz: Float, ix: Float, iy: Float, iz: Float) -> Float {
+  -- ix: one over the direction
+  let q = i * 9; let ax = (boxes[q] - ox) * ix; let bx = (boxes[q + 3] - ox) * ix
+  let ay = (boxes[q + 1] - oy) * iy; let by = (boxes[q + 4] - oy) * iy
+  let az = (boxes[q + 2] - oz) * iz; let bz = (boxes[q + 5] - oz) * iz
+  let near = fmax(fmax(fmin(ax, bx), fmin(ay, by)), fmin(az, bz))
+  let far = fmin(fmin(fmax(ax, bx), fmax(ay, by)), fmax(az, bz))
+  if near < far && far > 0.0006 then (if near > 0.0006 then near else far) else nothing
+}
+fn stone(x: Float, z: Float) -> Float {
+  let i = floor(x * 1.6); let j = floor(z * 1.6); let h = (i * 73856093) ^ (j * 19349663)
+  let v = float((h ^ (h >> 7)) & 63) / 63.0
+  let e = fmin(fmin(Math.frac(x * 1.6), 1.0 - Math.frac(x * 1.6)), fmin(
+    Math.frac(z * 1.6), 1.0 - Math.frac(z * 1.6)
+  ))
+  (if (i + j) & 1 == 0 then 0.42 else 0.24)
+    * (0.82 + 0.3 * v) * (if e < 0.025 then 0.5 else 1.0)
+}
+fn linear(c: Int) -> Float { let v = float(c & 255) / 255.0; v * v * (0.7 + 0.3 * v) }
+var woven = 1.7                                   -- how far down the cloth reaches
+fn scene(ox: Float, oy: Float, oz: Float, dx: Float, dy: Float, dz: Float) {
+  var t = nothing; var what = 0
+  -- floor
+  if dy < -1.0e-6 { let q = -oy / dy; if q > 0.0006 { t = q; what = 1 } }
+  -- the wall behind the loom
+  if dz < -1.0e-6 { let q = (-2.75 - oz) / dz; if q > 0.0006 && q < t { t = q; what = 2 } }
+  -- the wall on the left
+  if dx < -1.0e-6 { let q = (-2.6 - ox) / dx; if q > 0.0006 && q < t { t = q; what = 3 } }
+  if dz > 1.0e-6 || dz < -1.0e-6 {
+    let q = (-2.3 - oz) / dz
+    if q > 0.0006 && q < t {
+      let x = ox + dx * q; let y = oy + dy * q
+      if x > -cloth_x && x < cloth_x && y < cloth_top && y > 0.36 {
+        if y > cloth_top - woven || Math.frac((x + cloth_x) * 40.0) < 0.42 { t = q; what = 4 }
+      }
+    }
+  }
+  let ix = 1.0 / dx; let iy = 1.0 / dy; let iz = 1.0 / dz
+  for i in 0..5 { let q = slab(i, ox, oy, oz, ix, iy, iz); if q < t { t = q; what = 20 + i } }
+  for i in 0..all_balls {
+    let q = ball(i, ox, oy, oz, dx, dy, dz); if q < t { t = q; what = 40 + i }
+  }
+  let x = ox + dx * t; let y = oy + dy * t; let z = oz + dz * t
+  if what == 0 { hit[0] = nothing }
+  else if what == 1 {
+    let s = stone(x, z); set_hit(t, 0.0, 1.0, 0.0, s, s * 0.9, s * 0.76, 0.0)
+  }
+  else if what == 2 {
+    let s = 0.5 + 0.05 * sin(x * 9.0 + sin(y * 7.0)) * sin(y * 11.0)
+    let band = if y > 1.16 && y < 1.24 then 0.4 else 1.0
+    set_hit(t, 0.0, 0.0, 1.0, s * 0.95, s * 0.72 * band, s * 0.52 * band, 0.0)
+  }
+  else if what == 3 {
+    let s = 0.46; set_hit(t, 1.0, 0.0, 0.0, s * 0.95, s * 0.76, s * 0.56, 0.0)
+  }
+  else if what == 4 { -- a dot of the cloth: which thread lies on top there?
+    let w = Web.web; let i = clamp(trunc((x + cloth_x) * 40.0), 0, 89)
+    let j = clamp(trunc((cloth_top - y) * 40.0), 0, Web.picks - 1)
+    let top = y < cloth_top - woven || Web.up(w, i, j)
+    let c = Web.dye[if top then w.wc[i] else w.fc[j]]
+    let f = if top then fabs(Math.frac((x + cloth_x) * 40.0) - 0.5)
+      else fabs(Math.frac((cloth_top - y) * 40.0) - 0.5)
+    let s = 1.0 - f * f * 2.6
+    set_hit(
+      t, 0.0, 0.0, if dz < 0.0 then 1.0 else -1.0, linear(c >> 16) * s, linear(c >> 8) * s,
+      linear(c) * s, 0.0
+    )
+  }
+  else if what < 40 {
+    let q = (what - 20) * 9; let e = 0.0009
+    let nx =
+      if fabs(x - boxes[q]) < e then -1.0 else if fabs(x - boxes[q + 3]) < e then 1.0 else 0.0
+    let ny = if nx != 0.0 then 0.0
+      else if fabs(y - boxes[q + 1]) < e then -1.0
+      else if fabs(y - boxes[q + 4]) < e then 1.0
+      else 0.0
+    let nz =
+      if nx != 0.0 || ny != 0.0 then 0.0 else if fabs(z - boxes[q + 2]) < e then -1.0 else 1.0
+    let g = 0.85 + 0.15 * sin(y * 60.0 + 5.0 * sin(x * 40.0))
+    set_hit(t, nx, ny, nz, boxes[q + 6] * g, boxes[q + 7] * g, boxes[q + 8] * g, 0.0)
+  }
+  else {
+    let q = (what - 40) * 8; let r = 1.0 / balls[q + 3]; let nx = (x - balls[q]) * r
+    let ny = (y - balls[q + 1]) * r; let nz = (z - balls[q + 2]) * r
+    let yarn =
+      if balls[q + 7] == 0.0 then
+        0.8 + 0.2 * sin(26.0 * (nx * cos(ny * 5.0) + nz * sin(ny * 5.0)) + 9.0 * ny)
+      else 1.0
+    set_hit(
+      t, nx, ny, nz, balls[q + 4] * yarn, balls[q + 5] * yarn, balls[q + 6] * yarn, balls[q + 7]
+    )
+    hit[8] = float(what - 40)
+  }
+}
+fn shaded(ox: Float, oy: Float, oz: Float, dx: Float, dy: Float, dz: Float, far: Float) -> Bool {
+  -- is anything in the way?
+  if dz != 0.0 {
+    let q = (-2.3 - oz) / dz
+    if q > 0.0006 && q < far {
+      let x = ox + dx * q; let y = oy + dy * q
+      if x > -cloth_x && x < cloth_x && y < cloth_top && y > cloth_top - woven { return true }
+    }
+  }
+  let ix = 1.0 / dx; let iy = 1.0 / dy; let iz = 1.0 / dz
+  for i in 0..5 { if slab(i, ox, oy, oz, ix, iy, iz) < far { return true } }
+  for i in 0..5 { if i != 4 && ball(i, ox, oy, oz, dx, dy, dz) < far { return true } }
+  false
+}
+
+-- ------------------------------------------------------------------ chance
+let luck = #[88172645463325252]
+fn chance() -> Float {
+  var x = luck[0]; x = x ^ (x << 13); x = x ^ (x >>> 7); x = x ^ (x << 17); luck[0] = x
+  float(x >>> 11) * 1.1102230246251565e-16
+}
+
+-- one path; what it brings home is added to `sum`
+let sum = Arr.raw(3, 0.0)
+fn follow(ox0: Float, oy0: Float, oz0: Float, dx0: Float, dy0: Float, dz0: Float) {
+  var ox = ox0; var oy = oy0; var oz = oz0; var dx = dx0; var dy = dy0; var dz = dz0
+  var r = 1.0; var g = 1.0; var b = 1.0; var direct = true; var dull = false; var k = 0
+  while k < 6 {
+    k += 1; scene(ox, oy, oz, dx, dy, dz); let t = hit[0]
+    -- the night outside
+    if t >= 1.0e29 {
+      let s = 0.012 + 0.02 * fmax(0.0, dy); sum[0] = sum[0] + r * s * 0.55
+      sum[1] = sum[1] + g * s * 0.75; sum[2] = sum[2] + b * s * 1.6
+      return ()
+    }
+    var nx = hit[1]; var ny = hit[2]; var nz = hit[3]; let cr = hit[4]; let cg = hit[5]
+    let cb = hit[6]; let kind = hit[7]
+    let x = ox + dx * t; let y = oy + dy * t; let z = oz + dz * t
+    let cosi = dx * nx + dy * ny + dz * nz
+    -- what mirrors and glass throw on dull things comes in rare, bright grains; most of it is
+    -- left out
+    if kind == 3.0 {
+      if direct {
+        let f = cosi * cosi; let m = if dull then 0.12 else 1.0
+        sum[0] = sum[0] + r * cr * m * (0.3 + 0.7 * f)
+        sum[1] = sum[1] + g * cg * m * (0.12 + 0.88 * f * f)
+        sum[2] = sum[2] + b * cb * m * f * f * f
+      }
+      return ()
+    }
+    if kind == 1.0 { -- bronze: a mirror, a little rough
+      r = r * cr; g = g * cg; b = b * cb; let f = 0.035
+      dx = dx - 2.0 * cosi * nx + f * (chance() - 0.5)
+      dy = dy - 2.0 * cosi * ny + f * (chance() - 0.5)
+      dz = dz - 2.0 * cosi * nz + f * (chance() - 0.5)
+      let l = 1.0 / sqrt(dx * dx + dy * dy + dz * dz); dx = dx * l; dy = dy * l; dz = dz * l
+      direct = true
+      ox = x + nx * 0.001; oy = y + ny * 0.001; oz = z + nz * 0.001
+    } else if kind == 2.0 { -- glass: partly thrown back, partly bent
+      let inside = cosi > 0.0; let n = if inside then 1.5 else 1.0 / 1.5
+      let c = if inside then cosi else -cosi
+      if inside { nx = -nx; ny = -ny; nz = -nz }
+      let s2 = n * n * (1.0 - c * c); let f0 = 0.04
+      let m = 1.0 - (if inside then sqrt(fmax(0.0, 1.0 - s2)) else c)
+      let fr = if s2 >= 1.0 then 1.0 else f0 + (1.0 - f0) * m * m * m * m * m
+      if chance() < fr {
+        dx = dx + 2.0 * c * nx; dy = dy + 2.0 * c * ny; dz = dz + 2.0 * c * nz
+        ox = x + nx * 0.001; oy = y + ny * 0.001; oz = z + nz * 0.001
+      }
+      else {
+        let q = n * c - sqrt(1.0 - s2); dx = dx * n + nx * q; dy = dy * n + ny * q
+        dz = dz * n + nz * q; r = r * cr; g = g * cg; b = b * cb; ox = x - nx * 0.001
+        oy = y - ny * 0.001; oz = z - nz * 0.001
+      }
+      direct = true
+    } else {
+      if cosi > 0.0 { nx = -nx; ny = -ny; nz = -nz }
+      r = r * cr; g = g * cg; b = b * cb; ox = x + nx * 0.001; oy = y + ny * 0.001
+      oz = z + nz * 0.001
+      -- look for the torch at once: a point on its face
+      let q = torch * 8; let tx = balls[q] - ox; let ty = balls[q + 1] - oy
+      let tz = balls[q + 2] - oz; let d2 = tx * tx + ty * ty + tz * tz; let rad = 0.12
+      let d = sqrt(d2); let cm = sqrt(fmax(0.0, 1.0 - rad * rad / d2))
+      let c = 1.0 - chance() * (1.0 - cm); let s = sqrt(fmax(0.0, 1.0 - c * c))
+      let ph = Math.tau * chance()
+      let wx = tx / d; let wy = ty / d; let wz = tz / d
+      let h = if fabs(wx) > 0.7 then 0.0 else 1.0
+      let ax = 0.0 * wz - wy * (if h == 0.0 then 0.0 else 0.0) + (if h == 0.0 then wz else 0.0)
+      let ay = if h == 0.0 then 0.0 else -wz; let az = if h == 0.0 then -wx else wy
+      let al = 1.0 / sqrt(ax * ax + ay * ay + az * az)
+      let ux = ax * al; let uy = ay * al; let uz = az * al; let vx = wy * uz - wz * uy
+      let vy = wz * ux - wx * uz; let vz = wx * uy - wy * ux; let e = s * cos(ph)
+      let f = s * sin(ph); let lx = wx * c + ux * e + vx * f; let ly = wy * c + uy * e + vy * f
+      let lz = wz * c + uz * e + vz * f
+      let nl = nx * lx + ny * ly + nz * lz
+      if nl > 0.0 && !shaded(ox, oy, oz, lx, ly, lz, d - 0.13) {
+        let w = nl * 2.0 * (1.0 - cm); sum[0] = sum[0] + r * w * balls[q + 4]
+        sum[1] = sum[1] + g * w * balls[q + 5]; sum[2] = sum[2] + b * w * balls[q + 6]
+      }
+      -- and go on in some direction, those near the normal more often
+      let u1 = chance(); let u2 = Math.tau * chance(); let sr = sqrt(u1); let p = fabs(nx) > 0.6
+      let bx = if p then 0.0 else 1.0; let by = if p then 1.0 else 0.0; let mx = by * nz
+      let my = -bx * nz; let mz = bx * ny - by * nx
+      let ml = 1.0 / sqrt(mx * mx + my * my + mz * mz); let ex = mx * ml; let ey = my * ml
+      let ez = mz * ml; let kx = ny * ez - nz * ey; let ky = nz * ex - nx * ez
+      let kz = nx * ey - ny * ex
+      let c1 = sr * cos(u2); let c2 = sr * sin(u2); let c3 = sqrt(1.0 - u1)
+      dx = ex * c1 + kx * c2 + nx * c3; dy = ey * c1 + ky * c2 + ny * c3
+      dz = ez * c1 + kz * c2 + nz * c3; direct = false; dull = true
+      -- faint paths are given up, the rest count for more
+      if k > 2 {
+        let m = fmax(r, fmax(g, b))
+        if chance() > m { return () }
+        let q2 = 1.0 / m; r = r * q2; g = g * q2; b = b * q2
+      }
+    }
+  }
+}
+
+-- ------------------------------------------------------------------ the picture
+type Picture = {
+  mut w: Int, mut h: Int, mut r: Array<Float>, mut g: Array<Float>, mut b: Array<Float>,
+  mut n: Array<Int>, mut img: Array<Int>, mut at: Int, mut round: Int, mut az: Float,
+  mut up: Float, mut dist: Float, mut work: Float, mut light: Float, mut fine: Int,
+  mut key: Int, mut gx: Float, mut gy: Float, sc: Ui.Scroll
+}
+let pic = Picture {
+  w: 0, h: 0, r: #[], g: #[], b: #[], n: #[], img: #[], at: 0, round: 0, az: 0.32, up: 0.2,
+  dist: 4.5, work: 6000.0, light: 3.4, fine: 2, key: 0, gx: 0.0, gy: 0.0, sc: Ui.new_scroll()
+}
+fn start(p: Picture, w: Int, h: Int) {
+  p.w = w; p.h = h; let n = w * h; p.r = Arr.raw(n, 0.0); p.g = Arr.raw(n, 0.0)
+  p.b = Arr.raw(n, 0.0); p.n = Arr.raw(n, 0); p.img = Arr.raw(n / 2 + 1, 0); p.at = 0
+  p.round = 0
+}
+-- as if nobody had looked yet
+fn put_out() {
+  let p = pic; p.w = 0; p.h = 0; p.r = #[]; p.g = #[]; p.b = #[]; p.n = #[]; p.img = #[]
+  p.at = 0; p.round = 0
+}
+fn wipe(p: Picture) {
+  Arr.fill(p.r, 0.0); Arr.fill(p.g, 0.0); Arr.fill(p.b, 0.0); Arr.fill(p.n, 0); p.at = 0
+  p.round = 0
+}
+fn gamma(x: Float, k: Float) -> Int {
+  let v = x * k; let y = v * (1.0 + v * 0.12) / (1.0 + v); trunc(255.0 * fmin(1.0, sqrt(y)))
+}
+-- `n` more paths, dot after dot in an order that covers the picture evenly
+fn paint(p: Picture, n: Int) {
+  let w = p.w; let h = p.h; let m = w * h; let cx = p.dist * cos(p.up) * sin(p.az) + 0.1
+  let cy = 1.15 + p.dist * sin(p.up); let cz = -0.9 + p.dist * cos(p.up) * cos(p.az)
+  let tx = 0.1; let ty = 1.12; let tz = -1.3
+  let fx0 = tx - cx; let fy0 = ty - cy; let fz0 = tz - cz
+  let fl = 1.0 / sqrt(fx0 * fx0 + fy0 * fy0 + fz0 * fz0); let fx = fx0 * fl; let fy = fy0 * fl
+  let fz = fz0 * fl; let rl = 1.0 / sqrt(fx * fx + fz * fz); let rx = -fz * rl; let rz = fx * rl
+  let ux = -rz * fy; let uy = rz * fx - rx * fz; let uz = rx * fy; let zoom = 1.62
+  let q = 1.0 / float(h); let stride = 7919
+  for _ in 0..n {
+    let i = (p.at * stride) % m; let x = i % w; let y = i / w
+    let a = (float(x) + chance() - 0.5 * float(w)) * q
+    let b = (0.5 * float(h) - float(y) - chance()) * q; let dx = fx * zoom + rx * a + ux * b
+    let dy = fy * zoom + uy * b; let dz = fz * zoom + rz * a + uz * b
+    let l = 1.0 / sqrt(dx * dx + dy * dy + dz * dz)
+    -- a rare path that brings far too much is held down
+    sum[0] = 0.0; sum[1] = 0.0; sum[2] = 0.0; follow(cx, cy, cz, dx * l, dy * l, dz * l)
+    let top = 40.0
+    p.r[i] = p.r[i] + fmin(top, sum[0]); p.g[i] = p.g[i] + fmin(top, sum[1])
+    p.b[i] = p.b[i] + fmin(top, sum[2]); let c = p.n[i] + 1; p.n[i] = c
+    let k = p.light / float(c)
+    @st32(
+      Mem.addr(p.img) + 8 + 4 * i, 0,
+      0xFF000000 | gamma(p.r[i], k) | (gamma(p.g[i], k) << 8) | (gamma(p.b[i], k) << 16)
+    )
+    p.at = p.at + 1
+    if p.at >= m { p.at = 0; p.round = p.round + 1 }
+  }
+}
+fn again(p: Picture) {
+  for i in 0..p.w * p.h {
+    let c = max(1, p.n[i]); let k = p.light / float(c)
+    @st32(
+      Mem.addr(p.img) + 8 + 4 * i, 0,
+      0xFF000000 | gamma(p.r[i], k) | (gamma(p.g[i], k) << 8) | (gamma(p.b[i], k) << 16)
+    )
+  }
+}
+
+fn view(u: Ui, x1: Float, y0: Float, w0: Float, h0: Float) {
+  let p = pic; let room = Desk.share(u, x1, y0, w0, h0, 214.0); let h = room.h; let x = room.x
+  let w = room.w; let div = u.k * match p.fine { 0 => 5.0, 1 => 3.0, 2 => 2.0, _ => 1.0 }
+  let pw = max(16, trunc(w / div)); let ph = max(16, trunc(h / div))
+  let pw = if pw * ph % 7919 == 0 then pw + 1 else pw
+  let web = Web.web; let k = trunc(web.pos) * 31 + web.seed * 7 + Str.hash(web.name)
+  if p.w != pw || p.h != ph { start(p, pw, ph) } else if k != p.key { wipe(p) }
+  p.key = k; woven = fclamp((float(trunc(web.pos)) + 1.0) / 40.0, 0.2, 2.1)
+  if Ui.over(u, x, y0, w, h) {
+    u.cursor = 3
+    if u.pressed && !u.used { u.used = true; u.active = 7171; p.gx = u.mx; p.gy = u.my }
+    if u.wheel != 0.0 && !u.used {
+      u.used = true; p.dist = fclamp(p.dist * Math.exp(u.wheel * 0.001), 2.2, 6.5); wipe(p)
+    }
+  }
+  if u.down && u.active == 7171 && (u.mx != p.gx || u.my != p.gy) {
+    p.az = fclamp(p.az - (u.mx - p.gx) * 0.004 / u.k, -0.45, 1.25)
+    p.up = fclamp(p.up + (u.my - p.gy) * 0.004 / u.k, -0.12, 0.85); p.gx = u.mx; p.gy = u.my
+    wipe(p)
+  }
+  if p.round < 1500 {
+    u.anim = true
+    if u.kind == 22 {
+      p.work = fclamp(
+        if u.dt > 0.0245 then p.work * 0.9 else if u.dt < 0.0185 then p.work * 1.03 else p.work,
+        1200.0, 60000.0
+      )
+      paint(p, trunc(p.work))
+    }
+    else if p.round == 0 && p.at == 0 { paint(p, 1200) }
+  }
+  Gfx.stretch(u.s, Mem.addr(p.img) + 8, p.w, p.w, p.h, round(x), round(y0), round(w), round(h))
+  let x0 = room.ax; let ay = room.ay; let sw = room.aw; let ah = room.ah
+  Ui.fill(u, x0, ay, sw, ah, u.t.panel)
+  if room.side > 0.0 { Ui.vline(u, x - 1.0, ay, ah, u.t.line) }
+  let pad = px(u, 16.0); let iw = sw - 2.0 * pad
+  Ui.scrolled(u, p.sc, 7172, x0, ay, sw, ah, fn(top) {
+    var cy = top + px(u, 12.0)
+    Ui.label(u, Font.text, 20.0, x0 + pad, cy + px(u, 20.0), "By torchlight", u.t.ink)
+    cy = cy + px(u, 34.0)
+    cy = Desk.prose(
+      u, Font.italic, 14.5, x0 + pad, cy, iw,
+      "“…and by night she unravelled it, after she had set torches beside it.”", u.t.soft
+    ) + px(u, 10.0)
+    cy = Desk.prose(
+      u, Font.text, 14.0, x0 + pad, cy, iw,
+      "Light is followed backwards here, from your eye until it finds the torch. Every path is a guess; the picture is the mean of them. Turn it with the mouse, come nearer with the wheel.",
+      u.t.soft
+    ) + px(u, 10.0)
+    Ui.label(
+      u, Font.text, 14.0, x0 + pad, cy + px(u, 14.0),
+      Str.concat([Str.of_int(p.round), " paths for every dot"]), u.t.verdigris
+    )
+    cy = cy + px(u, 28.0)
+    Ui.label(u, Font.text, 13.0, x0 + pad, cy + px(u, 13.0), "eyes", u.t.faint)
+    let l = Ui.slider(u, 7173, x0 + pad + px(u, 42.0), cy, iw - px(u, 42.0), p.light, 0.6, 14.0)
+    if l != p.light { p.light = l; again(p) }
+    cy = cy + px(u, 28.0)
+    let f = Ui.choice(u, x0 + pad, cy, ["quick", "good", "fine", "full"], p.fine)
+    if f != p.fine { p.fine = f; u.again = true }
+    cy = cy + px(u, 40.0)
+    cy = Desk.prose(
+      u, Font.text, 14.0, x0 + pad, cy, iw,
+      "The loom is of the old kind: the warp hangs from a beam, held down by weights, and is woven from the top. The cloth on it is yours.",
+      u.t.soft
+    ) + px(u, 4.0)
+    if Ui.link(
+      u, Font.text, 15.0, x0 + pad, cy + px(u, 15.0), "Weave another one", u.t.indigo
+    ) { Shell.go("world:Web") }
+    cy = cy + px(u, 30.0); cy - top
+  })
+}
+let started = {
+  Shell.register("Torch", fn() Shell.Place { title: "By torchlight", view: view }); true
+}

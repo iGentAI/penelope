@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Penelope</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>html,body{margin:0;height:100%;background:#07080c;overflow:hidden;touch-action:none}</style></head><body>
+<script type="module">
+import { App, inflate } from './host/app.mjs'; import { setAtlas } from './host/hud.mjs';
+const get = async f => new Uint8Array(await (await fetch(f)).arrayBuffer());
+const t = performance.now(); const [img, code] = await Promise.all([get('dist/image.bin').then(inflate), get('dist/code.bin').then(inflate)]);
+try { const a = await (await fetch('dist/atlas.json')).json(); for (const f of Object.values(a.faces)) { f.img = new Image(); f.img.src = f.png; await f.img.decode(); } setAtlas(a); } catch (e) { console.log('no atlas', e.message); }
+const app = window.app = new App(document.body); try { app.visits = (await (await fetch('dist/visits.json')).json()).visits; } catch (e) { console.log('no visits', e.message); } await app.start(img, code); console.log('ready in', (performance.now() - t).toFixed(0), 'ms');
+</script></body></html>

@@ -1,0 +1,263 @@
+-- The interface toolkit. Immediate mode: for every event the whole screen is drawn again, and
+-- widgets react while they are drawn. Coordinates are device pixels; px(n) converts from layout
+-- points.
+import Gfx (Surf)
+
+type Theme = {
+  night: Bool, paper: Int, ink: Int, soft: Int, faint: Int, line: Int, panel: Int, deep: Int,
+  madder: Int, indigo: Int, weld: Int, verdigris: Int, murex: Int, sel: Int
+}
+-- named after the dyes a weaver had
+let day = Theme {
+  night: false, paper: 0xF7F2E8, ink: 0x221D18, soft: 0x6A6156, faint: 0xA89D8D,
+  line: 0xDDD3C1, panel: 0xEFE8DA, deep: 0xE6DCC9,
+  madder: 0xA03C26, indigo: 0x2F4C80, weld: 0xAE7C1C, verdigris: 0x3D7058, murex: 0x6E4A80,
+  sel: 0xCFDDEE
+}
+let dark = Theme {
+  night: true, paper: 0x12141B, ink: 0xE9E2D3, soft: 0xA9A192, faint: 0x6C6860,
+  line: 0x2B2F3B, panel: 0x191C26, deep: 0x222633,
+  madder: 0xE27D60, indigo: 0x86A9E6, weld: 0xE5B34F, verdigris: 0x7FBF96, murex: 0xB891D2,
+  sel: 0x2C3F5E
+}
+
+type Ui = {
+  mut s: Surf, mut t: Theme, mut kind: Int, mut w: Float, mut h: Float, mut k: Float,
+  mut mx: Float, mut my: Float, mut down: Bool, mut pressed: Bool, mut released: Bool,
+  mut clicks: Int, mut button: Int, mut wheel: Float, mut mods: Int,
+  -- cost: how many seconds the last tick took to reckon, seen from outside; 0 if nobody knows
+  mut key: Int, mut text: String, mut dt: Float, mut time: Float, mut now: Int, mut cost: Float,
+  mut active: Int, mut focus: Int, mut anim: Bool, mut cursor: Int, mut used: Bool,
+  mut overlay: Option<fn() -> ()>, mut again: Bool,
+  -- for the keyboard. tab: the thing it has come to; hit: what it presses at this moment; seek:
+  -- what should be brought into view; name: what the next thing is called; base: where on the
+  -- screen the text begins that is being scrolled; within: which text that is
+  mut tab: Int, mut hit: Int, mut seek: Int, mut name: String, mut base: Float,
+  mut within: Option<Region>, mut stops: Vec.Vec<Stop>
+}
+type Region = { sc: Scroll, h: Float }
+-- something that can be pressed, where it was drawn last
+type Stop = {
+  id: Int, x: Float, y: Float, w: Float, h: Float, name: String, within: Option<Region>
+}
+-- key codes for keys without text
+let kEnter = 13
+let kBack = 8
+let kTab = 9
+let kEsc = 27
+let kDel = 127
+let kLeft = 1000
+let kRight = 1001
+let kUp = 1002
+let kDown = 1003
+let kHome = 1004
+let kEnd = 1005
+let kPgUp = 1006
+let kPgDn = 1007
+let mShift = 1
+let mCtrl = 2
+let mAlt = 4
+
+fn new() -> Ui = Ui {
+  s: Gfx.screen(), t: day, kind: 0, w: 0.0, h: 0.0, k: 1.0, mx: -1.0, my: -1.0, down: false,
+  pressed: false, released: false, clicks: 0, button: 0, wheel: 0.0, mods: 0,
+  key: 0, text: "", dt: 0.0, time: 0.0, now: 0, cost: 0.0, active: 0, focus: 0, anim: false,
+  cursor: 0, used: false, overlay: None, again: false,
+  tab: 0, hit: 0, seek: 0, name: "", base: 0.0, within: None, stops: Vec.new()
+}
+fn px(u: Ui, x: Float) -> Float = x * u.k
+fn over(u: Ui, x: Float, y: Float, w: Float, h: Float) -> Bool =
+  u.mx >= x
+    && u.mx < x + w && u.my >= y && u.my < y + h && u.mx >= float(u.s.cx0)
+    && u.mx < float(u.s.cx1) && u.my >= float(u.s.cy0) && u.my < float(u.s.cy1)
+fn fill(u: Ui, x: Float, y: Float, w: Float, h: Float, c: Int) {
+  let a = round(x); let b = round(y); Gfx.rect(u.s, a, b, round(x + w) - a, round(y + h) - b, c)
+}
+fn fill_a(u: Ui, x: Float, y: Float, w: Float, h: Float, c: Int, a: Int) {
+  let p = round(x); let q = round(y)
+  Gfx.rect_a(u.s, p, q, round(x + w) - p, round(y + h) - q, c, a)
+}
+fn hline(u: Ui, x: Float, y: Float, w: Float, c: Int) {
+  Gfx.rect(u.s, round(x), round(y), round(w), max(1, round(u.k)), c)
+}
+fn vline(u: Ui, x: Float, y: Float, h: Float, c: Int) {
+  Gfx.rect(u.s, round(x), round(y), max(1, round(u.k)), round(h), c)
+}
+fn label(u: Ui, f: Font.Face, size: Float, x: Float, y: Float, s: String, c: Int) -> Float =
+  Font.draw(u.s, f, size * u.k, x, y, s, c)
+fn measure(u: Ui, f: Font.Face, size: Float, s: String) -> Float = Font.width(f, size * u.k, s)
+fn clip(u: Ui, x: Float, y: Float, w: Float, h: Float, f: fn() -> a) -> a =
+  Gfx.clipped(u.s, round(x), round(y), round(w), round(h), f)
+fn ident(s: String) -> Int = Str.hash(s) | 1
+-- a number for a place, the same wherever the text in which it lies has been scrolled to (the
+-- odd bit makes rounding errors harmless)
+fn spot(u: Ui, x: Float, y: Float) -> Int = floor(x * 4.0 + 0.137) * 7
+  + floor((y - u.base) * 4.0 + 0.137) * 13
+
+-- press and release on the same thing; or Enter, when the keyboard has come to it
+fn click(u: Ui, id: Int, x: Float, y: Float, w: Float, h: Float) -> Bool {
+  let o = over(u, x, y, w, h); stop_at(u, id, x, y, w, h)
+  if o { u.cursor = 1 }
+  if o && u.pressed && !u.used { u.active = id; u.used = true }
+  if u.hit == id && id != 0 { u.hit = 0; u.again = true; return true }
+  -- whatever it changes shall be seen at once
+  let hit = o && u.released && u.active == id; if hit { u.again = true }; hit
+}
+fn stop_at(u: Ui, id: Int, x: Float, y: Float, w: Float, h: Float) {
+  -- the keyboard can come here, if it can be seen
+  if x + w > float(u.s.cx0)
+    && x < float(u.s.cx1) && y + h > float(u.s.cy0) && y < float(u.s.cy1) {
+      Vec.push(u.stops, Stop { id: id, x: x, y: y, w: w, h: h, name: u.name, within: u.within })
+    }
+  u.name = ""
+}
+-- a drag that started here is going on
+fn dragging(u: Ui, id: Int, x: Float, y: Float, w: Float, h: Float) -> Bool {
+  if over(u, x, y, w, h) && u.pressed && !u.used { u.active = id; u.used = true }
+  u.down && u.active == id
+}
+-- returns whether it was clicked
+fn button(u: Ui, x: Float, y: Float, s: String, primary: Bool) -> Bool {
+  let hit = button_hit(u, x, y, s); button_face(u, x, y, s, primary); hit
+}
+-- the two halves, for a button that lies on top of something else: ask first, paint last
+fn button_hit(u: Ui, x: Float, y: Float, s: String) -> Bool {
+  u.name = s; click(u, ident(s) + spot(u, x, y), x, y, button_width(u, s), px(u, 28.0))
+}
+fn button_face(u: Ui, x: Float, y: Float, s: String, primary: Bool) {
+  let w = button_width(u, s); let h = px(u, 28.0); let o = over(u, x, y, w, h)
+  if o { u.cursor = 1 }
+  let c = if primary then u.t.madder else u.t.panel
+  let c2 = if o then Gfx.mix(c, u.t.ink, 28) else c
+  Gfx.round_rect(u.s, x, y, w, h, px(u, 5.0), c2, 256)
+  if !primary { rounded_frame(u, x, y, w, h, px(u, 5.0), u.t.line) }
+  label(
+    u, Font.text, 14.0, x + px(u, 13.0), y + px(u, 19.0), s,
+    if primary then 0xFFF8EC else u.t.ink
+  )
+  ()
+}
+fn button_width(u: Ui, s: String) -> Float = measure(u, Font.text, 14.0, s) + px(u, 26.0)
+fn rounded_frame(u: Ui, x: Float, y: Float, w: Float, h: Float, r: Float, c: Int) {
+  let v = Vec.new(); let q = Math.pi * 0.5; let a = x + 0.5; let b = y + 0.5
+  let c1 = x + w - 0.5; let d = y + h - 0.5
+  Gfx.arc_points(v, a + r, b + r, r, Math.pi, 3.0 * q)
+  Gfx.arc_points(v, c1 - r, b + r, r, 3.0 * q, 4.0 * q)
+  Gfx.arc_points(v, c1 - r, d - r, r, 0.0, q); Gfx.arc_points(v, a + r, d - r, r, q, 2.0 * q)
+  Vec.push(v, a); Vec.push(v, b + r)
+  Gfx.polyline(u.s, Vec.to_array(v), fmax(1.0, u.k), c, 256)
+}
+-- a text link; returns whether it was clicked
+fn link(u: Ui, f: Font.Face, size: Float, x: Float, y: Float, s: String, c: Int) -> Bool {
+  let w = measure(u, f, size, s); let h = px(u, size * 1.3); let top = y - px(u, size)
+  let o = over(u, x, top, w, h)
+  label(u, f, size, x, y, s, if o then u.t.madder else c)
+  if o { hline(u, x, y + px(u, 3.0), w, u.t.madder) }
+  u.name = s; click(u, ident(s) + spot(u, x, y) + 2, x, top, w, h)
+}
+-- a horizontal slider for v in lo..hi; returns the new value
+fn slider(u: Ui, id: Int, x: Float, y: Float, w: Float, v: Float, lo: Float, hi: Float) -> Float {
+  let r = px(u, 7.0); let h = px(u, 20.0); let cy = y + h * 0.5
+  let d = dragging(u, id, x - r, y, w + 2.0 * r, h); u.name = "a slider"
+  stop_at(u, id, x - r, y, w + 2.0 * r, h)
+  -- the arrows move it when the keyboard has come here
+  let by = if u.tab != id || u.focus != 0 || u.kind != 17 || u.used then 0.0
+    else if u.key == kLeft then -0.05
+    else if u.key == kRight then 0.05
+    else 0.0
+  if by != 0.0 { u.used = true; u.again = true }
+  let nv = if d then lo + (hi - lo) * fclamp((u.mx - x) / w, 0.0, 1.0)
+    else if by != 0.0 then fclamp(v + by * (hi - lo), fmin(lo, hi), fmax(lo, hi))
+    else v
+  let t = fclamp((nv - lo) / (hi - lo), 0.0, 1.0)
+  fill(u, x, cy - px(u, 1.0), w, px(u, 2.0), u.t.line)
+  fill(u, x, cy - px(u, 1.0), w * t, px(u, 2.0), u.t.madder)
+  Gfx.disc(
+    u.s, x + w * t, cy, if d || over(u, x - r, y, w + 2.0 * r, h) then r else r * 0.8,
+    u.t.madder, 256
+  )
+  if over(u, x - r, y, w + 2.0 * r, h) { u.cursor = 1 }
+  nv
+}
+fn toggle(u: Ui, x: Float, y: Float, s: String, v: Bool) -> Bool {
+  let h = px(u, 18.0); let w = px(u, 32.0); let r = h * 0.5
+  Gfx.round_rect(u.s, x, y, w, h, r - 0.5, if v then u.t.madder else u.t.line, 256)
+  Gfx.disc(u.s, if v then x + w - r else x + r, y + r, r - px(u, 2.5), u.t.paper, 256)
+  label(u, Font.text, 14.0, x + w + px(u, 8.0), y + px(u, 14.0), s, u.t.ink)
+  let tw = w + px(u, 8.0) + measure(u, Font.text, 14.0, s)
+  u.name = Str.concat([s, if v then ", on" else ", off"])
+  if click(u, ident(s) + spot(u, x, y) + 4, x, y, tw, h) then !v else v
+}
+fn choice(u: Ui, x: Float, y: Float, names: List<String>, v: Int) -> Int {
+  -- a row of alternatives
+  var cx = x; var r = v; let h = px(u, 26.0)
+  List.eachi(names, fn(i, s) {
+    let w = measure(u, Font.text, 14.0, s) + px(u, 20.0); let on = i == v
+    fill(
+      u, cx, y, w, h,
+      if on then u.t.ink else if over(u, cx, y, w, h) then u.t.deep else u.t.panel
+    )
+    label(
+      u, Font.text, 14.0, cx + px(u, 10.0), y + px(u, 18.0), s,
+      if on then u.t.paper else u.t.ink
+    )
+    u.name = s; if click(u, ident(s) + spot(u, x, y) + i * 31 + 6, cx, y, w, h) { r = i }
+    cx = cx + w + px(u, 1.0)
+  })
+  r
+}
+
+-- a scrolling region: keeps an offset, draws a thin bar
+type Scroll = { mut pos: Float, mut goal: Float, mut size: Float }
+fn new_scroll() -> Scroll = Scroll { pos: 0.0, goal: 0.0, size: 0.0 }
+fn scroll_to(sc: Scroll, y: Float) { sc.goal = y }
+fn scrolled(
+  u: Ui, sc: Scroll, id: Int, x: Float, y: Float, w: Float, h: Float,
+  content: fn(Float) -> Float
+) {
+  let most = fmax(0.0, sc.size - h)
+  if over(u, x, y, w, h) && u.wheel != 0.0 && !u.used {
+    sc.goal = sc.goal + u.wheel; u.used = true
+  }
+  sc.goal = fclamp(sc.goal, 0.0, most)
+  let d = sc.goal - sc.pos
+  if fabs(d) > 0.5 {
+    sc.pos = sc.pos + d * (1.0 - Math.exp(-u.dt * 22.0))
+    if u.dt == 0.0 && fabs(d) < px(u, 160.0) { sc.pos = sc.goal } else { u.anim = true }
+  }
+  else { sc.pos = sc.goal }
+  let known = Vec.size(u.stops); let outside = u.base; let around = u.within
+  let top = Math.near(y - sc.pos); u.base = top; u.within = Some(Region { sc: sc, h: h })
+  sc.size = clip(u, x, y, w, h, fn() content(top)); u.base = outside; u.within = around
+  -- the keyboard has come near the edge: go on so far that it is seen what comes next
+  if u.seek != 0 {
+    for k in known..Vec.size(u.stops) {
+      let s = Vec.get(u.stops, k)
+      if s.id == u.seek {
+        u.seek = 0
+        if s.y + s.h > y + h * 0.78 { sc.goal = sc.goal + s.y - (y + h * 0.35); u.anim = true }
+        else if s.y < y + h * 0.1 { sc.goal = sc.goal + s.y - (y + h * 0.55); u.anim = true }
+      }
+    }
+  }
+  if most > 1.0 {
+    let bh = fmax(px(u, 24.0), h * h / sc.size); let by = y + (h - bh) * sc.pos / most
+    let bw = px(u, 5.0); let bx = x + w - bw - px(u, 3.0)
+    if dragging(u, id, x + w - px(u, 14.0), y, px(u, 14.0), h) {
+      sc.goal = fclamp((u.my - y - bh * 0.5) / (h - bh), 0.0, 1.0) * most; sc.pos = sc.goal
+    }
+    Gfx.round_rect(
+      u.s, bx, by, bw, bh, bw * 0.5, u.t.faint,
+      if over(u, x + w - px(u, 14.0), y, px(u, 14.0), h) || u.active == id then 200 else 90
+    )
+  }
+}
+fn tooltip(u: Ui, s: String) {
+  let x = u.mx + px(u, 14.0); let y = u.my + px(u, 18.0)
+  u.overlay = Some(fn() {
+    let w = measure(u, Font.text, 13.0, s) + px(u, 16.0); let h = px(u, 24.0)
+    let bx = fmin(x, u.w - w - 4.0); let by = fmin(y, u.h - h - 4.0)
+    Gfx.round_rect(u.s, bx, by, w, h, px(u, 4.0), u.t.ink, 240)
+    label(u, Font.text, 13.0, bx + px(u, 8.0), by + px(u, 16.5), s, u.t.paper); ()
+  })
+}

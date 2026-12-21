@@ -1,0 +1,63 @@
+-- For tests/second.mjs: right, all of it, but of kinds that the library has few of or none.
+
+-- names inside of lets, and functions whose type has to be found there
+def let_one (A : Type) (a : A) : A := let x := a; (fun (u : Unit) => a) Unit.unit
+def let_two (A B : Type) (a : A) (b : B) : B :=
+  let x := a; let f := fun (c : A) => b; let y := f x; (fun (u : A) => (fun (v : B) => v) y) x
+theorem let_three (A B : Type) (a : A) (b : B) : let_two A B a b = b := by decide
+theorem let_four (A : Type) (P : A → Prop) (a : A) (h : P a) : P a :=
+  let k := h; (fun (n : Nat) (q : P a) => k) 0 h
+
+-- a part that is a function which gives things of the type
+inductive Wide : Type
+| leaf
+| node (f : Nat → Wide)
+def Wide.depth (w : Wide) : Nat := Wide.rec (fun _ => Nat) 0 (fun f ih => succ (ih 1)) w
+theorem wide_two :
+    Wide.depth (Wide.node (fun n => Wide.node (fun m => Wide.leaf))) = 2 := by decide
+-- and of two arguments, the second of which depends on the first
+inductive Deep (P : Nat → Prop) : Type
+| stop (n : Nat)
+| go (f : ∀ n, P n → Deep P) (k : Deep P)
+def Deep.last (P : Nat → Prop) (d : Deep P) : Nat :=
+  Deep.rec (fun _ => Nat) (fun n => n) (fun f k ihf ihk => succ ihk) d
+theorem deep_last (P : Nat → Prop) :
+    Deep.last P (Deep.go (fun n h => Deep.stop n) (Deep.stop 4)) = 5 := by decide
+
+-- indices that change on the way
+inductive Row (A : Type) : Nat → Type
+| nil : Row A 0
+| cons (n : Nat) (a : A) (r : Row A n) : Row A (succ n)
+def Row.sum (n : Nat) (r : Row Nat n) : Nat :=
+  Row.rec (fun _ _ => Nat) 0 (fun n a r ih => a + ih) r
+theorem row_sum : Row.sum 2 (Row.cons 1 3 (Row.cons 0 4 Row.nil)) = 7 := by decide
+
+-- statements with parameters and indices
+inductive Reach (A : Type) (R : A → A → Prop) (a : A) : A → Prop
+| here : Reach A R a a
+| step (b c : A) (h : Reach A R a b) (r : R b c) : Reach A R a c
+theorem reach_two (A : Type) (R : A → A → Prop) (a b c : A) (h : R a b) (k : R b c) :
+    Reach A R a c := Reach.step b c (Reach.step a b Reach.here h) k
+-- a statement that is well founded: it can be taken apart to make things, for its one part
+-- can be read off the type, and the other is a proof
+inductive Ground (A : Type) (R : A → A → Prop) : A → Prop
+| mk (x : A) (h : ∀ y, R y x → Ground A R y) : Ground A R x
+def Ground.count (A : Type) (R : A → A → Prop) (x : A) (g : Ground A R x) : Nat :=
+  Ground.rec (fun _ _ => Nat) (fun x h ih => 1) g
+theorem ground_count (A : Type) (R : A → A → Prop) (x : A) (h : ∀ y, R y x → Ground A R y) :
+    Ground.count A R x (Ground.mk x h) = 1 := by decide
+
+-- universes
+inductive Lifted : Type 1
+| up (A : Type) (a : A)
+def Lifted.type (l : Lifted) : Type := Lifted.rec (fun _ => Type) (fun A a => A) l
+theorem lifted (A : Type) (a : A) : Lifted.type (Lifted.up A a) = A := by decide
+def smaller (f : Prop → Type) : Prop → Type 1 := f
+def larger (p : Prop) : Type 1 := p
+
+-- f is fun x => f x
+theorem eta (A B : Type) (f : A → B) : (fun x => f x) = f := by decide
+theorem eta_two (A B C : Type) (f : A → B → C) : f = (fun x y => f x y) := by decide
+-- a type that speaks of an axiom
+inductive Leaning : Prop
+| mk (h : sorry_ True = True.intro) : Leaning

@@ -1,0 +1,19 @@
+-- An atlas of the typeface for labels outside the universe. Used once, while the image is built:
+-- draws every printable character of a face into the spare surface and reports where it is.
+
+fn say(s: String) { @sys(1, s) }
+fn sheet(name: String, f: Font.Face, size: Float) {
+  let s = Gfx.surf(0x01000000 + 4 * 2048, 4096, 2048, 1400); Gfx.rect(s, 0, 0, s.w, s.h, 0)
+  var x = 2; var y = 2; var row = 0; var out = []
+  let extra = "←→·…—–“”’×≤≥≠±°∞λπ∑∀∃⊢∧∨¬⇒′✓✗•▸▾"
+  var cps = List.range(32, 127); var i = 0
+  while i < len(extra) { let (c, n) = Str.decode(extra, i); cps = [c, ..cps]; i += n }
+  for c in cps {
+    let g = Font.raster(f, c, size, 0.0)
+    if x + g.gw + 2 > s.w { x = 2; y += row + 2; row = 0 }
+    Font.blit(s, g, x - g.gx, y - g.gy, 0xFFFFFF, 256)
+    out = [Str.join(List.map([c, x, y, g.gw, g.gh, round(Font.advance(f, c) * size * 0.1), g.gx, g.gy], Str.of_int), ","), ..out]
+    x += g.gw + 2; row = max(row, g.gh)
+  }
+  say("ATLAS " ++ name ++ " " ++ Str.of_int(y + row + 2) ++ " " ++ Str.join(out, ";"))
+}

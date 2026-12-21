@@ -1,0 +1,251 @@
+-- Strings: immutable UTF-8 byte arrays. s[i] is a byte. len(s) is the length in bytes.
+
+fn bytes(n: Int) -> Bytes { -- zero-filled mutable bytes
+  if n < 0 { fail("Str.bytes: negative length") }
+  let r = Mem.alloc((n << 32) | 0x100, n)
+  let w = (n + 7) >> 3
+  var i = 0
+  while i < w { @st64(r, i + 1, 0); i += 1 }
+  r
+}
+fn of_bytes(b: Bytes) -> String = sub(@cast(b), 0, len(b))
+fn unsafe_of_bytes(b: Bytes) -> String = @cast(b)
+
+fn sub(s: String, i: Int, n: Int) -> String {
+  if n <= 0 { return "" }
+  if i < 0 || i + n > len(s) { fail("Str.sub out of range") }
+  let r = Mem.alloc((n << 32) | 0x100, n)
+  @st64(r, (n + 7) >> 3, 0)
+  @copy(@cast(r) + 8, @cast(s) + 8 + i, n)
+  @cast(r)
+}
+fn from(s: String, i: Int) -> String = sub(s, i, len(s) - i)
+
+fn cat(a: String, b: String) -> String {
+  let n = len(a); let m = len(b)
+  if n == 0 { return b }
+  if m == 0 { return a }
+  let r = Mem.alloc(((n + m) << 32) | 0x100, n + m)
+  @st64(r, (n + m + 7) >> 3, 0)
+  @copy(@cast(r) + 8, @cast(a) + 8, n)
+  @copy(@cast(r) + 8 + n, @cast(b) + 8, m)
+  @cast(r)
+}
+fn concat(xs: List<String>) -> String {
+  var n = 0
+  for x in xs { n += len(x) }
+  if n == 0 { return "" }
+  let r = Mem.alloc((n << 32) | 0x100, n)
+  @st64(r, (n + 7) >> 3, 0)
+  var p = @cast(r) + 8
+  for x in xs { @copy(p, @cast(x) + 8, len(x)); p += len(x) }
+  @cast(r)
+}
+fn join(xs: List<String>, sep: String) -> String = match xs {
+  [] => ""
+  [x, ..r] => { var ps = [x]; for y in r { ps = [y, sep, ..ps] }; concat(List.rev(ps)) }
+}
+
+fn eq(a: String, b: String) -> Bool {
+  if @cast(a) == @cast(b) { return true }
+  let n = len(a)
+  if n != len(b) { return false }
+  var i = 1; let w = (n + 7) >> 3
+  while i <= w { if @ld64(a, i) != @ld64(b, i) { return false }; i += 1 }
+  true
+}
+fn cmp(a: String, b: String) -> Int { -- negative, zero, positive
+  let n = min(len(a), len(b))
+  var i = 0
+  while i < n { let d = a[i] - b[i]; if d != 0 { return d }; i += 1 }
+  len(a) - len(b)
+}
+fn hash(s: String) -> Int {
+  var h = 5381
+  for i in 0..len(s) { h = (h * 33 + s[i]) & 0x3FFFFFFFFFF }
+  h
+}
+
+fn of_char(c: Int) -> String { -- a code point as UTF-8
+  if c < 0x80 { let b = bytes(1); b[0] = c; @cast(b) }
+  else if c < 0x800 {
+    let b = bytes(2); b[0] = 0xC0 | (c >> 6); b[1] = 0x80 | (c & 63); @cast(b)
+  }
+  else if c < 0x10000 {
+    let b = bytes(3); b[0] = 0xE0 | (c >> 12); b[1] = 0x80 | ((c >> 6) & 63)
+    b[2] = 0x80 | (c & 63); @cast(b)
+  }
+  else {
+    let b = bytes(4); b[0] = 0xF0 | (c >> 18); b[1] = 0x80 | ((c >> 12) & 63)
+    b[2] = 0x80 | ((c >> 6) & 63); b[3] = 0x80 | (c & 63); @cast(b)
+  }
+}
+fn of_byte(c: Int) -> String { let b = bytes(1); b[0] = c; @cast(b) }
+-- decode the code point starting at byte i: (code, byte length)
+fn decode(s: String, i: Int) -> (Int, Int) {
+  let c = s[i]; let n = len(s)
+  if c < 0x80 { (c, 1) }
+  else if c < 0xE0 { if i + 1 < n then (((c & 31) << 6) | (s[i + 1] & 63), 2) else (0xFFFD, 1) }
+  else if c < 0xF0 {
+    if i + 2 < n then (((c & 15) << 12) | ((s[i + 1] & 63) << 6) | (s[i + 2] & 63), 3)
+    else (0xFFFD, 1)
+  }
+  else {
+    if i + 3 < n then
+      (((c & 7) << 18) | ((s[i + 1] & 63) << 12) | ((s[i + 2] & 63) << 6) | (s[i + 3] & 63), 4)
+    else (0xFFFD, 1)
+  }
+}
+
+fn of_int(x: Int) -> String {
+  if x == 0 { return "0" }
+  let b = bytes(20); var i = 20; var v = x
+  while v != 0 { i -= 1; let q = v / 10; b[i] = 48 + abs(v - q * 10); v = q }
+  if x < 0 { i -= 1; b[i] = 45 }
+  sub(@cast(b), i, 20 - i)
+}
+fn hex(x: Int, width: Int) -> String {
+  let n = max(width, 1); let b = bytes(16); var i = 16; var v = x
+  while i > 0 && (v != 0 || i > 16 - n) {
+    i -= 1; b[i] = "0123456789abcdef"[v & 15]; v = v >>> 4
+  }
+  sub(@cast(b), i, 16 - i)
+}
+fn pow10(n: Int) -> Float {
+  var r = 1.0; var b = 10.0; var k = n
+  while k > 0 { if k & 1 == 1 { r = r * b }; b = b * b; k = k >> 1 }
+  r
+}
+-- fixed number of decimals
+fn fixed(x: Float, digits: Int) -> String {
+  if x != x { return "nan" }
+  if x < 0.0 { return "-" ++ fixed(-x, digits) }
+  if x > 9.0e18 { return of_float(x) }
+  let s = pow10(digits); let ip = @floor(x); let fp = @floor((x - ip) * s + 0.5)
+  let carry = fp >= s
+  let i = @ftoi(ip) + (if carry then 1 else 0)
+  if digits == 0 { return of_int(@ftoi(@floor(x + 0.5))) }
+  let f = of_int(@ftoi(if carry then 0.0 else fp))
+  of_int(i) ++ "." ++ pad_left(f, digits, '0')
+}
+-- up to 15 significant digits, trailing zeros removed
+fn of_float(x: Float) -> String {
+  if x != x { return "nan" }
+  if x == 0.0 { return "0.0" }
+  if x < 0.0 { return "-" ++ of_float(-x) }
+  if x - x != 0.0 { return "inf" }
+  if x < 1.0e-250 { -- far from 1: scale first so that no power of ten overflows
+    let s = of_float(x * 1.0e200); let k = Str.find(s, "e", 0)
+    let (m, e) = if k < 0 then (s, 0) else (sub(s, 0, k), or_else(to_int(from(s, k + 1)), 0))
+    return m ++ "e" ++ of_int(e - 200)
+  }
+  var e = 0; var m = x
+  if x >= 10.0 {
+    while m >= 10.0 { if x / pow10(e + 1) < 1.0 { break }; e += 1; m = x / pow10(e) }
+  }
+  else if x < 1.0 { while m < 1.0 { e -= 1; m = x * pow10(-e) } }
+  var d = @ftoi(m * 1.0e14 + 0.5)
+  if d >= 1000000000000000 { d = d / 10; e += 1 }
+  var n = 15
+  while n > 1 && d % 10 == 0 { d = d / 10; n -= 1 }
+  let s = of_int(d)
+  if e >= 0 && e < 15 {
+    if n <= e + 1 then s ++ repeat("0", e + 1 - n) ++ ".0"
+    else sub(s, 0, e + 1) ++ "." ++ from(s, e + 1)
+  }
+  else if e < 0 && e >= -5 { "0." ++ repeat("0", -e - 1) ++ s }
+  else { (if n == 1 then s ++ ".0" else sub(s, 0, 1) ++ "." ++ from(s, 1)) ++ "e" ++ of_int(e) }
+}
+fn of_bool(b: Bool) -> String = if b then "true" else "false"
+fn repeat(s: String, n: Int) -> String {
+  var ps = []; for _ in 0..n { ps = [s, ..ps] }; concat(ps)
+}
+fn pad_left(s: String, n: Int, c: Int) -> String =
+  if len(s) >= n then s else repeat(of_byte(c), n - len(s)) ++ s
+fn pad_right(s: String, n: Int, c: Int) -> String =
+  if len(s) >= n then s else s ++ repeat(of_byte(c), n - len(s))
+
+fn to_int(s: String) -> Option<Int> {
+  let n = len(s); var i = 0; var neg = false
+  if n > 0 && s[0] == '-' { neg = true; i = 1 }
+  if i >= n { return None }
+  var v = 0
+  while i < n {
+    let c = s[i]; if c < '0' || c > '9' { return None }; v = v * 10 + (c - '0'); i += 1
+  }
+  Some(if neg then -v else v)
+}
+-- decimal text (digits . digits e exp) to a float; correctly rounded whenever the digits fit 53
+-- bits and the exponent is small, which covers all literals people write
+fn to_float(s: String) -> Float {
+  let n = len(s); var i = 0; var neg = false
+  if n > 0 && s[0] == '-' { neg = true; i = 1 }
+  var m = 0; var e = 0; var seen = false
+  while i < n {
+    let c = s[i]
+    if c >= '0' && c <= '9' {
+      if m < 900000000000000000 { m = m * 10 + (c - '0'); if seen { e -= 1 } }
+      else if !seen { e += 1 }
+    }
+    else if c == '.' { seen = true }
+    else if c == 'e' || c == 'E' {
+      e += or_else(to_int(if s[i + 1] == '+' then from(s, i + 2) else from(s, i + 1)), 0); i = n
+    }
+    i += 1
+  }
+  while m % 10 == 0 && m != 0 && e < 0 { m = m / 10; e += 1 }
+  let v = @itof(m)
+  let r = if e == 0 then v
+    else if e > 0 then v * pow10(e)
+    else if e >= -308 then v / pow10(-e)
+    else v / pow10(300) / pow10(-e - 300)
+  if neg then -r else r
+}
+fn float_bits(s: String) -> (Int, Int) {
+  let b = @bits(to_float(s)); (b & 0xFFFFFFFF, b >>> 32)
+}
+
+fn index(s: String, c: Int, start: Int) -> Int {
+  var i = start; while i < len(s) { if s[i] == c { return i }; i += 1 }; -1
+}
+fn starts_at(s: String, p: String, i: Int) -> Bool {
+  if i < 0 || i + len(p) > len(s) { return false }
+  for k in 0..len(p) { if s[i + k] != p[k] { return false } }
+  true
+}
+fn starts(s: String, p: String) -> Bool = starts_at(s, p, 0)
+fn ends(s: String, p: String) -> Bool = starts_at(s, p, len(s) - len(p))
+fn find(s: String, p: String, start: Int) -> Int {
+  var i = start; while i + len(p) <= len(s) { if starts_at(s, p, i) { return i }; i += 1 }; -1
+}
+fn contains(s: String, p: String) -> Bool = find(s, p, 0) >= 0
+fn split(s: String, c: Int) -> List<String> {
+  var r = []; var st = 0
+  for i in 0..len(s) { if s[i] == c { r = [sub(s, st, i - st), ..r]; st = i + 1 } }
+  List.rev([from(s, st), ..r])
+}
+fn lines(s: String) -> List<String> = split(s, '\n')
+fn is_space(c: Int) -> Bool = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+fn trim(s: String) -> String {
+  var i = 0; var j = len(s)
+  while i < j && is_space(s[i]) { i += 1 }
+  while j > i && is_space(s[j - 1]) { j -= 1 }
+  sub(s, i, j - i)
+}
+fn words(s: String) -> List<String> = List.filter(split(s, ' '), fn(w) len(w) > 0)
+fn replace(s: String, p: String, q: String) -> String {
+  if len(p) == 0 { return s }
+  var r = []; var st = 0; var i = find(s, p, 0)
+  while i >= 0 { r = [q, sub(s, st, i - st), ..r]; st = i + len(p); i = find(s, p, st) }
+  concat(List.rev([from(s, st), ..r]))
+}
+fn lower(s: String) -> String {
+  let b = bytes(len(s))
+  for i in 0..len(s) { let c = s[i]; b[i] = if c >= 'A' && c <= 'Z' then c + 32 else c }
+  @cast(b)
+}
+fn upper(s: String) -> String {
+  let b = bytes(len(s))
+  for i in 0..len(s) { let c = s[i]; b[i] = if c >= 'a' && c <= 'z' then c - 32 else c }
+  @cast(b)
+}

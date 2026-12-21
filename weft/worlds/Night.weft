@@ -1,0 +1,278 @@
+-- The night after. When the arrow has gone through all twelve axes, there is one more question,
+-- and it is not about the bow. (Odyssey 23)
+import Ui (Ui, px)
+
+type Night = {
+  -- hour: the time over Ithaca, from noon on; pace: how fast it passes; line: which one is
+  -- being sung; still: nobody shall sing
+  mut scene: Int, mut hour: Float, mut pace: Float, mut said: String, mut line: Int,
+  mut still: Bool, sc: Ui.Scroll, answer: Edit.Edit
+}
+let night = Night {
+  scene: 0, hour: 22.4, pace: 1.0, said: "", line: -1, still: false, sc: Ui.new_scroll(),
+  answer: Axes.new_entry()
+}
+
+-- what is told; true: somebody says it
+let told = #[
+  [
+    (false, "The hall has been swept. It is late."),
+    (
+      false,
+      "She sits down across from the stranger, in the light of the fire, and says nothing for a long time. Now her eyes knew him, and now again they did not, because of the rags he wore. (23.94)"
+    )
+  ],
+  [
+    (false, "At last she calls for the old nurse. She does not look at you while she speaks."),
+    (
+      true,
+      "“Eurykleia, make up his bed for him. Carry it out of the room that he built with his own hands, and put fleeces on it, and cloaks, and blankets.” (23.177)"
+    )
+  ],
+  [
+    (
+      false,
+      "She nods. Then she looks at you once more, for a while, gets up, and wishes the stranger a good night."
+    ),
+    (
+      false,
+      "The door falls shut. What has been said has been said. Anywhere else, that would be all."
+    )
+  ],
+  [
+    (
+      true,
+      "“Who could have done that? No man alive could move it, however strong he is. I built it myself, and nobody else, and there is a great sign in how it is made.” (23.184)"
+    ),
+    (false, "She turns round. What is it built round, then, this bed?")
+  ],
+  [], [],
+  [
+    (
+      false,
+      "With this line, said Aristophanes and Aristarchus, the Odyssey is at its end. They kept the books in Alexandria, and knew it better than anybody. (23.296)"
+    ),
+    (
+      false,
+      "It is the end here, too. Nothing that you have done is lost. It lies on the thread at the lower edge of the window, moment by moment. You can keep it, give it away, or go back and do it otherwise."
+    ),
+    (false, "The night is as long as you like.")
+  ],
+  []
+]
+-- what is sung, and what it says
+let sung = #[
+  [], [], [], [],
+  [
+    (
+      "ὣς φάτο, τῆς δ’ αὐτοῦ λύτο γούνατα καὶ φίλον ἦτορ,",
+      "So he spoke. And there and then her knees gave way, and her heart,"
+    ),
+    (
+      "σήματ’ ἀναγνούσῃ τά οἱ ἔμπεδα πέφραδ’ Ὀδυσσεύς·",
+      "for she knew the signs that Odysseus had told her, every one of them true."
+    ),
+    (
+      "δακρύσασα δ’ ἔπειτ’ ἰθὺς δράμεν, ἀμφὶ δὲ χεῖρας",
+      "Then, weeping, she ran straight to him, and threw her arms"
+    ),
+    (
+      "δειρῇ βάλλ’ Ὀδυσῆϊ, κάρη δ’ ἔκυσ’ ἠδὲ προσηύδα·",
+      "round the neck of Odysseus, and kissed his head, and spoke. (23.205)"
+    )],
+  [
+    (
+      "καί νύ κ’ ὀδυρομένοισι φάνη ῥοδοδάκτυλος Ἠώς,",
+      "And Dawn with her fingers of roses would have found them weeping still,"
+    ),
+    (
+      "εἰ μὴ ἄρ’ ἄλλ’ ἐνόησε θεὰ γλαυκῶπις Ἀθήνη.",
+      "had not bright-eyed Athena thought of something else:"
+    ),
+    (
+      "νύκτα μὲν ἐν περάτῃ δολιχὴν σχέθεν, Ἠῶ δ’ αὖτε",
+      "she held the night back at its far edge, and made it long; and Dawn,"
+    ),
+    (
+      "ῥύσατ’ ἐπ’ Ὠκεανῷ χρυσόθρονον, οὐδ’ ἔα ἵππους",
+      "on her golden throne, she kept by the Ocean, and did not let her harness"
+    ),
+    (
+      "ζεύγνυσθ’ ὠκύποδας, φάος ἀνθρώποισι φέροντας,",
+      "the swift horses that bring the light to people,"
+    ),
+    (
+      "Λάμπον καὶ Φαέθονθ’, οἵ τ’ Ἠῶ πῶλοι ἄγουσι.",
+      "Lampos and Phaethon, the colts that draw the Dawn. (23.241)"
+    )],
+  [(
+    "ἀσπάσιοι λέκτροιο παλαιοῦ θεσμὸν ἵκοντο.",
+    "And gladly they came to the place where their bed had always stood."
+  )],
+  [(
+    "ἦμος δ’ ἠριγένεια φάνη ῥοδοδάκτυλος Ἠώς,",
+    "And when Dawn came early, with her fingers of roses,"
+  )]
+]
+
+-- ------------------------------------------------------------------ the voice
+fn hush() { Singer.stop(Singer.hall); Singer.hall.piece = 0; Singer.hall.at = 0 }
+fn sing(q: Night, i: Int) { -- line i of this scene, if there is one
+  let ls = sung[q.scene]
+  if q.still || i >= List.len(ls) { q.line = -1; hush(); return () }
+  let a = Singer.hall; Singer.stop(a); q.line = i; a.piece = Singer.yours; a.at = 0; a.who = 0
+  a.lyre = true; a.mora = 0.2; a.high = 0.0
+  Edit.set_text(a.ed, fst(List.nth(ls, i))); Singer.begin(a)
+}
+fn on_to(q: Night, k: Int) {
+  hush(); q.scene = k; q.said = ""; q.line = -1; q.sc.pos = 0.0; q.sc.goal = 0.0
+  Shell.u.focus = 0
+  if k == 1 { Out.flag("she asks for the bed") } else if k == 4 { Out.flag("she knows you") }
+  Out.tell(Str.join(List.append(List.map(sung[k], snd), List.map(told[k], snd)), " "))
+  if k >= 4 && k < 7 { sing(q, 0) }
+  else {
+    Sound.quiet = 0.0; Sound.pluck(146.83, 0.3, 0.4, 2.4, false)
+    Sound.pluck(220.0, 0.2, 0.6, 2.4, false)
+  }
+}
+fn answered(q: Night) {
+  let ws = Str.words(Str.upper(Edit.text(q.answer)))
+  if List.any(ws, fn(w) Str.hash(w) == 210684051108) { on_to(q, 4) }
+  else if List.any(ws, fn(w) w == "TREE") { q.said = "“What kind of tree?”" }
+  else { q.said = "She waits." }
+  Edit.set_text(q.answer, "")
+}
+
+-- ------------------------------------------------------------------ what one sees
+let dawn_at = 29.9
+fn pass_time(u: Ui, q: Night) {
+  u.anim = true
+  if u.kind != 22 { return () }
+  let a = Singer.hall
+  if q.line >= 0 { -- he sings line after line
+    Sound.others = Throat.flow; Sound.flow(u.dt); Sound.others = fn(n) ()
+    if !is_some(Throat.voice.song) { sing(q, q.line + 1) }
+  }
+  else if Sound.quiet < 4.0 { Sound.flow(u.dt) }
+  ignore(a)
+  -- the sky goes round, until somebody holds it
+  if q.scene < 5 { q.hour = fmin(q.hour + u.dt / 45.0, 26.0) }
+  else if q.scene == 5 {
+    q.pace = fmax(0.0, q.pace - u.dt / 9.0); q.hour = q.hour + u.dt / 45.0 * q.pace
+  }
+  else if q.scene == 7 {
+    q.pace = fmin(1.0, q.pace + u.dt / 4.0)
+    q.hour = fmin(dawn_at, q.hour + u.dt * 0.62 * q.pace)
+    if q.hour >= dawn_at && q.line < 0 && q.said == "" { q.said = " "; sing(q, 0) }
+  }
+}
+fn sky(u: Ui, q: Night, x: Float, y: Float, w: Float, h: Float) {
+  let lon = 20.72
+  let e = Sky.Eye {
+    ..Sky.eye, jd: Heaven.day_number(-1177, 4, 16.0) + q.hour / 24.0 - lon / 360.0,
+    az: 88.0 * Heaven.deg, alt: 27.0 * Heaven.deg, fov: 82.0, lat: 38.37 * Heaven.deg,
+    lon: lon * Heaven.deg, place: 0, lines: false, names: false
+  }
+  ignore(Sky.draw(u, e, Heaven.look(e.jd, e.lat, e.lon, 0.0), x, y, w, h))
+}
+fn view(u: Ui, x: Float, y: Float, w: Float, h: Float) {
+  let q = night; pass_time(u, q); var day = false; let theme = u.t
+  Ui.clip(u, x, y, w, h, fn() sky(u, q, x, y, w, h))
+  if q.scene == 7 && q.hour < dawn_at { return () }
+  u.t = Ui.dark; let slim = w < px(u, 560.0); let cw = fmin(w - px(u, 40.0), px(u, 700.0))
+  let cx = Math.near(x + (w - cw) * 0.5)
+  let ls = sung[q.scene]; let ts = told[q.scene]; let gs = if slim then 17.0 else 21.0
+  let gap = px(u, if slim then 14.0 else 18.0)
+  -- everything stands in the lower part, as high as it has to be
+  let sh = fmin(h * (if slim then 0.8 else 0.86), q.sc.size + px(u, 4.0))
+  let top = Math.near(y + h - sh - px(u, if slim then 58.0 else 86.0))
+  let shade = Math.near(fmin(px(u, 70.0), top - y))
+  for j in 0..trunc(shade) {
+    Gfx.rect_a(
+      u.s, trunc(x), trunc(top - shade) + j, trunc(w), 1, 0x05070F,
+      trunc(176.0 * Math.smooth(float(j) / shade))
+    )
+  }
+  Ui.fill_a(u, x, top, w, y + h - top, 0x05070F, 176)
+  let assumed = q.sc.size
+  Ui.scrolled(u, q.sc, 8901, x, top, w, sh, fn(t) {
+    var cy = t + px(u, 6.0)
+    fn say(s: String, size: Float, f: Font.Face, c: Int) {
+      cy = Desk.prose(u, f, size, cx, cy, cw, s, c)
+    }
+    List.eachi(ls, fn(i, l) {
+      let on = i == q.line; let (g, m) = l
+      let size = gs * fmin(1.0, cw / fmax(1.0, Ui.measure(u, Font.text, gs, g)))
+      Ui.label(u, Font.text, size, cx, cy + px(u, gs), g, if on then 0xE5B34F else 0xE9E2D3)
+      cy = cy + px(u, gs * 1.35); say(m, if slim then 13.5 else 15.0, Font.italic, 0xB9B1A2)
+      cy = cy + px(u, if slim then 5.0 else 8.0)
+    })
+    if !List.is_empty(ls) { cy = cy + gap * 0.6 }
+    for (who, s) in ts {
+      say(s, if slim then 16.0 else 18.0, if who then Font.italic else Font.text, 0xE9E2D3)
+      cy = cy + gap * 0.7
+    }
+    if Str.trim(q.said) != "" {
+      say(q.said, if slim then 16.0 else 18.0, Font.italic, 0xE27D60); cy = cy + gap * 0.7
+    }
+    var bx = cx; cy = cy + px(u, 4.0)
+    fn choice_(s: String, main: Bool) -> Bool {
+      let bw = Ui.button_width(u, s)
+      if bx > cx && bx + bw > cx + cw { bx = cx; cy = cy + px(u, 36.0) }
+      let hit = Ui.button(u, bx, cy, s, main); bx = bx + bw + px(u, 10.0); hit
+    }
+    match q.scene {
+      0 => if choice_("Go on", true) { on_to(q, 1) }
+      1 => {
+        if choice_("“You are very kind.”", false) { on_to(q, 2) }
+        else if choice_("“Who has moved my bed?”", false) { on_to(q, 3) }
+      }
+      2 => ()
+      3 => if Axes.entry(
+        u, q.answer, cx, cy, fmin(cw, px(u, 340.0)), "a word", "Say it"
+      ) { answered(q) }
+      4 => if choice_("Go on", true) { on_to(q, 5) }
+      5 => if choice_("Go on", true) { on_to(q, 6) }
+      6 => {
+        if choice_("Let it dawn", true) { q.pace = 0.0; on_to(q, 7) }
+        else if choice_("See what you have woven", false) { hush(); Shell.go("world:Visit") }
+      }
+      _ => if choice_("To the first page", true) {
+        hush(); q.scene = 0; q.hour = 22.4; q.pace = 1.0; q.said = ""; u.t = Ui.day; day = true
+        Shell.go("home")
+      }
+    }
+    cy = cy + px(u, if q.scene == 3 then 50.0 else if q.scene == 2 then 0.0 else 38.0)
+    if q.line >= 0 || (q.still && !List.is_empty(ls)) {
+      let s = if q.still then "let him sing" else "not so loud"
+      if Ui.link(
+        u, Font.text, 13.5, cx + cw - Ui.measure(u, Font.text, 13.5, s), cy - px(u, 18.0), s,
+        0x8A8478
+      ) { q.still = !q.still; if q.still { q.line = -1; hush() } else { sing(q, 0) } }
+    }
+    cy - t
+  })
+  -- how high it is was only known when it had been drawn: once more, or it would move under the
+  -- hand
+  if fabs(q.sc.size - assumed) > 0.5 { u.again = true }
+  if !day { u.t = theme }
+}
+let started = {
+  Shell.register("Night", fn() Shell.Place { title: "The night", view: view }); true
+}
+
+test "there is a way through the night" {
+  let q = Night {
+    ..night, scene: 3, still: true, sc: Ui.new_scroll(), answer: Edit.new("an oak tree")
+  }
+  answered(q); assert(q.scene == 3 && q.said != "", "an oak will do")
+  Edit.set_text(q.answer, "an olive"); answered(q); assert(q.scene == 4, "an olive will not do")
+  for ls in sung {
+    for (g, _) in ls {
+      match Verse.scan((Verse.read(g)).ns) {
+        Some((_, c)) => assert(c < 2.5, "this line limps: " ++ g)
+        None => fail("no line of Homer: " ++ g)
+      }
+    }
+  }
+}

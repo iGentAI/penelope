@@ -1,0 +1,737 @@
+-- ITHACA, a typeface drawn by a pen.  Letters are not outlines but skeletons: the path a pen
+-- takes. The pen is an ellipse with a width, a height and an angle; expanding the path by the
+-- pen gives the letter. One set of skeletons therefore yields every weight, contrast, slant and
+-- width. Units: 1000 to the em, x-height 500, capitals 700. 
+--   M x y        lift the pen and put it down          L x y   straight stroke
+--   h x y        quarter turn starting horizontally    v x y   quarter turn starting vertically
+--   z x y        S-curve, upright at both ends         C ...   cubic curve
+--   o x y        a dot
+-- Coordinates describe the inked box: strokes on its border are moved inwards by half the pen.
+import Gfx (Surf)
+import Vec (Vec)
+import Math (hypot)
+
+type Face = {
+  fid: Int, a: Float, b: Float, phi: Float, slant: Float, wide: Float, mono: Bool, track: Float,
+  serif: Float
+}
+type Skel = { width: Float, lsb: Float, rsb: Float, ops: Array<Float> }
+type Glyph = { gx: Int, gy: Int, gw: Int, gh: Int, data: Bytes }
+
+let table =
+  """
+space 0 130 130
+a 400 50 78 M 45 422 C 90 480 150 500 212 500 h 400 338 L 400 0 M 400 290 L 172 290 h 0 143 v 160 0 C 275 0 360 45 400 125
+b 450 80 45 M 0 0 L 0 750 M 0 290 C 20 420 110 500 235 500 h 450 250 v 235 0 C 110 0 20 80 0 210
+c 395 45 30 M 390 402 C 350 468 290 500 222 500 h 0 250 v 222 0 C 290 0 350 32 390 98
+d 450 45 80 M 450 0 L 450 750 M 450 290 C 430 420 340 500 215 500 h 0 250 v 215 0 C 340 0 430 80 450 210
+e 435 45 45 M 25 262 L 412 262 M 435 262 v 225 500 h 0 250 v 230 0 C 305 0 370 30 415 92
+f 275 30 0 M 88 0 L 88 590 v 215 750 C 240 750 258 748 275 742 M 0 500 L 262 500
+g 445 45 80 M 445 500 L 445 -40 v 225 -210 C 155 -210 90 -192 35 -150 M 445 300 C 425 425 338 500 213 500 h 0 262 v 213 22 C 338 22 425 95 445 220
+h 420 80 75 M 0 0 L 0 750 M 0 290 C 22 420 102 500 222 500 h 420 318 L 420 0
+i 80 80 80 M 0 0 L 0 500 o 0 672
+j 140 -20 80 M 140 500 L 140 -70 v 20 -210 L 0 -210 o 140 672
+k 405 80 15 M 0 0 L 0 750 M 380 500 L 18 185 M 128 285 L 405 0
+l 130 80 30 M 0 750 L 0 130 v 120 0 L 130 0
+m 690 80 75 M 0 0 L 0 500 M 0 290 C 18 420 88 500 192 500 h 345 328 L 345 0 M 345 290 C 363 420 433 500 537 500 h 690 328 L 690 0
+n 420 80 75 M 0 0 L 0 500 M 0 290 C 22 420 102 500 222 500 h 420 318 L 420 0
+o 475 45 45 M 237 500 h 0 250 v 237 0 h 475 250 v 237 500
+p 450 80 45 M 0 -210 L 0 500 M 0 290 C 20 420 110 500 235 500 h 450 250 v 235 0 C 110 0 20 80 0 210
+q 450 45 80 M 450 -210 L 450 500 M 450 290 C 430 420 340 500 215 500 h 0 250 v 215 0 C 340 0 430 80 450 210
+r 265 80 5 M 0 0 L 0 500 M 0 275 C 14 420 86 500 195 500 C 222 500 246 497 265 489
+s 348 40 45 M 325 422 C 285 476 235 500 178 500 h 14 372 z 348 134 v 172 0 C 112 0 50 26 5 88
+t 285 25 30 M 95 645 L 95 140 v 215 0 C 245 0 266 5 285 13 M 0 500 L 270 500
+u 420 75 80 M 0 500 L 0 182 v 192 0 C 315 0 396 80 420 210 M 420 500 L 420 0
+v 440 12 12 M 0 500 L 220 0 L 440 500
+w 690 15 15 M 0 500 L 170 0 L 345 500 L 520 0 L 690 500
+x 410 15 15 M 8 500 L 410 0 M 402 500 L 0 0
+y 440 12 12 M 440 500 L 140 -210 M 0 500 L 226 0
+z 370 40 40 M 10 500 L 360 500 M 355 500 L 5 0 M 0 0 L 370 0
+A 610 12 12 M 0 0 L 305 700 L 610 0 M 100 232 L 510 232
+B 480 85 45 M 0 0 L 0 700 M 0 700 L 240 700 h 448 535 v 240 372 M 0 372 L 262 372 h 480 188 v 255 0 L 0 0
+C 575 50 35 M 565 562 C 512 652 430 700 325 700 h 0 350 v 325 0 C 430 0 512 48 565 138
+D 585 85 50 M 0 0 L 0 700 M 0 700 L 235 700 h 585 350 v 235 0 L 0 0
+E 425 85 45 M 0 0 L 0 700 M 0 700 L 415 700 M 0 366 L 375 366 M 0 0 L 425 0
+F 405 85 25 M 0 0 L 0 700 M 0 700 L 405 700 M 0 350 L 365 350
+G 605 50 75 M 570 575 C 515 655 432 700 330 700 h 0 350 v 330 0 C 440 0 535 32 605 95 M 605 335 L 605 82 M 605 335 L 375 335
+H 560 85 85 M 0 0 L 0 700 M 560 0 L 560 700 M 0 362 L 560 362
+I 80 85 85 M 0 0 L 0 700
+J 325 20 80 M 325 700 L 325 190 v 150 0 C 88 0 38 20 0 58
+K 530 85 12 M 0 0 L 0 700 M 500 700 L 20 262 M 168 396 L 530 0
+L 395 85 20 M 0 700 L 0 0 M 0 0 L 395 0
+M 690 85 85 M 0 0 L 0 700 L 345 120 L 690 700 L 690 0
+N 570 85 85 M 0 0 L 0 700 L 570 0 L 570 700
+O 680 50 50 M 340 700 h 0 350 v 340 0 h 680 350 v 340 700
+P 460 85 30 M 0 0 L 0 700 M 0 700 L 255 700 h 460 510 v 255 318 L 0 318
+Q 680 50 50 M 340 700 h 0 350 v 340 0 h 680 350 v 340 700 M 395 200 L 640 -70
+R 500 85 20 M 0 0 L 0 700 M 0 700 L 255 700 h 462 512 v 255 325 L 0 325 M 235 325 L 500 0
+S 475 45 45 M 440 592 C 395 665 325 700 243 700 h 20 525 z 475 186 v 240 0 C 148 0 65 40 5 122
+T 520 15 15 M 0 700 L 520 700 M 260 700 L 260 0
+U 550 80 80 M 0 700 L 0 262 v 275 0 h 550 262 L 550 700
+V 600 12 12 M 0 700 L 300 0 L 600 700
+W 900 15 15 M 0 700 L 220 0 L 450 700 L 680 0 L 900 700
+X 540 15 15 M 10 700 L 540 0 M 530 700 L 0 0
+Y 540 12 12 M 0 700 L 270 300 L 540 700 M 270 340 L 270 0
+Z 500 40 40 M 15 700 L 490 700 M 485 700 L 5 0 M 0 0 L 500 0
+0 455 50 50 M 227 700 h 0 350 v 227 0 h 455 350 v 227 700
+1 240 130 185 M 0 562 L 165 700 M 200 700 L 200 0
+2 430 60 65 M 12 545 C 38 645 112 700 212 700 h 412 522 C 412 385 250 235 5 0 M 0 0 L 430 0
+3 430 55 70 M 12 592 C 58 662 125 700 208 700 h 402 537 v 212 375 L 140 375 M 212 375 h 430 190 v 212 0 C 120 0 45 38 0 115
+4 480 40 35 M 345 0 L 345 700 L 5 180 M 0 180 L 480 180
+5 420 65 70 M 385 700 L 62 700 M 62 700 L 40 375 M 40 375 C 90 418 150 438 212 438 h 420 222 v 202 0 C 120 0 48 34 0 96
+6 450 55 50 M 370 700 C 175 595 0 410 0 217 v 225 0 h 450 217 v 228 430 h 0 217
+7 430 55 70 M 0 700 L 430 700 M 425 700 L 128 0
+8 450 52 53 M 225 700 h 32 542 v 225 380 h 450 190 v 225 0 h 0 190 v 225 380 h 418 542 v 225 700
+9 450 50 55 M 80 0 C 275 105 450 290 450 483 v 225 700 h 0 483 v 222 270 h 450 483
+. 90 70 70 o 0 0
+, 90 60 70 M 62 62 L 10 -120
+: 90 80 80 o 0 0 o 0 400
+; 90 70 80 M 62 62 L 10 -120 o 20 400
+! 90 90 90 M 0 700 L 0 215 o 0 0
+? 355 40 45 M 0 590 C 40 665 100 700 175 700 h 355 545 C 355 400 172 400 172 210 o 172 0
+' 70 70 70 M 0 700 L 0 500
+" 210 70 70 M 0 700 L 0 500 M 210 700 L 210 500
+( 185 70 40 M 185 790 C 45 630 0 475 0 312 C 0 150 45 -5 185 -165
+) 185 40 70 M 0 790 C 140 630 185 475 185 312 C 185 150 140 -5 0 -165
+[ 170 90 40 M 0 780 L 170 780 M 0 780 L 0 -150 M 0 -150 L 170 -150
+] 170 40 90 M 170 780 L 0 780 M 170 780 L 170 -150 M 170 -150 L 0 -150
+{ 215 45 45 M 215 780 C 130 780 100 740 100 665 L 100 420 C 100 350 70 315 0 315 C 70 315 100 280 100 210 L 100 -35 C 100 -110 130 -150 215 -150
+} 215 45 45 M 0 780 C 85 780 115 740 115 665 L 115 420 C 115 350 145 315 215 315 C 145 315 115 280 115 210 L 115 -35 C 115 -110 85 -150 0 -150
+- 240 55 55 M 0 252 L 240 252
+– 440 40 40 M 0 252 L 440 252
+— 840 20 20 M 0 252 L 840 252
+_ 500 10 10 M 0 -120 L 500 -120
+/ 330 20 20 M 0 -120 L 330 780
+\ 330 20 20 M 0 780 L 330 -120
+| 80 100 100 M 0 -190 L 0 800
+& 570 45 20 M 570 0 L 148 512 C 95 580 108 700 238 700 C 358 700 382 565 290 482 C 200 402 0 345 0 178 v 192 0 C 365 0 485 145 508 335
+@ 720 45 45 M 535 455 L 505 235 C 495 150 570 120 625 172 C 695 238 720 330 705 430 C 680 590 550 690 390 690 C 170 690 0 520 0 290 C 0 80 150 -90 375 -90 C 470 -90 550 -65 615 -20 M 522 350 C 512 425 470 465 410 465 C 300 465 215 370 215 255 C 215 175 265 125 335 125 C 420 125 495 190 508 270
+# 520 35 35 M 195 700 L 110 0 M 415 700 L 330 0 M 25 472 L 520 472 M 0 222 L 495 222
+$ 475 45 45 M 440 592 C 395 665 325 700 243 700 h 20 525 z 475 186 v 240 0 C 148 0 65 40 5 122 M 240 800 L 240 -100
+% 700 40 40 M 150 700 h 0 540 v 150 380 h 300 540 v 150 700 M 550 320 h 400 160 v 550 0 h 700 160 v 550 320 M 565 700 L 140 0
+^ 380 50 50 M 0 430 L 190 700 L 380 430
+* 330 40 40 M 165 700 L 165 400 M 35 625 L 295 475 M 295 625 L 35 475
++ 440 60 60 M 0 290 L 440 290 M 220 510 L 220 70
+= 440 60 60 M 0 385 L 440 385 M 0 195 L 440 195
+< 420 60 60 M 420 510 L 0 290 M 0 290 L 420 70
+> 420 60 60 M 0 510 L 420 290 M 420 290 L 0 70
+~ 450 55 55 M 0 235 C 45 325 125 350 225 290 C 325 230 405 255 450 345
+` 130 60 60 M 0 760 L 130 620
+“ 230 50 40 M 60 710 L 10 520 M 220 710 L 170 520
+” 230 40 50 M 60 710 L 10 520 M 220 710 L 170 520
+‘ 70 50 40 M 60 710 L 10 520
+’ 70 40 50 M 60 710 L 10 520
+… 560 60 60 o 0 0 o 240 0 o 480 0
+• 150 60 60 O 75 260
+· 90 60 60 o 0 270
+° 200 40 40 M 100 710 h 0 610 v 100 510 h 200 610 v 100 710
+§ 330 50 50 M 310 640 C 285 685 235 710 175 710 h 20 590 z 330 330 v 170 210 M 175 480 h 0 360 z 312 90 v 155 -20 C 95 -20 45 5 20 50
+† 330 40 40 M 165 700 L 165 -150 M 0 480 L 330 480
+× 360 90 90 M 0 470 L 360 110 M 360 470 L 0 110
+÷ 440 60 60 M 0 290 L 440 290 o 178 430 o 178 60
+± 440 60 60 M 0 340 L 440 340 M 220 540 L 220 140 M 0 40 L 440 40
+≤ 420 60 60 M 420 540 L 0 345 M 0 345 L 420 150 M 0 40 L 420 40
+≥ 420 60 60 M 0 540 L 420 345 M 420 345 L 0 150 M 0 40 L 420 40
+≠ 440 60 60 M 0 385 L 440 385 M 0 195 L 440 195 M 330 540 L 110 40
+≡ 440 60 60 M 0 450 L 440 450 M 0 290 L 440 290 M 0 130 L 440 130
+≈ 450 55 55 M 0 345 C 45 425 125 445 225 395 C 325 345 405 365 450 445 M 0 145 C 45 225 125 245 225 195 C 325 145 405 165 450 245
+→ 640 50 50 M 0 290 L 625 290 M 430 480 L 640 290 M 640 290 L 430 100
+← 640 50 50 M 15 290 L 640 290 M 210 480 L 0 290 M 0 290 L 210 100
+↑ 380 50 50 M 190 -40 L 190 650 M 0 450 L 190 670 M 190 670 L 380 450
+↓ 380 50 50 M 190 670 L 190 -20 M 0 180 L 190 -40 M 190 -40 L 380 180
+↔ 760 50 50 M 15 290 L 745 290 M 190 480 L 0 290 M 0 290 L 190 100 M 570 480 L 760 290 M 760 290 L 570 100
+⇒ 660 50 50 M 0 375 L 550 375 M 0 205 L 550 205 M 430 510 L 660 290 M 660 290 L 430 70
+⇔ 800 50 50 M 110 375 L 690 375 M 110 205 L 690 205 M 230 510 L 0 290 M 0 290 L 230 70 M 570 510 L 800 290 M 800 290 L 570 70
+↦ 640 50 50 M 0 290 L 625 290 M 430 480 L 640 290 M 640 290 L 430 100 M 0 470 L 0 110
+∀ 590 15 15 M 0 700 L 295 0 L 590 700 M 100 465 L 490 465
+∃ 410 55 80 M 410 0 L 410 700 M 0 700 L 410 700 M 40 355 L 410 355 M 0 0 L 410 0
+¬ 440 60 60 M 0 370 L 440 370 M 440 370 L 440 170
+∧ 460 45 45 M 0 0 L 230 560 L 460 0
+∨ 460 45 45 M 0 560 L 230 0 L 460 560
+⊢ 480 80 50 M 0 620 L 0 0 M 0 310 L 480 310
+⊤ 480 50 50 M 0 620 L 480 620 M 240 620 L 240 0
+⊥ 480 50 50 M 0 0 L 480 0 M 240 620 L 240 0
+∈ 400 60 60 M 400 550 L 265 550 h 0 290 v 265 30 L 400 30 M 20 290 L 385 290
+∉ 400 60 60 M 400 550 L 265 550 h 0 290 v 265 30 L 400 30 M 20 290 L 385 290 M 320 670 L 110 -90
+⊆ 440 60 60 M 440 600 L 230 600 h 0 390 v 230 180 L 440 180 M 0 40 L 440 40
+⊂ 440 60 60 M 440 520 L 230 520 h 0 290 v 230 60 L 440 60
+∪ 440 60 60 M 0 560 L 0 220 v 220 0 h 440 220 L 440 560
+∩ 440 60 60 M 0 0 L 0 340 v 220 560 h 440 340 L 440 0
+∅ 480 50 50 M 240 560 h 0 290 v 240 20 h 480 290 v 240 560 M 440 620 L 40 -40
+∞ 640 50 50 M 320 290 C 250 390 215 440 140 440 h 0 290 v 140 140 C 215 140 250 190 320 290 C 390 390 425 440 500 440 h 640 290 v 500 140 C 425 140 390 190 320 290
+∘ 240 70 70 M 120 410 h 0 290 v 120 170 h 240 290 v 120 410
+∣ 80 80 80 M 0 -100 L 0 700
+‖ 200 80 80 M 0 -100 L 0 700 M 200 -100 L 200 700
+⟨ 230 60 40 M 230 780 L 0 312 M 0 312 L 230 -155
+⟩ 230 40 60 M 0 780 L 230 312 M 230 312 L 0 -155
+√ 480 40 0 M 0 330 L 90 370 M 90 370 L 230 -60 M 230 -60 L 470 780
+∑ 560 50 50 M 540 760 L 10 760 M 15 760 L 300 320 M 300 320 L 5 -100 M 0 -100 L 560 -100
+∏ 600 60 60 M 0 760 L 600 760 M 90 760 L 90 -100 M 510 760 L 510 -100
+∫ 330 40 40 M 330 800 C 300 850 215 850 195 740 L 130 -40 C 115 -150 40 -160 0 -110
+∂ 450 50 50 M 70 640 C 120 690 170 710 230 710 C 380 710 450 560 450 350 C 450 130 340 0 200 0 h 0 190 v 210 390 C 320 390 410 320 445 230
+∇ 580 20 20 M 0 700 L 580 700 M 20 700 L 290 0 L 560 700
+∎ 380 80 80 B 0 0 380 480
+✓ 440 50 50 M 0 260 L 150 70 M 150 70 L 440 560
+✗ 400 50 50 M 0 520 L 400 60 M 400 520 L 0 60
+′ 120 40 40 M 110 730 L 20 500
+″ 250 40 40 M 110 730 L 20 500 M 240 730 L 150 500
+↱ 400 60 60 M 110 -60 L 110 440 M 110 440 L 390 440 M 250 590 L 400 440 M 400 440 L 250 290
+↰ 400 60 60 M 290 -60 L 290 440 M 290 440 L 10 440 M 150 590 L 0 440 M 0 440 L 150 290
+↳ 400 60 60 M 110 640 L 110 140 M 110 140 L 390 140 M 250 290 L 400 140 M 400 140 L 250 -10
+↲ 400 60 60 M 290 640 L 290 140 M 290 140 L 10 140 M 150 290 L 0 140 M 0 140 L 150 -10
+⬎ 440 50 50 M 0 440 L 290 440 M 290 440 L 290 -50 M 140 100 L 290 -60 M 290 -60 L 440 100
+⬏ 440 50 50 M 0 140 L 290 140 M 290 140 L 290 630 M 140 480 L 290 640 M 290 640 L 440 480
+⬐ 440 50 50 M 440 440 L 150 440 M 150 440 L 150 -50 M 0 100 L 150 -60 M 150 -60 L 300 100
+⬑ 440 50 50 M 440 140 L 150 140 M 150 140 L 150 630 M 0 480 L 150 640 M 150 640 L 300 480
+╱ 480 40 40 M 0 -100 L 480 700
+╲ 480 40 40 M 0 700 L 480 -100
+⟦ 200 90 40 M 0 780 L 200 780 M 0 780 L 0 -150 M 0 -150 L 200 -150 M 110 780 L 110 -150
+⟧ 200 40 90 M 200 780 L 0 780 M 200 780 L 200 -150 M 200 -150 L 0 -150 M 90 780 L 90 -150
+‹ 170 40 40 M 170 470 L 0 270 M 0 270 L 170 70
+› 170 40 40 M 0 470 L 170 270 M 170 270 L 0 70
+✝ 330 40 40 M 165 700 L 165 -150 M 0 480 L 330 480
+▸ 300 60 60 M 0 480 L 300 290 M 300 290 L 0 100 M 20 480 L 20 100
+▾ 380 60 60 M 0 440 L 190 160 M 190 160 L 380 440 M 0 430 L 380 430
+ℕ 590 80 80 M 0 0 L 0 700 L 590 0 L 590 700 M 120 0 L 120 560
+ℤ 540 45 45 M 15 700 L 530 700 M 400 700 L 5 0 M 535 700 L 140 0 M 0 0 L 540 0
+ℚ 680 50 50 M 340 700 h 0 350 v 340 0 h 680 350 v 340 700 M 180 640 L 180 60 M 395 200 L 640 -70
+ℝ 540 80 20 M 0 0 L 0 700 M 120 700 L 120 0 M 0 700 L 290 700 h 500 512 v 290 325 L 0 325 M 265 325 L 540 0
+ℂ 590 50 35 M 575 562 C 522 652 440 700 335 700 h 0 350 v 335 0 C 440 0 522 48 575 138 M 170 635 L 170 65
+α 480 45 25 M 455 500 C 430 300 350 0 205 0 h 0 250 v 205 500 C 350 500 390 220 480 0
+β 440 80 50 M 0 -210 L 0 560 v 205 740 h 400 575 v 200 410 M 170 410 L 215 410 h 440 200 v 230 0 C 120 0 30 60 0 150
+γ 440 15 15 M 0 450 C 40 510 110 520 150 420 L 225 60 M 440 500 L 225 20 L 190 -210
+δ 460 45 45 M 390 700 C 340 750 130 760 130 640 C 130 540 460 480 460 240 v 230 0 h 0 230 v 230 455
+ε 370 45 40 M 355 430 C 315 480 265 500 205 500 h 25 382 v 195 262 M 215 262 h 0 128 v 200 0 C 270 0 330 22 370 75
+ζ 370 45 25 M 40 750 L 360 750 M 350 750 C 170 600 0 420 0 215 C 0 60 110 40 210 20 C 330 0 370 -40 330 -150
+η 420 80 75 M 0 0 L 0 500 M 0 290 C 22 420 102 500 222 500 h 420 318 L 420 -210
+θ 440 55 55 M 220 750 h 0 375 v 220 0 h 440 375 v 220 750 M 20 375 L 420 375
+ι 130 80 25 M 0 500 L 0 130 v 115 0 L 130 0
+κ 400 80 15 M 0 0 L 0 500 M 375 500 L 18 215 M 130 300 L 400 0
+λ 460 15 15 M 40 750 C 130 760 160 700 190 610 L 460 0 M 235 470 L 0 0
+μ 430 80 60 M 0 500 L 0 -210 M 0 182 v 192 0 C 315 0 396 80 420 210 M 420 500 L 420 0
+ν 420 20 15 M 0 500 L 205 0 C 330 150 420 320 420 500
+ξ 370 45 25 M 40 750 L 340 750 M 250 750 h 55 615 v 230 460 L 300 460 M 220 460 h 0 220 C 0 70 110 40 210 20 C 330 0 370 -40 330 -150
+ο 475 45 45 M 237 500 h 0 250 v 237 0 h 475 250 v 237 500
+π 530 25 25 M 0 470 L 530 470 M 130 470 L 110 0 M 400 470 L 400 110 v 500 0
+ρ 450 80 45 M 0 -210 L 0 250 v 230 500 h 450 250 v 230 0 C 110 0 20 80 0 210
+σ 500 45 15 M 500 480 L 230 480 h 0 235 v 225 0 h 450 230 v 270 480
+ς 380 45 20 M 370 440 C 330 485 280 500 220 500 h 0 270 C 0 60 120 40 210 20 C 330 0 370 -40 330 -150
+τ 380 25 25 M 0 470 L 380 470 M 180 470 L 180 120 v 300 0
+υ 430 75 50 M 0 500 L 0 200 v 200 0 h 430 270 C 430 360 410 440 380 500
+φ 580 45 45 M 210 480 C 60 440 0 350 0 230 v 290 0 h 580 250 v 420 500 h 290 340 L 290 -210
+χ 440 15 15 M 0 500 C 80 520 120 470 150 390 L 300 -80 C 330 -190 370 -230 440 -210 M 420 500 L 10 -210
+ψ 580 70 70 M 0 500 L 0 270 v 290 0 h 580 270 L 580 500 M 290 700 L 290 -210
+ω 640 45 45 M 120 490 C 40 430 0 340 0 210 v 165 0 h 320 190 L 320 330 M 320 190 v 475 0 h 640 210 C 640 340 600 430 520 490
+Γ 400 85 20 M 0 0 L 0 700 M 0 700 L 400 700
+Δ 620 15 15 M 0 0 L 310 700 L 620 0 M 20 0 L 600 0
+Θ 680 50 50 M 340 700 h 0 350 v 340 0 h 680 350 v 340 700 M 170 350 L 510 350
+Λ 610 12 12 M 0 0 L 305 700 L 610 0
+Ξ 500 50 50 M 10 700 L 490 700 M 60 360 L 440 360 M 0 0 L 500 0
+Π 560 85 85 M 0 0 L 0 700 M 560 0 L 560 700 M 0 700 L 560 700
+Σ 500 50 40 M 490 700 L 10 700 M 10 700 L 280 350 M 280 350 L 0 0 M 0 0 L 500 0
+Φ 680 50 50 M 340 580 h 0 350 v 340 120 h 680 350 v 340 580 M 340 720 L 340 -20
+Ψ 640 60 60 M 0 700 L 0 420 v 320 200 h 640 420 L 640 700 M 320 720 L 320 0
+Ω 660 40 40 M 0 0 L 225 0 M 225 0 C 90 90 0 220 0 390 v 330 700 h 660 390 C 660 220 570 90 435 0 M 435 0 L 660 0
+"""
+
+-- ------------------------------------------------------------------ reading the table
+let skels: Ints.Ints<Skel> = Ints.new()
+let monos: Ints.Ints<Skel> = Ints.new()   -- letters redrawn for the fixed width faces
+let mono_table =
+  """
+i 360 0 0 M 20 500 L 180 500 M 180 500 L 180 0 M 0 0 L 360 0 O 172 672
+j 300 0 0 M 60 500 L 260 500 M 260 500 L 260 -70 v 110 -210 L 0 -210 O 252 672
+l 360 0 0 M 20 750 L 170 750 M 170 750 L 170 140 v 300 0 L 360 0
+r 330 0 0 M 60 0 L 60 500 M 60 280 C 75 420 160 500 260 500 C 290 500 312 497 330 489
+f 340 0 0 M 130 0 L 130 590 v 270 750 L 340 750 M 0 500 L 330 500
+t 330 0 0 M 120 660 L 120 150 v 250 0 L 330 0 M 0 500 L 320 500
+I 340 0 0 M 0 700 L 340 700 M 170 700 L 170 0 M 0 0 L 340 0
+1 340 0 0 M 20 570 L 180 700 M 190 700 L 190 0 M 10 0 L 340 0
+0 420 0 0 M 210 700 h 0 350 v 210 0 h 420 350 v 210 700 M 330 560 L 90 140
+"""
+fn op_code(s: String) -> Float = match s {
+  "M" => 1.0, "L" => 2.0, "h" => 3.0, "v" => 4.0, "z" => 5.0, "C" => 6.0, "o" => 7.0, "O" => 8.0
+  "B" => 9.0, _ => -1.0
+}
+fn read_table(text: String, into: Ints.Ints<Skel>) {
+  for ln in Str.lines(text) {
+    match Str.words(ln) {
+      [ch, w, l, r, ..path] => {
+        let v = Vec.new()
+        for t in path {
+          let k = if Lexer.is_digit(t[0]) || t[0] == '-' && len(t) > 1 then -1.0 else op_code(t)
+          if k > 0.0 { Vec.push(v, 100000.0 + k) } else { Vec.push(v, Str.to_float(t)) }
+        }
+        let (cp, _) = if ch == "space" then (32, 1) else Str.decode(ch, 0)
+        Ints.put(into, cp, Skel {
+          width: Str.to_float(w), lsb: Str.to_float(l), rsb: Str.to_float(r),
+          ops: Vec.to_array(v)
+        })
+      }
+      _ => ()
+    }
+  }
+}
+let loaded = { read_table(table, skels); read_table(mono_table, monos); true }
+
+-- ------------------------------------------------------------------ faces
+var face_count = 0
+let faces: Vec<Face> = Vec.new()
+fn make(
+  a: Float, b: Float, phi: Float, slant: Float, wide: Float, mono: Bool, track: Float,
+  serif: Float
+) -> Face {
+  let f = Face {
+    fid: Vec.size(faces), a: a, b: b, phi: phi, slant: slant, wide: wide, mono: mono,
+    track: track, serif: serif
+  }
+  Vec.push(faces, f); f
+}
+let text = make(41.0, 32.0, 0.35, 0.0, 1.0, false, 0.0, 0.0)
+let italic = make(39.0, 30.0, 0.35, 0.2, 0.95, false, 0.0, 0.0)
+let bold = make(62.0, 47.0, 0.35, 0.0, 1.04, false, 4.0, 0.0)
+let light = make(27.0, 21.0, 0.35, 0.0, 1.02, false, 6.0, 0.0)
+let mono = make(38.0, 32.0, 0.2, 0.0, 1.0, true, 0.0, 0.0)
+let mono_bold = make(54.0, 44.0, 0.2, 0.0, 1.0, true, 0.0, 0.0)
+let display = make(30.0, 17.0, 0.4, 0.0, 1.0, false, 8.0, 0.0)
+let mono_adv = 530.0
+
+-- characters composed of a base letter and marks above or below it: (base, marks) marks: 1
+-- acute 2 grave 4 circumflex 8 smooth breathing 16 rough breathing 32 iota subscript 64
+-- diaeresis; 128 the whole letter small and low, 256 small and high
+fn compose(cp: Int) -> (Int, Int) {
+  if cp >= 0x2080 && cp <= 0x2089 { return ('0' + cp - 0x2080, 128) }
+  if cp == 0x2070 || (cp >= 0x2074 && cp <= 0x2079) { return ('0' + cp - 0x2070, 256) }
+  if cp >= 0x1F00 && cp < 0x1F70 {
+    let row = (cp - 0x1F00) >> 4; let k = cp & 15
+    let base = match row {
+      0 => 0x3B1, 1 => 0x3B5, 2 => 0x3B7, 3 => 0x3B9, 4 => 0x3BF, 5 => 0x3C5, _ => 0x3C9
+    }
+    let b = if k >= 8 then base - 32 else base
+    let m =
+      (if k & 1 == 0 then 8 else 16) | (match (k & 7) >> 1 { 1 => 2, 2 => 1, 3 => 4, _ => 0 })
+    return (b, m)
+  }
+  -- with an iota below
+  if cp >= 0x1F80 && cp < 0x1FB0 {
+    let (b, m) =
+      compose(match (cp - 0x1F80) >> 4 { 0 => 0x1F00, 1 => 0x1F20, _ => 0x1F60 } + (cp & 15))
+    return (b, m | 32)
+  }
+  if cp >= 0x1F70 && cp < 0x1F7E {
+    return (
+      match (cp - 0x1F70) >> 1 {
+        0 => 0x3B1, 1 => 0x3B5, 2 => 0x3B7, 3 => 0x3B9, 4 => 0x3BF, 5 => 0x3C5, _ => 0x3C9
+      },
+      if cp & 1 == 0 then 2 else 1
+    )
+  }
+  match cp {
+    0x3AC => (0x3B1, 1), 0x3AD => (0x3B5, 1), 0x3AE => (0x3B7, 1), 0x3AF => (0x3B9, 1)
+    0x3CC => (0x3BF, 1), 0x3CD => (0x3C5, 1), 0x3CE => (0x3C9, 1)
+    0x1FB6 => (0x3B1, 4), 0x1FC6 => (0x3B7, 4), 0x1FD6 => (0x3B9, 4), 0x1FE6 => (0x3C5, 4)
+    0x1FF6 => (0x3C9, 4), 0x1FB2 => (0x3B1, 34), 0x1FB4 => (0x3B1, 33), 0x1FC2 => (0x3B7, 34)
+    0x1FC4 => (0x3B7, 33), 0x1FF2 => (0x3C9, 34), 0x1FF4 => (0x3C9, 33), 0x3B0 => (0x3C5, 65)
+    0x1FE3 => (0x3C5, 65), 0x1FD3 => (0x3B9, 65), 0x1FD7 => (0x3B9, 68), 0x1FE2 => (0x3C5, 66)
+    0x1FE7 => (0x3C5, 68)
+    0x386 => (0x391, 1), 0x388 => (0x395, 1), 0x389 => (0x397, 1), 0x38A => (0x399, 1)
+    0x38C => (0x39F, 1), 0x38E => (0x3A5, 1), 0x38F => (0x3A9, 1), 0x3AA => (0x399, 64)
+    0x3AB => (0x3A5, 64), 0x1FEC => (0x3A1, 16), 0x2BC => (0x2019, 0)
+    0x1FB3 => (0x3B1, 32), 0x1FC3 => (0x3B7, 32), 0x1FF3 => (0x3C9, 32), 0x1FF7 => (0x3C9, 36)
+    0x1FC7 => (0x3B7, 36), 0x1FB7 => (0x3B1, 36), 0x1FE5 => (0x3C1, 16)
+    0x3CA => (0x3B9, 64), 0x3CB => (0x3C5, 64), 0x390 => (0x3B9, 65), 0x1FD2 => (0x3B9, 66)
+    0xE9 => ('e', 1), 0xE8 => ('e', 2), 0xEA => ('e', 4), 0xEB => ('e', 64), 0xE1 => ('a', 1)
+    0xE0 => ('a', 2), 0xE4 => ('a', 64), 0xF6 => ('o', 64), 0xFC => ('u', 64), 0xF3 => ('o', 1)
+    0xED => ('i', 1), 0xEF => ('i', 64), 0xE2 => ('a', 4), 0xF4 => ('o', 4), 0xFA => ('u', 1)
+    0x391 => ('A', 0), 0x392 => ('B', 0), 0x395 => ('E', 0), 0x396 => ('Z', 0)
+    0x397 => ('H', 0), 0x399 => ('I', 0), 0x39A => ('K', 0), 0x39C => ('M', 0)
+    0x39D => ('N', 0), 0x39F => ('O', 0), 0x3A1 => ('P', 0), 0x3A4 => ('T', 0)
+    0x3A5 => ('Y', 0), 0x3A7 => ('X', 0), 0x2212 => (0x2013, 0), 0x22C5 => (0xB7, 0)
+    0xA0 => (32, 0), 0x1FBD => (0x2019, 0), 0x1FBF => (0x2019, 0)
+    0xB9 => ('1', 256), 0xB2 => ('2', 256), 0xB3 => ('3', 256), 0x207B => ('-', 256)
+    0x207F => ('n', 256)
+    _ => (cp, 0)
+  }
+}
+fn alias(cp: Int) -> Int { let (b, m) = compose(cp); if m == 0 then b else cp }
+fn skeleton(cp0: Int) -> Skel {
+  let cp = alias(cp0)
+  match Ints.get(skels, cp) {
+    Some(s) => s
+    None =>
+      match Ints.get(skels, 0x2205) { Some(s) => s, None => fail("the typeface is empty") }
+  }
+}
+fn known(cp: Int) -> Bool { let (b, _) = compose(cp); Ints.has(skels, alias(b)) }
+
+-- ------------------------------------------------------------------ the pen
+type Pen = {
+  m: Gfx.Mask, f: Face, sc: Float, ox: Float, oy: Float, w: Float, c: Float, s: Float,
+  mut lo: Float, mut hi: Float
+}
+-- point of the pen's rim whose outward normal is (nx, ny)
+fn rim(p: Pen, nx: Float, ny: Float) -> (Float, Float) {
+  let u = (nx * p.c + ny * p.s) * p.f.a; let v = (ny * p.c - nx * p.s) * p.f.b
+  let h = hypot(u, v)
+  let pu = u * p.f.a / h; let pv = v * p.f.b / h
+  (pu * p.c - pv * p.s, pu * p.s + pv * p.c)
+}
+fn sx(p: Pen, x: Float, y: Float) -> Float = p.ox + (x + p.f.slant * y) * p.sc
+fn sy(p: Pen, y: Float) -> Float = p.oy - y * p.sc
+fn seg(p: Pen, ax: Float, ay: Float, bx: Float, by: Float) {
+  Gfx.edge(p.m, sx(p, ax, ay), sy(p, ay), sx(p, bx, by), sy(p, by))
+}
+fn quad(
+  p: Pen, ax: Float, ay: Float, bx: Float, by: Float, cx: Float, cy: Float, dx: Float, dy: Float
+) {
+  let area = (bx - ax) * (cy - ay)
+    - (cx - ax) * (by - ay) + (cx - ax) * (dy - ay) - (dx - ax) * (cy - ay)
+  if area >= 0.0 {
+    seg(p, ax, ay, bx, by); seg(p, bx, by, cx, cy); seg(p, cx, cy, dx, dy)
+    seg(p, dx, dy, ax, ay)
+  }
+  else {
+    seg(p, ax, ay, dx, dy); seg(p, dx, dy, cx, cy); seg(p, cx, cy, bx, by)
+    seg(p, bx, by, ax, ay)
+  }
+}
+fn key(y: Float) -> Bool = y == 0.0 || y == 500.0 || y == 700.0 || y == 750.0 || y == -210.0
+-- half thickness of nearly horizontal and nearly vertical strokes
+fn hh(p: Pen) -> Float { let (_, y) = rim(p, 0.0, 1.0); y }
+fn hw(p: Pen) -> Float { let (x, _) = rim(p, 1.0, 0.0); x }
+fn inset_y(p: Pen, y: Float, round: Bool) -> Float {
+  -- move horizontal strokes at the border inside; curves overshoot a little
+  let h = hh(p) - (if round then 9.0 else 0.0)
+  if y <= 0.0 { if y == -210.0 then y + h else if y < 0.0 then y else h }
+  else if y >= 700.0 then y - h
+  else if y == 500.0 then y - h
+  else if y < 500.0 then h + y * (500.0 - 2.0 * h) / 500.0
+  else y - h
+}
+fn inset_x(p: Pen, x: Float) -> Float {
+  let h = hw(p); if p.w < 2.0 * h then h + (x - 0.0) * 0.5 else h + x * (p.w - 2.0 * h) / p.w
+}
+-- a straight stroke; steep ones are cut level, flat ones upright. js, je: this end continues a
+-- curve
+fn stroke(p: Pen, x0: Float, y0: Float, x1: Float, y1: Float, js: Bool, je: Bool) {
+  let steep = fabs(y1 - y0) > 0.75 * fabs(x1 - x0)
+  if steep {
+    let ax = inset_x(p, x0); let bx = inset_x(p, x1)
+    -- ends that run into a curve overlap it, the more the more slanted the pen's edge is
+    let (_, sl) = rim(p, 1.0, 0.0); let ov = fmax(12.0, fabs(sl) + 3.0)
+    let up = if y1 > y0 then ov else -ov
+    let ay = if key(y0) then y0 else inset_y(p, y0, false) - up
+    let by = if key(y1) then y1 else inset_y(p, y1, false) + up
+    let dx = bx - ax; let dy = by - ay; let l = hypot(dx, dy)
+    let (rx, ry) = rim(p, dy / l, -dx / l)
+    let k = rx - ry * dx / dy -- horizontal half width of the slanted stroke
+    quad(p, ax - k, ay, ax + k, ay, bx + k, by, bx - k, by)
+    if p.f.serif > 0.0 { serif(p, ax, ay, k, by > ay); serif(p, bx, by, k, ay > by) }
+  } else {
+    let ay = inset_y(p, y0, false); let by = inset_y(p, y1, false)
+    let slope = (by - ay) / (x1 - x0)
+    let l = hypot(x1 - x0, by - ay); let (rx, ry) = rim(p, -(by - ay) / l, (x1 - x0) / l)
+    let k = ry - rx * slope
+    -- a flat stroke that is not level ends at the pen's edge, so keep it inside the box
+    let d = Math.sign(x1 - x0); let (sl, _) = rim(p, 0.0, 1.0)
+    let ov = fmax(10.0, fabs(sl) + 3.0)
+    let x00 = if js then inset_x(p, x0) - ov * d
+      else if ay == by then x0
+      else inset_x(p, x0) - 0.35 * p.f.a * d
+    let x11 = if je then inset_x(p, x1) + ov * d
+      else if ay == by then x1
+      else inset_x(p, x1) + 0.35 * p.f.a * d
+    quad(p, x00, ay - k, x11, by - k, x11, by + k, x00, ay + k)
+  }
+}
+fn serif(p: Pen, x: Float, y: Float, k: Float, bottom: Bool) {
+  if key(y) {
+    let e = p.f.serif; let t = hh(p) * 1.1; let y2 = if bottom then y + t else y - t
+    let left = if y == 500.0 || y == 750.0 then x - k - e else x - k - e
+    let right = if y == 500.0 || y == 750.0 then x else x + k + e
+    quad(p, left, y, right, y, right, y2, left, y2)
+  }
+}
+-- a smooth curve in box coordinates already moved inside
+fn curve(
+  p: Pen, x0: Float, y0: Float, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float
+) {
+  let size = (
+    fabs(x1 - x0)
+      + fabs(y1 - y0) + fabs(x2 - x1) + fabs(y2 - y1) + fabs(x3 - x2) + fabs(y3 - y2)
+  ) * p.sc
+  let n = min(40, 4 + trunc(@sqrt(size) * 1.3))
+  var plx = 0.0; var ply = 0.0; var prx = 0.0; var pry = 0.0
+  for i in 0..n + 1 {
+    let t = float(i) / float(n); let u = 1.0 - t
+    let x = u * u * u * x0 + 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t * x3
+    let y = u * u * u * y0 + 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t * y3
+    var dx = u * u * (x1 - x0) + 2.0 * u * t * (x2 - x1) + t * t * (x3 - x2)
+    var dy = u * u * (y1 - y0) + 2.0 * u * t * (y2 - y1) + t * t * (y3 - y2)
+    let l = hypot(dx, dy)
+    if l < 1.0e-6 { dx = x3 - x0; dy = y3 - y0 }
+    let d = hypot(dx, dy); let (rx, ry) = rim(p, -dy / d, dx / d)
+    if i > 0 { quad(p, plx, ply, x + rx, y + ry, x - rx, y - ry, prx, pry) }
+    plx = x + rx; ply = y + ry; prx = x - rx; pry = y - ry
+  }
+}
+fn dot(p: Pen, cx: Float, cy: Float, r: Float) {
+  let n = 20; var px = cx + r; var py = cy
+  for i in 1..n + 1 {
+    let t = Math.tau * float(i) / float(n); let x = cx + r * Math.cos(t)
+    let y = cy + r * Math.sin(t); quad(p, cx, cy, px, py, x, y, cx, cy); px = x; py = y
+  }
+}
+fn run(p: Pen, ops: Array<Float>) {
+  var i = 0; var x = 0.0; var y = 0.0; let n = len(ops); let k = 0.58
+  fn fx(v) = inset_x(p, v * p.f.wide)
+  -- the previous stroke was straight and level; was a curve
+  var flat = false; var curved = false
+  fn fy(v) = inset_y(p, v, !flat)
+  while i < n {
+    let op = trunc(ops[i] - 100000.0)
+    match op {
+      1 => { x = ops[i + 1]; y = ops[i + 2]; i += 3; flat = false; curved = false }
+      2 => {
+        stroke(
+          p, x * p.f.wide, y, ops[i + 1] * p.f.wide, ops[i + 2], curved,
+          i + 3 < n && ops[i + 3] >= 100003.0 && ops[i + 3] <= 100006.0
+        )
+        curved = false; flat = y == ops[i + 2]; x = ops[i + 1]; y = ops[i + 2]; i += 3
+      }
+      3 | 4 | 5 => {
+        let x2 = ops[i + 1]; let y2 = ops[i + 2]; let ax = fx(x); let ay = fy(y)
+        let bx = fx(x2)
+        flat = op == 4 && i + 5 < n && ops[i + 3] == 100002.0 && ops[i + 5] == y2
+        let by = fy(y2); flat = false
+        if op == 3 { curve(p, ax, ay, ax + k * (bx - ax), ay, bx, by - k * (by - ay), bx, by) }
+        else if op == 4 {
+          curve(p, ax, ay, ax, ay + k * (by - ay), bx - k * (bx - ax), by, bx, by)
+        }
+        else { curve(p, ax, ay, ax, ay + 0.72 * (by - ay), bx, by - 0.72 * (by - ay), bx, by) }
+        x = x2; y = y2; i += 3; curved = true
+      }
+      6 => {
+        curve(
+          p, fx(x), fy(y), fx(ops[i + 1]), fy(ops[i + 2]), fx(ops[i + 3]), fy(ops[i + 4]),
+          fx(ops[i + 5]), fy(ops[i + 6])
+        )
+        x = ops[i + 5]; y = ops[i + 6]; i += 7; curved = true; flat = false
+      }
+      7 => {
+        let r = p.f.a * 1.28
+        dot(
+          p, if p.w < 100.0 * p.f.wide then hw(p) else fx(ops[i + 1]) + 4.0,
+          if ops[i + 2] == 0.0 then r - 4.0 else ops[i + 2], r
+        )
+        i += 3
+      }
+      8 => { dot(p, ops[i + 1] * p.f.wide, ops[i + 2], 75.0 + 0.3 * p.f.a); i += 3 }
+      9 => {
+        quad(
+          p, ops[i + 1], ops[i + 2], ops[i + 3], ops[i + 2], ops[i + 3], ops[i + 4], ops[i + 1],
+          ops[i + 4]
+        )
+        i += 5
+      }
+      _ => { i = n }
+    }
+  }
+}
+-- marks sit above x-height letters or before capitals
+fn marks(p: Pen, m: Int, w: Float, tall: Bool) {
+  let up = if tall then 90.0 else 0.0; let c = 0.5 * w
+  fn at(x, y, ops) {
+    let q = Pen {
+      m: p.m, f: p.f, sc: p.sc * 1.0, ox: p.ox + x * p.sc, oy: p.oy - y * p.sc, w: 1000.0,
+      c: p.c, s: p.s, lo: 0.0, hi: 0.0
+    }
+    run(q, ops)
+  }
+  let o = 100000.0; let br = m & 24 != 0; let acc = m & 7 != 0
+  let bx = if br && acc then c - 110.0 else c - 40.0
+  let ax = if br && acc then c + 10.0 else c - 50.0
+  if m & 1 != 0 { at(ax, 575.0 + up, #[o + 1.0, 0.0, 0.0, o + 2.0, 80.0, 170.0]) }
+  if m & 2 != 0 { at(ax, 575.0 + up, #[o + 1.0, 80.0, 0.0, o + 2.0, 0.0, 170.0]) }
+  if m & 4 != 0 {
+    let y = if br then 690.0 else 590.0
+    at(
+      c - 130.0, y + up, #[o + 1.0, 0.0, 10.0, o + 6.0, 40.0, 100.0, 160.0, 100.0, 210.0, 10.0]
+    )
+  }
+  if m & 8 != 0 {
+    at(bx, 580.0 + up, #[o + 1.0, 5.0, 130.0, o + 6.0, 75.0, 130.0, 75.0, 60.0, 15.0, 10.0])
+  }
+  if m & 16 != 0 {
+    at(bx, 580.0 + up, #[o + 1.0, 60.0, 130.0, o + 6.0, -5.0, 130.0, -5.0, 60.0, 50.0, 10.0])
+  }
+  if m & 32 != 0 { at(c - 20.0, -200.0, #[o + 1.0, 0.0, 130.0, o + 2.0, 0.0, 10.0]) }
+  if m & 64 != 0 {
+    let r = p.f.a * 1.1; dot(p, c - 85.0, 655.0 + up, r); dot(p, c + 85.0, 655.0 + up, r)
+  }
+}
+
+-- ------------------------------------------------------------------ metrics
+fn box_width(f: Face, s: Skel) -> Float = s.width * f.wide
+  + (if s.width > 200.0 then (f.a - 41.0) * 0.9 else 0.0)
+fn advance(f: Face, cp: Int) -> Float { -- in 1/1000 em
+  if f.mono { return mono_adv }
+  let (b, m) = compose(cp); let s = skeleton(b)
+  if m >= 128 { return (0.7 * s.lsb + box_width(f, s) + 0.7 * s.rsb) * 0.64 }
+  s.lsb + box_width(f, s) + s.rsb + f.track
+}
+-- how far the ink reaches in 24 horizontal bands, for optical kerning: left and right profile
+let profiles: Ints.Ints<Array<Float>> = Ints.new()
+fn profile(f: Face, cp: Int) -> Array<Float> {
+  let k = f.fid * 0x200000 + cp
+  match Ints.get(profiles, k) {
+    Some(p) => p
+    None => {
+      let g = raster(f, cp, 40.0, 0.0); let r = Arr.raw(48, 0.0)
+      for j in 0..24 { r[j] = 1.0e6; r[24 + j] = -1.0e6 }
+      for y in 0..g.gh {
+        let band = clamp((y + g.gy + 32) * 24 / 42, 0, 23)
+        for x in 0..g.gw {
+          if g.data[y * g.gw + x] > 100 {
+            let u = float(g.gx + x) * 25.0; r[band] = fmin(r[band], u)
+            r[24 + band] = fmax(r[24 + band], u + 25.0)
+          }
+        }
+      }
+      Ints.put(profiles, k, r); r
+    }
+  }
+}
+let kerns: Ints.Ints<Float> = Ints.new()
+fn kern(f: Face, a: Int, b: Int) -> Float {
+  if f.mono || a == 32 || b == 32 || a > 0x3FF || b > 0x3FF { return 0.0 }
+  let k = (f.fid * 0x400 + a) * 0x400 + b
+  match Ints.get(kerns, k) {
+    Some(x) => x
+    None => {
+      let p = profile(f, a); let q = profile(f, b); let adv = advance(f, a); var m = 1.0e6
+      for i in 0..24 {
+        for j in max(0, i - 1)..min(24, i + 2) { m = fmin(m, adv - p[24 + i] + q[j]) }
+      }
+      let x = if m > 5.0e5 then -40.0 else fclamp(0.75 * (95.0 - m), -95.0, 18.0)
+      Ints.put(kerns, k, x); x
+    }
+  }
+}
+fn width(f: Face, size: Float, s: String) -> Float {
+  var x = 0.0; var i = 0; var last = 32
+  while i < len(s) {
+    let (cp, k) = Str.decode(s, i); x = x + kern(f, last, cp) + advance(f, cp); last = cp
+    i += k
+  }
+  x * size * 0.001
+}
+
+-- ------------------------------------------------------------------ bitmaps
+fn raster(f0: Face, cp: Int, size0: Float, sub: Float) -> Glyph {
+  let (base, mk) = compose(cp); let small = mk >= 128
+  let size = if small then size0 * 0.64 else size0
+  let f = if small then Face { ..f0, a: f0.a * 1.28, b: f0.b * 1.28 } else f0
+  let lift = if !small then 0.0 else if mk == 128 then size0 * 0.15 else size0 * -0.3
+  let s = if f.mono then Ints.find(monos, base, skeleton(base)) else skeleton(base)
+  let sc = size * 0.001; let w = box_width(f, s)
+  let lsb = if f.mono then (mono_adv * (if small then 1.3 else 1.0) - w * mono_fit(w)) * 0.5
+    else if small then 0.7 * s.lsb
+    else s.lsb
+  let fit = if f.mono then mono_fit(w) else 1.0
+  let x0 = floor((lsb - 90.0 + fmin(0.0, f.slant * -250.0)) * sc) - 1
+  let x1 = floor((lsb + w + 90.0 + f.slant * 850.0) * sc + sub) + 2
+  let y0 = floor(-960.0 * sc + lift) - 1; let y1 = floor(270.0 * sc + lift) + 2
+  let m = Gfx.mask_begin(x0, y0, x1 - x0, y1 - y0)
+  let g =
+    if f.mono then
+      Face { ..f, wide: f.wide * fit, a: if fit < 1.0 then f.a * (0.55 + 0.45 * fit) else f.a }
+    else f
+  let p = Pen {
+    m: m, f: g, sc: sc, ox: lsb * sc + sub, oy: lift, w: w * fit, c: Math.cos(f.phi),
+    s: Math.sin(f.phi), lo: 0.0, hi: 0.0
+  }
+  run(p, s.ops)
+  if mk != 0 && !small {
+    marks(p, mk, w * fit, base < 0x3B0 && base > 0x380 || base < 'a' && base >= 'A')
+  }
+  -- integrate and trim
+  let d = Str.bytes(m.w * m.h); let stride = m.w + 2; var ax = m.w; var bx = -1; var ay = m.h
+  var by = -1
+  for y in 0..m.h {
+    var sum = 0.0
+    for x in 0..m.w {
+      sum = sum + m.acc[y * stride + x]; let c = Gfx.coverage(sum)
+      if c > 2 {
+        d[y * m.w + x] = min(c, 255); ax = min(ax, x); bx = max(bx, x); ay = min(ay, y)
+        by = max(by, y)
+      }
+    }
+  }
+  if bx < 0 { return Glyph { gx: 0, gy: 0, gw: 0, gh: 0, data: Str.bytes(0) } }
+  let gw = bx - ax + 1; let gh = by - ay + 1; let t = Str.bytes(gw * gh)
+  for y in 0..gh { for x in 0..gw { t[y * gw + x] = d[(y + ay) * m.w + x + ax] } }
+  Glyph { gx: x0 + ax, gy: y0 + ay, gw: gw, gh: gh, data: t }
+}
+fn mono_fit(w: Float) -> Float =
+  if w > 445.0 then 445.0 / w else if w > 200.0 then (0.7 * w + 0.3 * 420.0) / w else 1.0
+
+let cache: Ints.Ints<Glyph> = Ints.new()
+fn glyph(f: Face, cp: Int, size: Float, sub: Int) -> Glyph {
+  let k = ((((f.fid << 12) | round(size * 8.0)) << 2) | sub) * 0x200000 + cp
+  match Ints.get(cache, k) {
+    Some(g) => g
+    None => {
+      if cache.n > 6000 { Ints.clear(cache) }
+      let g = raster(f, cp, size, float(sub) * 0.25); Ints.put(cache, k, g); g
+    }
+  }
+}
+fn blit(s: Surf, g: Glyph, px: Int, py: Int, c: Int, alpha: Int) {
+  let x0 = px + g.gx; let y0 = py + g.gy; let v = Gfx.word(c)
+  let i0 = max(0, s.cx0 - x0); let i1 = min(g.gw, s.cx1 - x0); let j0 = max(0, s.cy0 - y0)
+  let j1 = min(g.gh, s.cy1 - y0)
+  if i1 <= i0 { return () }
+  let vrb = v & 0xFF00FF; let vg = v & 0xFF00; let src = Mem.addr(g.data) + 8
+  for j in j0..j1 {
+    var q = s.base + 4 * ((y0 + j) * s.stride + x0 + i0); var p = src + j * g.gw + i0
+    let e = src + j * g.gw + i1
+    while p < e {
+      let k = @ld8(p, 0)
+      if k > 0 {
+        let a = ((k + (k >> 7)) * alpha) >> 8
+        if a >= 255 { @st32(q, 0, v) }
+        else {
+          let d = @ld32(q, 0); let t = 256 - a
+          @st32(q, 0, 0xFF000000 | ((((d & 0xFF00FF) * t + vrb * a) >> 8) & 0xFF00FF) | (
+            (((d & 0xFF00) * t + vg * a) >> 8) & 0xFF00
+          ))
+        }
+      }
+      p += 1; q += 4
+    }
+  }
+}
+-- draw s with its baseline at y; returns the x where it ends
+fn draw(s: Surf, f: Face, size: Float, x: Float, y: Float, str: String, c: Int) -> Float =
+  draw_a(s, f, size, x, y, str, c, 256)
+fn draw_a(
+  s: Surf, f: Face, size: Float, x: Float, y: Float, str: String, c: Int, alpha: Int
+) -> Float {
+  var px = x; var i = 0; var last = 32; let k = size * 0.001; let by = round(y)
+  while i < len(str) {
+    let (cp, n) = Str.decode(str, i); i += n
+    px = px + kern(f, last, cp) * k; last = cp
+    if cp != 32 {
+      let q = floor(px * 4.0 + 0.5); blit(s, glyph(f, cp, size, q & 3), q >> 2, by, c, alpha)
+    }
+    px = px + advance(f, cp) * k
+  }
+  px
+}
+fn center(s: Surf, f: Face, size: Float, x: Float, y: Float, str: String, c: Int) {
+  draw(s, f, size, x - 0.5 * width(f, size, str), y, str, c); ()
+}
+fn right(s: Surf, f: Face, size: Float, x: Float, y: Float, str: String, c: Int) {
+  draw(s, f, size, x - width(f, size, str), y, str, c); ()
+}

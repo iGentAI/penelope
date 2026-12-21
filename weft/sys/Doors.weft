@@ -1,0 +1,213 @@
+-- Doors to the worlds, each with a photograph. The photograph is taken by going there: the
+-- world draws itself on the screen, the picture is made small, and the page is drawn over it
+-- before anybody has seen anything. The first ones were taken when this universe was built;
+-- after a visit a new one is taken.
+import Ui (Ui, px)
+
+-- pose: how a world wants to be seen; gives back what puts it as it was. warm: moments it is
+-- given before the picture is taken. left: how wide its panel is; low: how far down the piece
+-- is cut out that is shown
+type Door = {
+  title: String, target: String, words: String, pose: fn() -> fn() -> (), warm: Int,
+  left: Float, low: Float, mut waited: Int
+}
+fn as_it_is() -> fn() -> () = fn() ()
+fn sky_pose() -> fn() -> () {
+  let e = Sky.eye; let jd = e.jd; let a = e.az; let b = e.alt; let f = e.fov; let r = e.rate
+  let n = e.fresh
+  if !n { return fn() () }
+  Sky.go(e, List.head(Sky.moments)); e.jd = e.jd + 14.8 / 1440.0; e.fresh = false; e.rate = 0
+  fn() { e.jd = jd; e.az = a; e.alt = b; e.fov = f; e.rate = r; e.fresh = true }
+}
+let doors = [
+  Door {
+    title: "The great web", target: "world:Web",
+    words: "A loom. Thread it, tie it up, choose dyes, and weave by day what is taken apart at night. It can be heard, too.",
+    pose: as_it_is, warm: 0, left: 234.0, low: 0.1, waited: 0
+  },
+  Door {
+    title: "The sky above Ithaca", target: "world:Sky",
+    words: "Five thousand stars, sun, moon and planets, on any night of seven thousand years. And the noon on which the sun perished.",
+    pose: sky_pose, warm: 0, left: 253.0, low: 0.3, waited: 0
+  },
+  Door {
+    title: "By torchlight", target: "world:Torch",
+    words: "Penelope’s chamber, found by following light backwards. Your own cloth hangs on the loom.",
+    pose: as_it_is, warm: 40, left: 215.0, low: 0.3, waited: 0
+  },
+  Door {
+    title: "The singer", target: "world:Singer",
+    words: "Phemios sings Homer, from nothing but the letters: the accents say where the voice goes, the syllables how long it stays.",
+    pose: Singer.posed, warm: 0, left: 234.0, low: 1.0, waited: 0
+  },
+  Door {
+    title: "The bow", target: "world:Bow",
+    words: "An arrow is not stiff. It has to swim round the bow, and then through twelve axes.",
+    pose: Bow.posed, warm: 0, left: 262.0, low: 0.0, waited: 0
+  },
+  Door {
+    title: "The sign", target: "world:Signs",
+    words: "A stranger shows that he knows a secret, and does not say it. Steal it from him all the same: turn back time.",
+    pose: Signs.posed, warm: 0, left: 294.0, low: 0.5, waited: 0
+  },
+  Door {
+    title: "The dream", target: "world:Dream",
+    words: "This whole universe once more, played by a program inside it. Go in, and choose the gate by which it leaves.",
+    pose: Dream.posed, warm: 0, left: 262.0, low: 0.0, waited: 0
+  },
+  Door {
+    title: "The light table", target: "world:Table",
+    words: "Build with the law itself: mirrors, vanes and one light. Eleven wishes to fulfil, one of which cannot be.",
+    pose: as_it_is, warm: 0, left: 236.0, low: 0.2, waited: 0
+  },
+  Door {
+    title: "The hand loom", target: "world:Handloom",
+    words: "Set gates, and they are woven into mirrors and vanes. A light does what you have written, and the kernel proves that it does.",
+    pose: Handloom.posed, warm: 0, left: 268.0, low: 0.0, waited: 0
+  },
+  Door {
+    title: "Twenty-three laws", target: "world:Laws",
+    words: "All the laws that this universe could have had. Search through them once more, and see why it is this one.",
+    pose: Laws.posed, warm: 0, left: 262.0, low: 0.9, waited: 0
+  },
+  Door {
+    title: "Twelve axes", target: "world:Axes",
+    words: "Penelope has set them up, but they are closed. Each one opens to something else of what can be done in here.",
+    pose: as_it_is, warm: 0, left: 268.0, low: 0.0, waited: 0
+  },
+  Door {
+    title: "The suitors’ game", target: "world:Pessoi",
+    words: "Pebbles on a stone, against opponents who think aloud.", pose: as_it_is, warm: 0,
+    left: 233.0, low: 1.0, waited: 0
+  },
+  Door {
+    title: "What you have woven", target: "world:Visit",
+    words: "Your whole visit as one cloth: a pattern for every place, a colour for everything you did. Go back along it, hear it, take it with you.",
+    pose: Visit.posed, warm: 0, left: 270.0, low: 0.4, waited: 0
+  }
+]
+let tw = 340
+let th = 212
+type Photo = { dots: Array<Int>, at: Float }       -- two dots to a word; when it was taken
+let photos: Dict.Dict<Photo> = {
+  let d: Dict.Dict<Photo> = Dict.new(); Boot.kept("Doors.photos", @typeof(d), d)
+}
+fn quiet(u: Ui, kind: Int) -> Ui = Ui {
+  ..u, kind: kind, dt: 0.016, pressed: false, released: false, down: false, wheel: 0.0,
+  used: true, mx: -1.0, my: -1.0, active: 0, focus: 0, anim: false, again: false, overlay: None,
+  key: 0, text: "", tab: 0, hit: 0, seek: 0, within: None, stops: Vec.new()
+}
+var last_shot = -1
+fn photograph(u: Ui, d: Door, warm: Int) {
+  let s = u.s; let a = s.cx0; let b = s.cy0; let c = s.cx1; let e = s.cy1; s.cx0 = 0; s.cy0 = 0
+  s.cx1 = s.w; s.cy1 = s.h
+  let r = attempt(fn() {
+    let p = Shell.place(d.target); let f = p.view
+    if d.waited < warm {
+      d.waited = d.waited + 1; f(quiet(u, 22), 0.0, 0.0, u.w, u.h); return false
+    }
+    let po = d.pose; let undo = po(); f(quiet(u, 0), 0.0, 0.0, u.w, u.h); undo(); true
+  })
+  s.cx0 = a; s.cy0 = b; s.cx1 = c; s.cy1 = e
+  match r {
+    Ok(false) => return ()
+    Err(m) => Boot.log(Str.concat(["error: no photograph of ", d.title, ": ", m]))
+    _ => ()
+  }
+  d.waited = 0
+  -- a piece of the right shape beside the panel, every dot the mean of those it stands for
+  let below = Desk.narrow(u, u.w); let x0 = (if below then 0.0 else d.left * u.k) + 2.0
+  var w = u.w - x0 - 12.0 * u.k; var h = (if below then u.h * Desk.upper else u.h) - 12.0 * u.k
+  let want = float(tw) / float(th); var y0 = 0.0; var xx = x0
+  if w / h > want { let n = h * want; xx = x0 + (w - n) * 0.5; w = n }
+  else { let n = w / want; y0 = (h - n) * d.low; h = n }
+  let out = Arr.raw(tw * th / 2 + 1, 0); let o = Mem.addr(out) + 8; let fx = w / float(tw)
+  let fy = h / float(th)
+  for j in 0..th {
+    let ya = trunc(y0 + float(j) * fy); let yb = max(ya + 1, trunc(y0 + float(j + 1) * fy))
+    for i in 0..tw {
+      let xa = trunc(xx + float(i) * fx); let xb = max(xa + 1, trunc(xx + float(i + 1) * fx))
+      var r = 0; var g = 0; var q = 0; var n = 0
+      for y in ya..yb {
+        var p = s.base + 4 * (y * s.stride + xa)
+        for _ in xa..xb {
+          let v = @ld32(p, 0); r += v & 255; g += (v >> 8) & 255; q += (v >> 16) & 255; n += 1
+          p += 4
+        }
+      }
+      @st32(o + 4 * (j * tw + i), 0, 0xFF000000 | (r / n) | ((g / n) << 8) | ((q / n) << 16))
+    }
+  }
+  Dict.put(photos, d.target, Photo { dots: out, at: u.time })
+}
+-- all photographs at once, for the building of the universe; afterwards it is as if nobody had
+-- been anywhere
+fn develop() {
+  let u = Shell.u; u.s = Gfx.screen(); u.w = float(u.s.w); u.h = float(u.s.h); u.k = 1.0
+  for d in doors { while !Dict.has(photos, d.target) { photograph(u, d, d.warm) } }
+  Torch.put_out(); Dream.posing = false; Gfx.let_go(); Shell.clear(Shell.open_places)
+  Shell.clear(Shell.visited); @fill32(Gfx.screen_base, 0, 4096 * 1536)
+}
+fn exhibit(args: String) -> Exhibit.Exhibit {
+  let few = if args == "" then doors else List.take(doors, or_else(Str.to_int(args), 3))
+  fn cols(w: Float) -> Int = if w < 470.0 then 1 else if args == "" then 2 else 3
+  fn cell(w: Float) -> (Float, Float) {
+    let n = float(cols(w)); let cw = (w - 22.0 * (n - 1.0)) / n
+    (cw, cw * float(th) / float(tw) + (if cols(w) == 3 then 122.0 else 100.0))
+  }
+  Exhibit.Exhibit {
+    height: fn(w) {
+      let (_, ch) = cell(w); let n = cols(w); ch * float((List.len(few) + n - 1) / n)
+    },
+    view: fn(u, x, y, w, h) {
+      -- one in a moment is enough
+      match List.find(few, fn(d) match Dict.get(photos, d.target) {
+        None => true
+        Some(p) =>
+          (match Dict.get(Shell.visited, d.target) { Some(t) => t > p.at, None => false })
+      }) {
+        Some(d) => {
+          u.anim = true
+          if u.kind == 22 && last_shot != Shell.frame_no {
+            last_shot = Shell.frame_no
+            photograph(u, d, if Dict.has(photos, d.target) then 1 else d.warm); u.again = true
+          }
+        }
+        None => ()
+      }
+      let (cw0, ch0) = cell(w / u.k); let cw = cw0 * u.k; let ch = ch0 * u.k
+      let n = cols(w / u.k)
+      List.eachi(few, fn(i, d) {
+        let cx = Math.near(x + float(i % n) * (cw + px(u, 22.0)))
+        let cy = Math.near(y + float(i / n) * ch)
+        let ph = Math.near(cw * float(th) / float(tw))
+        let o = Ui.over(u, cx, cy, cw, ch - px(u, 14.0))
+        match Dict.get(photos, d.target) {
+          Some(p) => Gfx.stretch(
+            u.s, Mem.addr(p.dots) + 8, tw, tw, th, trunc(cx), trunc(cy), trunc(cw), trunc(ph)
+          )
+          None => Ui.fill(u, cx, cy, cw, ph, u.t.panel)
+        }
+        if o {
+          u.cursor = 1
+          Ui.rounded_frame(u, cx, cy, cw, ph, 1.0, u.t.madder)
+        }
+        Ui.label(
+          u, Font.text, 18.0, cx, cy + ph + px(u, 23.0), d.title,
+          if o then u.t.madder else u.t.ink
+        )
+        Desk.prose(u, Font.text, 14.0, cx, cy + ph + px(u, 30.0), cw, d.words, u.t.soft)
+        u.name = Str.concat([d.title, ". ", d.words])
+        if Ui.click(
+          u, Ui.ident(d.target) + 3, cx, cy, cw, ch - px(u, 14.0)
+        ) { Shell.go(d.target) }
+      })
+    }
+  }
+}
+let started = {
+  Exhibit.register("doors", exhibit)
+  Shell.describe =
+    fn(p) { match List.find(doors, fn(d) d.target == p) { Some(d) => d.words, None => "" } }
+  true
+}

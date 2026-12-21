@@ -1,0 +1,58 @@
+-- Yes and no: the values a single vane can hold.
+
+inductive Bool : Type
+| false
+| true
+
+def not : Bool → Bool
+| true => false
+| false => true
+def and : Bool → Bool → Bool
+| true, b => b
+| false, _ => false
+def or : Bool → Bool → Bool
+| true, _ => true
+| false, b => b
+-- exactly one of the two; adding without carrying
+def xor : Bool → Bool → Bool
+| true, b => !b
+| false, b => b
+-- if b then x else y
+def cond {A : Type} : Bool → A → A → A
+| true, x, _ => x
+| false, _, y => y
+
+@[simp] theorem not_not (b : Bool) : (!!b) = b := by cases b <;> rfl
+@[simp] theorem and_true' (b : Bool) : (b && true) = b := by cases b <;> rfl
+@[simp] theorem and_false' (b : Bool) : (b && false) = false := by cases b <;> rfl
+@[simp] theorem or_true' (b : Bool) : (b || true) = true := by cases b <;> rfl
+@[simp] theorem or_false' (b : Bool) : (b || false) = b := by cases b <;> rfl
+@[simp] theorem xor_false (b : Bool) : (b ^^ false) = b := by cases b <;> rfl
+@[simp] theorem xor_true (b : Bool) : (b ^^ true) = !b := by cases b <;> rfl
+@[simp] theorem xor_self (b : Bool) : (b ^^ b) = false := by cases b <;> rfl
+@[simp] theorem and_self' (b : Bool) : (b && b) = b := by cases b <;> rfl
+@[simp] theorem or_self' (b : Bool) : (b || b) = b := by cases b <;> rfl
+theorem and_comm' (a b : Bool) : (a && b) = (b && a) := by cases a <;> cases b <;> rfl
+theorem or_comm' (a b : Bool) : (a || b) = (b || a) := by cases a <;> cases b <;> rfl
+theorem xor_comm (a b : Bool) : (a ^^ b) = (b ^^ a) := by cases a <;> cases b <;> rfl
+theorem and_assoc' (a b c : Bool) : ((a && b) && c) = (a && (b && c)) := by cases a <;> rfl
+theorem xor_assoc (a b c : Bool) :
+    ((a ^^ b) ^^ c) = (a ^^ (b ^^ c)) := by cases a <;> cases b <;> cases c <;> rfl
+theorem xor_left_comm (a b c : Bool) :
+    (a ^^ (b ^^ c)) = (b ^^ (a ^^ c)) := by cases a <;> cases b <;> cases c <;> rfl
+theorem and_xor (a b c : Bool) :
+    (a && (b ^^ c)) = ((a && b) ^^ (a && c)) := by cases a <;> rfl
+-- doing the same flip twice does nothing: the seed of everything reversible here
+@[simp] theorem xor_cancel (a b : Bool) :
+    ((b ^^ a) ^^ a) = b := by cases a <;> cases b <;> rfl
+@[simp] theorem xor_cancel_left (a b : Bool) :
+    (a ^^ (a ^^ b)) = b := by cases a <;> cases b <;> rfl
+theorem true_ne_false : ¬(true = false) := by
+  intro h
+  contradiction
+theorem eq_false_of_ne_true (b : Bool) (h : ¬(b = true)) : b = false := by
+  cases b with
+  | false => rfl
+  | true => exact absurd rfl h
+@[simp] theorem cond_same {A : Type} (b : Bool) (x : A) :
+    (if b then x else x) = x := by cases b <;> rfl

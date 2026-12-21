@@ -1,0 +1,30 @@
+-- Static data: cells of globals, string constants, closures without captures.
+import Infer (World)
+
+let data_limit = 0x02A00000
+
+fn static(w: World, bytes: Int) -> Int {
+  let a = w.data
+  w.data = a + ((bytes + 7) & -8)
+  if w.data > data_limit { fail("static data is full") }
+  Mem.poke(0x68, w.data)
+  a
+}
+fn cell(w: World) -> Int { let a = static(w, 8); Mem.poke(a, 0); a }
+-- address of a static string object; equal strings share one
+fn str_addr(w: World, s: String) -> Int = match Dict.get(w.strs, s) {
+  Some(a) => a
+  None => {
+    let n = len(s); let a = static(w, 16 + n)
+    Mem.poke32(a, 0x100); Mem.poke32(a + 4, n)
+    let k = (n + 7) >> 3
+    if n > 0 { Mem.poke(a + 8 * k, 0) }
+    for i in 0..n { Mem.poke8(a + 8 + i, s[i]) }
+    Dict.put(w.strs, s, a); a
+  }
+}
+fn static_closure(w: World, id: Int, entry: Int) -> Int {
+  let a = static(w, 16)
+  Mem.poke32(a, 250); Mem.poke32(a + 4, 1); Mem.poke32(a + 8, entry); Mem.poke32(a + 12, id)
+  a
+}

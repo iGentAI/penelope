@@ -1,0 +1,413 @@
+-- The judge. It takes a function of sums and products, lets the large compiler of this universe
+-- translate it, reads the instructions from the place in memory where they lie now, and says as
+-- a theorem what they do. Then it proves that. Nothing here has to be trusted: whether the
+-- theorem holds is for the kernel to say. (After an idea of Amir Pnueli and others, 1998.)
+import Ast (..)
+import Ui (Ui, px)
+import Edit (Pt)
+
+-- what a slot holds, told from what stood in the slots at the beginning
+type Sum = Slot(Int) | Num(Int) | Plus(Sum, Sum) | Times(Sum, Sum) | Shift(Sum, Int)
+fn say(e: Sum, p: Int) -> String {
+  fn put(on: Bool, s: String) -> String = if on then Str.concat(["(", s, ")"]) else s
+  match e {
+    Slot(i) => put(p > 80, "s " ++ Str.of_int(i))
+    Num(n) => Str.of_int(n)
+    Plus(a, b) => put(p > 66, Str.concat([say(a, 66), " + ", say(b, 67)]))
+    Times(a, b) => put(p > 70, Str.concat([say(a, 70), " * ", say(b, 71)]))
+    Shift(a, n) => put(p > 70, Str.concat([say(a, 70), " * 2 ^ ", Str.of_int(n)]))
+  }
+}
+fn worth(e: Sum, v: fn(Int) -> Int) -> Int = match e {
+  Slot(i) => v(i)
+  Num(n) => n
+  Plus(a, b) => worth(a, v) + worth(b, v)
+  Times(a, b) => worth(a, v) * worth(b, v)
+  Shift(a, n) => worth(a, v) << n
+}
+-- a value that does not depend on any slot
+fn fixed(e: Sum) -> Option<Int> = match e {
+  Slot(_) => None
+  Num(n) => Some(n)
+  Shift(a, n) => (match fixed(a) { Some(x) => Some(x << n), None => None })
+  Plus(a, b) => (match (fixed(a), fixed(b)) { (Some(x), Some(y)) => Some(x + y), _ => None })
+  Times(a, b) => (match (fixed(a), fixed(b)) { (Some(x), Some(y)) => Some(x * y), _ => None })
+}
+
+-- ------------------------------------------------------------------ reading
+-- numbers in Warp are rows of strokes; longer ones than this are not worth the ink
+let strokes = 1000
+fn number(n: Int) -> Sum = if n < 0 then fail("there are no numbers below 0 in this court")
+  else if n > strokes then fail("${n} is too much: in Warp a number is a row of strokes")
+  else Num(n)
+-- what is left of so much room when e has been written down
+fn room(e: Sum, left: Int) -> Int = if left <= 0 then 0
+  else match e {
+    Plus(a, b) => room(b, room(a, left - 1))
+    Times(a, b) => room(b, room(a, left - 1))
+    Shift(a, _) => room(a, left - 1)
+    _ => left - 1
+  }
+fn short(e: Sum) -> Sum =
+  if room(e, 600) > 0 then e else fail("this is too long for this court")
+-- what was written. busy: the functions that are being looked into at the moment; none of them
+-- may be called again
+fn written(env: List<(String, Sum)>, fs: Dict.Dict<Fn>, busy: List<String>, e: Expr) -> Sum =
+  match e.k {
+    EInt(n) => number(n)
+    EVar("", s) => match List.find(env, fn(p) fst(p) == s) {
+      Some((_, x)) => x, None => fail(s ++ " is not a number that was brought along")
+    }
+    EBin("+", a, b) => {
+      let x = written(env, fs, busy, a); short(Plus(x, written(env, fs, busy, b)))
+    }
+    EBin("*", a, b) => {
+      let x = written(env, fs, busy, a); short(Times(x, written(env, fs, busy, b)))
+    }
+    EAnn(a, _) => written(env, fs, busy, a)
+    EBlock(ss) => {
+      var env2 = env
+      for s in ss {
+        match s {
+          SExpr(x) => return written(env2, fs, busy, x)
+          SLet(_, q, _, x, false) => match q.pk {
+            PVar(n) => { let v = written(env2, fs, busy, x); env2 = [(n, v), ..env2] }
+            _ => fail("only plain names can be given to numbers here")
+          }
+          _ => fail("nothing may change here; only sums, products and let")
+        }
+      }
+      fail("it gives nothing back")
+    }
+    ECall(f, xs) => match f.k {
+      EVar("", s) =>
+        if List.contains(busy, s) then
+          fail(s ++ " calls itself; this court can only follow what comes to an end")
+        else match Dict.get(fs, s) {
+          Some(g) => {
+            let vs = List.map(xs, fn(x) written(env, fs, busy, x))
+            written(List.zip(names(g), vs), fs, [s, ..busy], g.body)
+          }
+          None => fail(s ++ " is not known to this court")
+        }
+      _ => fail("only sums and products can be judged here")
+    }
+    EBin(o, _, _) => fail(Str.concat(["only sums and products can be judged here, not  ", o]))
+    _ => fail("only sums and products can be judged here")
+  }
+fn names(f: Fn) -> List<String> = List.map(f.params, fn(p) match p.ppat.pk {
+  PVar(n) => n, _ => fail("only plain names can be brought along")
+})
+-- what the instructions do, read from memory: their names in Warp, the slot in which the answer
+-- lies, and what stands there in the end
+fn done(at_: Int, size: Int, args: Int) -> (List<String>, Int, Sum) {
+  let slots: Ints.Ints<Sum> = Ints.new()
+  for i in 0..args { Ints.put(slots, 2 + i, Slot(2 + i)) }
+  var pc = at_; var out = []
+  fn get(i: Int) -> Sum = match Ints.get(slots, i) { Some(x) => x, None => Slot(i) }
+  loop {
+    if pc >= at_ + 4 * size { fail("the program runs on beyond its end") }
+    let w = Mem.peek32(pc); let op = w & 255; let d = (w >> 8) & 255; let a = (w >> 16) & 255
+    let b = (w >> 24) & 255; pc += 4
+    fn put(name: String, xs: List<Int>, v: Sum) {
+      out = [Str.join([name, ..List.map(xs, Str.of_int)], " "), ..out]
+      Ints.put(slots, d, short(v))
+    }
+    match op {
+      0x01 => put("mov", [d, a], get(a))
+      0x02 => { let n = Workshop.sx(w >> 16, 16); put("ldi", [d, n], number(n)) }
+      0x03 => {
+        let n = Workshop.sx(Mem.peek32(pc), 32); pc += 4; put("ldi", [d, n], number(n))
+      }
+      0x10 => put("add", [d, a, b], Plus(get(a), get(b)))
+      0x12 => put("mul", [d, a, b], Times(get(a), get(b)))
+      0x28 => { let n = number(Workshop.sx(b, 8)); put("addi", [d, a, b], Plus(get(a), n)) }
+      0x29 => { let n = number(Workshop.sx(b, 8)); put("muli", [d, a, b], Times(get(a), n)) }
+      0x2B => {
+        if b > 9 { fail("it shifts too far for numbers made of strokes") }
+        put("shli", [d, a, b], Shift(get(a), b))
+      }
+      0x8A => return (List.rev(out), a, get(a))
+      _ => {
+        let (s, _) = Workshop.instruction(pc - 4)
+        fail(Str.concat(["what  ", Str.trim(s), "  does cannot be said in this court"]))
+      }
+    }
+  }
+}
+
+-- ------------------------------------------------------------------ proving
+-- Why is what the instructions leave behind (x) the same as what was written (y)? The compiler
+-- may have reckoned something beforehand, exchanged the two sides of a sum or product, or
+-- shifted where it should multiply. An answer, if there is one, in Warp.
+fn why(x: Sum, y: Sum) -> Option<String> {
+  if x == y { return Some("rfl") }
+  match (fixed(x), fixed(y)) {
+    (Some(a), Some(b)) => return if a == b then Some("rfl") else None, _ => ()
+  }
+  fn both(rule: String, a: Option<String>, b: Option<String>) -> Option<String> = match (a, b) {
+    (Some(p), Some(q)) => Some(Str.concat([rule, " ", arg(p), " ", arg(q)])), _ => None
+  }
+  let first = match (x, y) {
+    (Plus(a, b), Plus(p, q)) => match both("same_sum", why(a, p), why(b, q)) {
+      Some(s) => Some(s), None => both("turned_sum", why(a, q), why(b, p))
+    }
+    (Times(a, b), Times(p, q)) => match both("same_product", why(a, p), why(b, q)) {
+      Some(s) => Some(s), None => both("turned_product", why(a, q), why(b, p))
+    }
+    (Shift(a, n), Times(p, q)) =>
+      if fixed(q) == Some(1 << n) then both("same_product", why(a, p), Some("rfl"))
+      else if fixed(p) == Some(1 << n) then both("turned_product", why(a, q), Some("rfl"))
+      else None
+    _ => None
+  }
+  -- nothing was added, so nothing was done; Warp sees by itself that this is the same
+  match (first, y) { (None, Plus(p, q)) if fixed(q) == Some(0) => why(x, p), _ => first }
+}
+fn arg(s: String) -> String = if s == "rfl" then s else Str.concat(["(", s, ")"])
+
+-- ------------------------------------------------------------------ the court
+type Case = {
+  ed: Edit.Edit, mut seen: Int, mut wait: Float, mut name: String, mut addr: Int, mut size: Int,
+  mut words: Array<Int>, mut code: List<(String, Int)>, mut args: List<String>,
+  mut want: Option<Sum>,
+  -- verdict: 0 none, 1 proved, 2 it is wrong, 3 cannot be judged; hand: somebody has been at
+  -- the instructions since they were made
+  mut theorem_: String, mut verdict: Int, mut said: String, mut hand: Bool, mut rounds: Int
+}
+fn new(src: String) -> Case {
+  let e = Edit.new(src); e.gutter = false; e.size = 13.5
+  Case {
+    ed: e, seen: -1, wait: 0.0, name: "", addr: 0, size: 0, words: #[], code: [], args: [],
+    want: None, theorem_: "", verdict: 0, said: "", hand: false, rounds: 0
+  }
+}
+fn compile(c: Case) { -- the last function in the text is the accused
+  let src = Edit.text(c.ed); c.seen = c.ed.version; c.ed.hint = []; c.hand = false; c.size = 0
+  c.code = []; c.theorem_ = ""; c.want = None
+  match attempt(fn() {
+    Boot.install("Judged", src); let m = unwrap(Dict.get(Boot.world.mods, "Judged"), "gone")
+    let fs = Dict.new(); var last = None
+    for g in List.sort(m.order, fn(a, b) a.gpos <= b.gpos) {
+      match g.gdef { DFn(f) => { Dict.put(fs, g.gname, f); last = Some((g, f)) }, _ => () }
+    }
+    let (g, f) = unwrap(last, "there is no function here"); c.name = g.gname; c.addr = g.gaddr
+    c.size = (unwrap(Glass.info_at(g.gaddr), "lost")).isize; c.args = names(f)
+    c.want = Some(written(List.mapi(c.args, fn(i, n) (n, Slot(2 + i))), fs, [g.gname], f.body))
+  }) {
+    Ok(_) => judge(c)
+    Err(e) => {
+      if c.size > 0 { look(c) }
+      c.verdict = 3; let s = Str.replace(e, "Judged:", "")
+      c.said = if s == e then e ++ "." else "line " ++ s
+      if s != e {
+        match Str.split(s, ':') {
+          [l, ..r] => {
+            c.ed.hint =
+              [(or_else(Str.to_int(l), 1) - 1, Str.trim(Str.join(List.drop(r, 1), ":")), 6)]
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+}
+fn look(c: Case) {
+  c.words = Arr.init(c.size, fn(i) Mem.peek32(c.addr + 4 * i)); var pc = c.addr; var out = []
+  while pc < c.addr + 4 * c.size {
+    let (s, n) = Workshop.instruction(pc); out = [(s, pc), ..out]; pc += n
+  }
+  c.code = List.rev(out)
+}
+fn touched(c: Case) -> Bool {
+  for i in 0..len(c.words) { if c.words[i] != Mem.peek32(c.addr + 4 * i) { return true } }
+  false
+}
+fn judge(c: Case) {
+  look(c); c.rounds = c.rounds + 1; let y = match c.want { Some(y) => y, None => return () }
+  match attempt(fn() done(c.addr, c.size, List.len(c.args))) {
+    Err(e) => { c.verdict = 3; c.theorem_ = ""; c.said = Str.concat(["No theorem: ", e, "."]) }
+    Ok((code, slot, x)) => {
+      let proof = why(x, y); let s = Str.of_int(slot)
+      let head = Str.concat([
+        "def ", c.name, "_code : List Ins :=\n  [", Str.join(code, ", "), "]\ntheorem ", c.name,
+        "_right (s : Nat → Nat) :\n    after ", c.name, "_code s ", s, " = ", say(y, 51),
+        " := by\n"
+      ])
+      let text = Str.concat([head, "  show ", say(x, 51), " = ", say(y, 51), "\n", match proof {
+        Some("rfl") => "  rfl", Some(p) => "  exact " ++ p, None => "  rfl"
+      }])
+      -- and the same for words, which have an end
+      let whole = Str.concat([
+        text, "\ntheorem ", c.name,
+        "_in_words {N : Nat} {cut : Nat → Nat}\n    (c : Cuts N cut) (s : Nat → Nat) (k : ∀ i, s i < N) :\n    after_cut cut ",
+        c.name, "_code s ", s, " = cut (", say(y, 0), ") := by\n  rw [cut_once c _ s k, ",
+        c.name,
+        "_right]"
+      ])
+      c.theorem_ = text
+      let (ok, leans) = ask_kernel(Str.concat([whole, "\n#print ", c.name, "_in_words"]))
+      if ok {
+        c.verdict = 1; c.theorem_ = whole; let has = fn(w: String) Str.contains(text, w)
+        c.said = Str.concat([
+          "The kernel accepts both. Whatever stands in ", places(c.args),
+          ": what these instructions leave in s", s,
+          " is what was written, and if that does not fit into a word, it is cut off once, at the end. It ",
+          leans, ".",
+          if has("turned") then
+            " The compiler has exchanged two sides on its way; that is allowed, and has been said."
+          else "",
+          if has("2 ^") then " Where it should multiply it shifts." else ""
+        ])
+      }
+      else {
+        c.verdict = 2
+        c.said = match differ(c, x, y) {
+          Some(t) => t, None => "The kernel does not accept it: " ++ leans
+        }
+      }
+    }
+  }
+}
+fn places(ns: List<String>) -> String = match ns {
+  [] => "the frame"
+  _ => Str.join(
+    List.mapi(ns, fn(i, n) Str.concat(["s", Str.of_int(2 + i), " (", n, ")"])),
+    if List.len(ns) == 2 then " and " else ", "
+  )
+}
+fn ask_kernel(text: String) -> (Bool, String) { -- did it take everything? and what else it said
+  if Vec.size(Warp.shelf) > 0 { Warp.read_all(Vec.top(Warp.shelf)) }
+  let mark = Kernel.log; let ns = Warp.loose_text(text); Warp.forget(mark)
+  match List.find(ns, fn(n) n.kind == 2) {
+    Some(n) => (false, n.text)
+    None => (List.len(ns) == 4, match List.rev(ns) {
+      [n, .._] => (match List.rev(Str.lines(n.text)) { [l, .._] => l, [] => "" }), [] => ""
+    })
+  }
+}
+fn differ(c: Case, x: Sum, y: Sum) -> Option<String> { -- numbers for which it goes wrong
+  let n = List.len(c.args)
+  for k in 0..1 << (2 * n) {
+    let v = fn(i: Int) (k >> (2 * (i - 2))) & 3; let a = worth(x, v); let b = worth(y, v)
+    if a != b {
+      return Some(Str.concat([
+        "This is not so, and nobody will find a proof. ",
+        if n > 0 then Str.concat([
+          "For ",
+          Str.join(
+            List.mapi(c.args, fn(i, s) Str.concat([s, " = ", Str.of_int(v(2 + i))])), ", "
+          ),
+          " these"
+        ])
+        else "These",
+        " instructions give ", Str.of_int(a), ", and not ", Str.of_int(b), "."
+      ]))
+    }
+  }
+  None
+}
+
+-- ------------------------------------------------------------------ the exhibit
+let first_text = "fn f(a, b) = 8 * (a * b + 7) * a"
+fn exhibit(args: String) -> Exhibit.Exhibit {
+  let c = new(if args == "" then first_text else Str.replace(args, "¶", "\n"))
+  Exhibit.Exhibit {
+    height: fn(w) (if w < 560.0 then 780.0 else 500.0) + 20.0 * float(max(2, Vec.size(c.ed.ls))),
+    view: fn(u, x, y, w, h) view(u, c, x, y, w, h)
+  }
+}
+fn view(u: Ui, c: Case, x: Float, y: Float, w: Float, h: Float) {
+  if c.seen < 0 { compile(c) }
+  else if c.seen != c.ed.version { c.seen = c.ed.version; c.wait = 0.45 }
+  if c.wait > 0.0 { u.anim = true; c.wait = c.wait - u.dt; if c.wait <= 0.0 { compile(c) } }
+  else if c.size > 0 && touched(c) { c.hand = true; judge(c) }
+  let eh = Edit.height(u, c.ed); Ui.fill(u, x, y, w, eh, u.t.panel)
+  Ui.fill(u, x, y, px(u, 2.0), eh, u.t.madder)
+  Edit.view(u, c.ed, x + px(u, 4.0), y, w - px(u, 4.0), eh)
+  let slim = w < px(u, 560.0); let top = y + eh + px(u, 14.0)
+  let cw = if slim then w else w * 0.36; let lh = Math.near(13.0 * u.k * 1.5)
+  Ui.label(
+    u, Font.italic, 14.5, x, top + px(u, 12.0), "made of it by the large compiler", u.t.faint
+  )
+  var cy = top + px(u, 22.0)
+  -- to a vane that makes a difference
+  for (s, pc) in c.code {
+    let o = Ui.over(u, x, cy, cw, lh)
+    if o { Ui.fill(u, x - px(u, 4.0), cy, cw, lh, u.t.sel) }
+    Font.draw(u.s, Font.mono, 13.0 * u.k, x, cy + lh * 0.74, s, u.t.ink)
+    if Ui.click(u, 7600 + (pc & 0xFFFF), x, cy, cw, lh) {
+      let op = Mem.peek8(pc)
+      Out.vane(
+        pc + (if op == 0x28 || op == 0x29 || op == 0x2B then 3 else 2),
+        if op == 0x28 || op == 0x29 then 3 else 0
+      )
+    }
+    cy = cy + lh
+  }
+  if !List.is_empty(c.code) {
+    cy = Desk.prose(
+      u, Font.text, 13.0, x, cy + px(u, 6.0), cw - px(u, 10.0),
+      if c.hand then "A hand has been at these instructions."
+      else
+        "Press one of them, and you are taken to where it lies in memory. Turn a vane there, and come back.",
+      if c.hand then u.t.madder else u.t.faint
+    )
+  }
+  let rx = if slim then x else x + cw + px(u, 22.0)
+  let rw = if slim then w else w - cw - px(u, 22.0)
+  var ry = if slim then cy + px(u, 16.0) else top
+  Ui.label(
+    u, Font.italic, 14.5, rx, ry + px(u, 12.0),
+    if c.verdict == 1 then "what they do, proved for numbers and for words"
+    else "what they should do, as a theorem",
+    u.t.faint
+  )
+  ry = ry + px(u, 20.0)
+  if c.theorem_ != "" { ry = Desk.text(u, rx, ry, rw, 13.0, c.theorem_, true) + px(u, 8.0) }
+  Desk.prose(
+    u, Font.text, 15.0, rx, ry, rw,
+    Str.concat([match c.verdict { 1 => "✓ ", 2 => "✗ ", _ => "" }, c.said]),
+    match c.verdict { 1 => u.t.verdigris, _ => u.t.madder }
+  )
+  ()
+}
+let started = { Exhibit.register("judge", exhibit); true }
+
+test "the large compiler is right this time, and the judge would notice if not" {
+  fn right(src: String) -> Case {
+    let c = new(src); compile(c)
+    assert(c.verdict == 1, Str.concat([src, ": ", c.said, "\n", c.theorem_]))
+    assert(Str.contains(c.theorem_, "_in_words"), "nothing is said about words"); c
+  }
+  let c = right("fn f(a, b) = (a * b + 7) * a")
+  for s in [
+    "fn f(a, b) = 8 * (a * b + 7) * a", "fn g(x) = x", "fn g(x) = 5 + 2 * 3 * x + 0",
+    "fn sq(x) = x * x\nfn h(a, b, c) = sq(a + b) * 16 + 3 * sq(c) + (1 + 1) * a",
+    "fn k(a) { let b = a + 1; let c = b * b; c * a + c }", "fn n() = 7 * 100 + 1",
+    "fn m(a, b) = 0 + a * 1 + b * 0 + 200"
+  ] { ignore(right(s)) }
+  -- every single bit of the program is turned once: either the judge notices, or the program
+  -- does the same as before
+  var seen = 0; var same_ = 0
+  for i in 0..len(c.words) {
+    for b in 0..32 {
+      let a = c.addr + 4 * i; let w = Mem.peek32(a); Mem.poke32(a, w ^ (1 << b)); judge(c)
+      if c.verdict == 1 { same_ += 1 } else { seen += 1 }
+      Mem.poke32(a, w)
+    }
+  }
+  assert(seen > 80 && seen + same_ == 32 * len(c.words), "noticed ${seen}, the same ${same_}")
+  for (s, w) in [
+    ("fn f(a) = a - 1", "not"), ("fn f(a) = f(a)", "calls itself"),
+    ("fn g(a) = h(a) + 1\nfn h(a) = g(a) * 2", "calls itself"),
+    (
+      "fn f(a) { let b = a + a; let c = b + b; let d = c + c; let e = d + d; let f = e + e; let g = f + f; let h = g + g; let i = h + h; let j = i + i; j + j }",
+      "too long"
+    ),
+    ("fn f(a) = a * 5000", "strokes")
+  ] {
+    let r = new(s); compile(r)
+    assert(r.verdict == 3 && Str.contains(r.said, w), Str.concat([s, ": ", r.said]))
+  }
+}

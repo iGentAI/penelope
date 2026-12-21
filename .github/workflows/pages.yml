@@ -1,0 +1,52 @@
+# Puts penelope.html on GitHub Pages, as it is. Nothing is built here.
+#
+# The site of a private repository can be seen by everybody. So as long as this repository is private the site is
+# only laid out, to see that it can be, and not published. When the repository is made public, this runs by itself
+# and publishes it. (Under Settings > Pages the source has to be "GitHub Actions".)
+name: Pages
+
+on:
+  public:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lay out the site
+        run: |
+          mkdir site
+          cp penelope.html site/index.html
+          cp pictures/card.png site/card.png
+          sha256sum site/*
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - name: Will it be published?
+        env:
+          VISIBILITY: ${{ github.event.repository.visibility }}
+        run: echo "This repository is $VISIBILITY. Only the site of a public one is published."
+
+  publish:
+    needs: site
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

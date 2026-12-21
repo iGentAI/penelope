@@ -1,0 +1,172 @@
+-- The library as one picture. Every row is a page, every dot something that is defined or proved
+-- there, in the order in which it stands. Whoever points at one sees all that it rests on, down
+-- to the beginning, and all that rests on it.
+import Ui (Ui, px)
+import Core (Const, KAxiom, KDef, KThm, KInd, KCon, KRec, same)
+
+-- down: what it mentions itself; up: what mentions it. Both are places in the row of all dots
+type Dot = { c: Const, row: Int, col: Int, down: List<Int>, up: Vec.Vec<Int> }
+type Plan = {
+  mut log: List<String>, mut dots: Array<Dot>, mut pages: Array<String>, mut wide: Int
+}
+let plan = Plan { log: ["not looked at yet"], dots: #[], pages: #[], wide: 1 }
+-- constructors and recursors belong to their types
+fn whose(c: Const) -> String =
+  match c.ck { KCon(i, _) => i.ind, KRec(i) => i.ind, _ => c.cn }
+fn survey() { -- once more only if something has been proved, or taken back
+  if same(plan.log, Kernel.log) { return () }
+  plan.log = Kernel.log; let pages = List.map(Vec.to_list(Warp.shelf), fn(p) p.pname)
+  let known = List.filter(
+    List.filter_map(Dict.keys(Kernel.known), Kernel.find),
+    fn(c) c.cn != "" && whose(c) == c.cn && List.contains(pages, c.src)
+  )
+  let place: Dict.Dict<Int> = Dict.new(); let next = Arr.make(List.len(pages), 0)
+  let dots = List.mapi(List.sort(known, fn(a, b) a.cno <= b.cno), fn(i, c) {
+    Dict.put(place, c.cn, i); let row = List.index_of(pages, fn(p) p == c.src)
+    let col = next[row]; next[row] = col + 1; var down = []
+    for n in c.uses {
+      match Kernel.find(n) {
+        Some(d) => match Dict.get(place, whose(d)) {
+          Some(j) if j != i && !List.contains(down, j) => { down = [j, ..down] }, _ => ()
+        }
+        None => ()
+      }
+    }
+    Dot { c: c, row: row, col: col, down: down, up: Vec.new() }
+  })
+  plan.dots = Arr.of_list(dots); plan.pages = Arr.of_list(pages); plan.wide = 1
+  for k in next { plan.wide = max(plan.wide, k) }
+  List.eachi(dots, fn(i, d) { for j in d.down { Vec.push((plan.dots[j]).up, i) } })
+}
+-- for every dot 0, or 1 if number i rests on it, or 2 if it rests on i; and 3 for i itself
+fn cone(i: Int) -> Array<Int> {
+  let m = Arr.make(len(plan.dots), 0)
+  fn go(j: Int, up: Bool) {
+    let d = plan.dots[j]
+    for k in (if up then Vec.to_list(d.up) else d.down) {
+      if m[k] == 0 { m[k] = if up then 2 else 1; go(k, up) }
+    }
+  }
+  go(i, false); go(i, true); m[i] = 3; m
+}
+fn number_of(n: String) -> Int {
+  for i in 0..len(plan.dots) { if ((plan.dots[i]).c).cn == n { return i } }; -1
+}
+fn is_open(c: Const) -> Bool =
+  match c.ck { KAxiom => c.cn == "sorry_", _ => List.contains(c.leans, "sorry_") }
+
+-- on: the one that is meant; since: for how many ticks it has been, no more than two
+type Look = { mut on: String, mut since: Int }
+let rh = 18.0
+fn exhibit(args: String) -> Exhibit.Exhibit {
+  let s = Look { on: args, since: 2 }
+  Exhibit.Exhibit {
+    height: fn(w) { survey(); rh * float(len(plan.pages)) + (if w < 520.0 then 170.0 else 128.0) }
+    view: fn(u, x, y, w, h) view(u, s, x, y, w, h)
+  }
+}
+fn view(u: Ui, s: Look, x: Float, y: Float, w: Float, h: Float) {
+  survey(); let n = len(plan.dots); let pages = plan.pages; let lh = px(u, rh)
+  if n == 0 { return () }
+  let left = x + px(u, 66.0); let dx = (x + w - left) / float(plan.wide)
+  let foot = y + lh * float(len(pages))
+  fn at_x(d: Dot) -> Float = left + dx * (float(d.col) + 0.5)
+  fn at_y(d: Dot) -> Float = y + lh * (float(d.row) + 0.5)
+  -- the pointer takes the one that lies nearest in its row
+  let over = Ui.over(u, left - px(u, 6.0), y, x + w - left + px(u, 6.0), foot - y)
+  if over {
+    let row = trunc((u.my - y) / lh); var best = 1.0e9; var i = -1
+    for j in 0..n {
+      let d = plan.dots[j]
+      if d.row == row && fabs(at_x(d) - u.mx) < best { best = fabs(at_x(d) - u.mx); i = j }
+    }
+    if i >= 0 {
+      let name = ((plan.dots[i]).c).cn; u.cursor = 1
+      if name != s.on { s.on = name; s.since = 0 }
+    }
+  }
+  if s.since < 2 { u.anim = true; if u.kind == 22 { s.since = s.since + 1 } }
+  let i = max(0, number_of(s.on)); let me = plan.dots[i]; let m = cone(i)
+  for r in 0..len(pages) {
+    Ui.label(
+      u, Font.text, 13.0, x, y + lh * float(r) + px(u, 13.0), pages[r],
+      if r == me.row then u.t.ink else u.t.faint
+    )
+    Ui.fill(
+      u, left, y + lh * (float(r) + 0.5), x + w - left, fmax(1.0, u.k * 0.5),
+      Gfx.mix(u.t.paper, u.t.line, 150)
+    )
+  }
+  -- threads from everything in the cone to what it mentions itself
+  let gold = if u.t.night then 0xE5B34F else 0xC98A2E
+  fn thread(a: Dot, b: Dot, c: Int) {
+    let x0 = at_x(a); let y0 = at_y(a); let x1 = at_x(b); let y1 = at_y(b)
+    if a.row != b.row { Gfx.line(u.s, x0, y0, x1, y1, fmax(1.0, u.k * 0.8), c, 70) }
+    else { -- within a row it goes over the others
+      let up = fmin(lh * 0.8, px(u, 3.0) + fabs(x1 - x0) * 0.12); let v = Vec.new()
+      for k in 0..7 {
+        let t = float(k) / 6.0; Vec.push(v, x0 + (x1 - x0) * t)
+        Vec.push(v, y0 - up * 4.0 * t * (1.0 - t))
+      }
+      Gfx.polyline(u.s, Vec.to_array(v), fmax(1.0, u.k * 0.8), c, 90)
+    }
+  }
+  for j in 0..n {
+    if m[j] == 1 || m[j] == 3 {
+      for k in (plan.dots[j]).down { thread(plan.dots[j], plan.dots[k], gold) }
+    }
+    if m[j] == 2 {
+      for k in (plan.dots[j]).down {
+        if m[k] >= 2 { thread(plan.dots[j], plan.dots[k], u.t.indigo) }
+      }
+    }
+  }
+  -- theorems are round, types and definitions square; what is still open is a ring
+  let z = fmin(px(u, 3.4), dx * 0.42); var below = 0; var above = 0
+  for j in 0..n {
+    let d = plan.dots[j]; let cx = at_x(d); let cy = at_y(d)
+    if m[j] == 1 { below += 1 } else if m[j] == 2 { above += 1 }
+    let c = match m[j] {
+      0 => Gfx.mix(u.t.paper, u.t.ink, 62), 1 => gold, 2 => u.t.indigo, _ => u.t.madder
+    }
+    let r = if m[j] == 3 then z * 1.7 else if m[j] == 0 then z * 0.85 else z
+    if is_open(d.c) { Gfx.ring(u.s, cx, cy, r, fmax(1.0, px(u, 1.1)), c, 256) }
+    else {
+      match d.c.ck {
+        KThm => Gfx.disc(u.s, cx, cy, r, c, 256), _ =>
+          Ui.fill(u, cx - r * 0.85, cy - r * 0.85, r * 1.7, r * 1.7, c)
+      }
+    }
+  }
+  -- and in words
+  fn go() { Shell.go(Str.concat(["warp:", me.c.src, "#", me.c.cn])) }
+  fn others(k: Int) -> String = if k == 0 then "nothing else" else Str.of_int(k)
+  let by = foot + px(u, 8.0)
+  if Ui.link(u, Font.mono, 13.5, x, by + px(u, 13.0), me.c.cn, u.t.madder) { go() }
+  Font.right(
+    u.s, Font.text, 13.0 * u.k, x + w, by + px(u, 13.0),
+    Str.concat(["rests on ", others(below), "; on it rests ", others(above)]), u.t.faint
+  )
+  let ty = Desk.text(
+    u, x, by + px(u, 20.0), w, 12.5, Pretty.show([], me.c.cty), true
+  )
+  if me.c.doc != "" {
+    Desk.prose(u, Font.text, 14.0, x, ty + px(u, 2.0), w, me.c.doc, u.t.soft); ()
+  }
+  -- a finger touches and presses in the same instant: then it is only shown, and the next touch
+  -- leads there. A pointer has been there for a while when it presses
+  if over && u.pressed && !u.used { u.used = true; if s.since > 1 { go() } }
+}
+let started = { Exhibit.register("library", exhibit); true }
+
+test "nothing in the library rests on itself" {
+  survey(); assert(len(plan.dots) > 300, "${len(plan.dots)} dots")
+  for i in 0..len(plan.dots) {
+    for j in (plan.dots[i]).down { assert(j < i, "${((plan.dots[i]).c).cn} uses what comes later") }
+  }
+  let m = cone(number_of("everything_can_be_unwoven"))
+  assert(m[number_of("law_reversible")] == 1, "it does not rest on the law")
+  assert(m[number_of("gauss")] == 0, "what has Gauss to do with it?")
+  let l = cone(number_of("law_reversible"))
+  assert(l[number_of("everything_can_be_unwoven")] == 2, "the law bears nothing")
+}

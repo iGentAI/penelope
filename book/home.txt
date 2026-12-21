@@ -1,0 +1,51 @@
+# Penelope
+
+*A universe that can be unwoven.*
+
+!band | This band is woven while you look at it: one thread for everything that happens in here, and most of that is you. Press a thread, and you are back where it was woven. ([All of it](world:Visit) is kept.)
+
+> ἔνθα καὶ ἠματίη μὲν ὑφαίνεσκεν μέγαν ἱστόν,
+> νύκτας δ᾽ ἀλλύεσκεν, ἐπεὶ δαΐδας παραθεῖτο.
+>
+> There by day she would weave the great web, and by night she unravelled it, after she had set torches beside it. — *Odyssey* 2.104
+
+You are looking at a sheet of memory. Every dot of this page is a word in the memory of a computer. The computer is built of mirrors, vanes and one single light, in a universe whose only [law](law) fits in three sentences. That law is the same forwards and backwards. So nothing that happens here is ever lost.
+
+## Five things to try
+
+1. **Look closer.** Hold *Ctrl* and turn the wheel over a letter. The letter becomes dots, the dots become bits, the bits become matter, and in the matter there is a light at work. *Esc* brings you back. Or let yourself be [taken down](lens:descent).
+2. **Take it back.** Move the pointer to the lower edge of the window and pull the thread of time to the left. Everything un-happens: this page, your typing, the machine. Do something else back there, and a second thread begins beside the first. Your threads are kept in this browser for when you come again, and can be given to somebody else, as a small file or as a link.
+3. **Ask why.** Hold *Alt* and press any dot on the screen, or choose *ask why* on the thread of time. The universe finds the moment at which that dot got its colour, shows the instruction that did it and the line of the program, and follows the colour back along the way it came, to a number in a program, to the beginning, or to you. Or [look inside](lens:inside) a whole moment: who painted what, and in which order.
+4. **Change it.** The program that draws this page [lies open](src:Doc), and so do [its colours](src:Ui#day) and the compiler it was made with. Change a line, weave it in, and go on living in what you have changed. ([Watch](lens:visit-paper) somebody do it.) The book lies open as well: at the foot of every page there is a way to change it, and you can write [pages of your own](own:yours). If you break something, see number two.
+5. **Doubt it.** What is said here about the law and the gates is [proved](warp:law), and the proofs are checked in here, by a program that runs on the machine they speak of. (And by [another one](making#and-if-the-kernel-is-wrong) that does not.) [Watch](lens:visit-ladder) three small ones being found, or climb the [ladder](warp:ladder) yourself. What has only been tested, your own machine can [try](lens:trial), now.
+
+With fingers it goes like this: two of them bring the lens closer, one at the lower edge calls the thread of time, and *ask why* stands there as well.
+
+Whoever has tried all of them may go [into the hall](world:Axes). Twelve axes stand there, and each of them is closed in a way of its own. Behind the last one there is something else.
+
+## What stands on what
+
+!tower | Point at a storey, and it moves. Press it, and you are there.
+
+## Some of the worlds
+
+!doors 3
+
+## The book
+
+| | |
+|---|---|
+| [The law](law) | Three sentences, and what can be built from them |
+| [The Loom](loom) | A computer woven from light |
+| [The Cloth](cloth) | How a machine that forgets is made from a law that cannot |
+| [From text to light](machine) | A program, seen on its way through the compiler |
+| [Weft](weft) | The language in which everything here is written |
+| [Warp](warp) | The language in which things are proved |
+| [Letters](letters) | The pen that wrote this page |
+| [The voice](voice) | What the letters of Homer say about how he sounded |
+| [Signs](signs) | How to show that one knows a secret, and keep it |
+| [Dreams](dreams) | This universe inside itself, and two gates |
+| [Worlds](worlds) | Thirteen places to go |
+| [How it was made](making) | And what about it is true |
+| [The day](diary) | Twenty-four hours, and the errors in them |
+| [For those who come later](later) | How to wake this universe without a browser |

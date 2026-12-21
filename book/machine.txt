@@ -1,0 +1,50 @@
+# From text to light
+
+Below is a program. Change it. It is really compiled, at every key you press, by the compiler that lives in this universe, and what you see is what the compiler has in its hands at each stage.
+
+!glass | Put the pointer into the text: the same place is marked at every stage. Choose *run it* and take a step, and a step back.
+
+## The machine
+
+The machine knows only words of sixty-four bits. Every function that is being computed has a frame, a row of words of its own: the first says where to go back to, the second holds what the function has brought along, then come its arguments and everything it keeps for a while. `s3` is the fourth word of the present frame. Most instructions take their operands from the frame and put the result there. A call lays a new frame so that it overlaps the old one, and so nothing has to be copied.
+
+| | from | |
+|---|---|---|
+| system page | `0x00000000` | the few cells that everybody has to know |
+| code | `0x00010000` | all programs, one after the other |
+| screen | `0x01000000` | the page you are reading |
+| things that stay | `0x02800000` | the variables of all modules |
+| stack | `0x02A00000` | the frames |
+| heap | `0x03000000` | everything that is made while programs run |
+
+What is no longer needed in the heap is found by a [collector](src:Gc) that is written in Weft as well. It leaves only zeros behind. That is not for tidiness: it makes the past cheaper to keep.
+
+## A compiler that compiles itself
+
+The [compiler](src:Compiler) is written in the language it compiles. The first one had to be run by something else, a small translator outside; it compiled the compiler, that one compiled it again, and the third came out like the second. Since then the scaffolding is gone. If you change [List](src:List), on which everything rests, and weave it in, all of the more than seventy modules are compiled anew, the compiler too, and the universe goes on with the new ones. It takes a second or two.
+
+That it still can do it, it can show at any time. Here it compiles itself once more, into a corner of memory where nobody runs the result, and what comes out is held against what is running, instruction by instruction.
+
+!mirror | Left what is running, right what has just been made. An address may be another one if what lies there is the same.
+
+If somebody changes the [compiler](src:Gen), or turns a single vane in it, this mirror gets a crack.
+
+## Can it be trusted?
+
+The large compiler has been tried on everything here, but it has not been proved. A [small one](warp:compiler) has. It works in the same manner, though it knows only sums and products: a value lies in a slot, a name is used where it is, what is needed only on the way is stacked above, and what can be reckoned beforehand is. Whatever you write in its language, however deep, the instructions it makes compute what you have written. Not for a thousand examples: for all.
+
+```warp run
+#print compile_right
+-- (s2 * s3 + 7) * s2, with the free slots beginning at 4
+#eval compile (times (plus (times (name 2) (name 3)) (num 7)) (name 2)) 4
+```
+
+Write `fn f(a, b) = (a * b + 7) * a` into the program at the top of this page, choose *machine code*, and compare what the large one makes of the same.
+
+## One program at a time
+
+There is another way to trust a large compiler. Nobody has to prove that it is always right, if one proves of each program that it was right *this* time. A judge can do that who knows nothing about compilers. He reads what was written, and what lies in memory now, and states as a theorem that both are the same. The proof goes to the [kernel](src:Kernel), as every other.
+
+!judge | Write another function of sums and products, and it is judged anew. Or go and turn a vane in one of its instructions.
+
+The [judge](src:Judge) knows only sums and products so far. In his [court](warp:judge) numbers have no end, while a word of the machine has 64 bits, and what does not fit is cut off. That does no harm, and this, too, has been [proved](warp:judge#cut_once): what is left at the end is what would have been left without an end, cut off a single time. So he says everything twice, once for numbers and once for words.

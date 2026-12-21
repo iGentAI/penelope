@@ -1,0 +1,422 @@
+-- A text editor for programs: lines of UTF-8, one caret, a selection, undo without end.
+import Ui (Ui, px)
+
+type Pt = { ln: Int, col: Int } -- col is a byte offset
+type State = { text: Array<String>, cur: Pt }
+type Edit = {
+  id: Int, mut ls: Vec.Vec<String>, mut cur: Pt, mut mark: Pt, mut past: List<State>,
+  mut future: List<State>, mut group: Int,
+  sc: Ui.Scroll, mut size: Float, mut warp: Bool, mut gutter: Bool, mut edited: Bool,
+  mut goal: Int, mut left: Float, mut hint: List<(Int, String, Int)>, mut blink: Float,
+  -- hint: words after a line, with their colour; bars: beside lines from..to; under: line,
+  -- columns from..to; paint: how a line is written, if not as a program
+  mut bars: List<(Int, Int, Int)>, mut under: List<(Int, Int, Int)>, mut version: Int,
+  mut paint: Option<fn(Ui, Float, Float, String) -> ()>
+}
+var next_id = 1000
+fn new(text: String) -> Edit {
+  next_id += 1
+  Edit {
+    id: next_id * 7919, ls: Vec.of_list(Str.lines(text)), cur: Pt { ln: 0, col: 0 },
+    mark: Pt { ln: 0, col: 0 }, past: [], future: [], group: 0,
+    sc: Ui.new_scroll(), size: 14.0, warp: false, gutter: true, edited: false, goal: -1,
+    left: 0.0, hint: [], blink: 0.0, bars: [], under: [], version: 0, paint: None
+  }
+}
+fn text(e: Edit) -> String = Str.join(Vec.to_list(e.ls), "\n")
+fn set_text(e: Edit, s: String) {
+  remember(e, 0); e.ls = Vec.of_list(Str.lines(s)); e.cur = Pt { ln: 0, col: 0 }; e.mark = e.cur
+  e.edited = false
+}
+fn line(e: Edit, i: Int) -> String = Vec.get(e.ls, i)
+fn before(a: Pt, b: Pt) -> Bool = a.ln < b.ln || (a.ln == b.ln && a.col < b.col)
+fn same(a: Pt, b: Pt) -> Bool = a.ln == b.ln && a.col == b.col
+fn range(e: Edit) -> (Pt, Pt) =
+  if before(e.cur, e.mark) then (e.cur, e.mark) else (e.mark, e.cur)
+fn selected(e: Edit) -> String {
+  let (a, b) = range(e)
+  if a.ln == b.ln { return Str.sub(line(e, a.ln), a.col, b.col - a.col) }
+  var ps = [Str.from(line(e, a.ln), a.col)]
+  for i in a.ln + 1..b.ln { ps = [line(e, i), ..ps] }
+  Str.join(List.rev([Str.sub(line(e, b.ln), 0, b.col), ..ps]), "\n")
+}
+-- kind: consecutive edits of the same kind form one undo step
+fn remember(e: Edit, kind: Int) {
+  if kind == 0 || kind != e.group {
+    e.past = [State { text: Vec.to_array(e.ls), cur: e.cur }, ..e.past]
+  }
+  e.group = kind; e.future = []; e.edited = true; e.version = e.version + 1
+}
+fn swap_state(e: Edit, s: State) -> State {
+  let old = State { text: Vec.to_array(e.ls), cur: e.cur }
+  e.ls = Vec.of_list(Arr.to_list(s.text)); e.cur = s.cur; e.mark = s.cur; e.group = 0
+  e.version = e.version + 1; old
+}
+fn undo(e: Edit) {
+  match e.past {
+    [s, ..r] => { e.past = r; let o = swap_state(e, s); e.future = [o, ..e.future] }, [] => ()
+  }
+}
+fn redo(e: Edit) {
+  match e.future {
+    [s, ..r] => { e.future = r; let o = swap_state(e, s); e.past = [o, ..e.past] }, [] => ()
+  }
+}
+fn erase(e: Edit) { -- remove the selection
+  let (a, b) = range(e)
+  if same(a, b) { return () }
+  let s = Str.sub(line(e, a.ln), 0, a.col) ++ Str.from(line(e, b.ln), b.col)
+  Vec.set(e.ls, a.ln, s)
+  for _ in a.ln..b.ln { Vec.remove(e.ls, a.ln + 1) }
+  e.cur = a; e.mark = a
+}
+fn insert(e: Edit, s: String) {
+  erase(e)
+  let l = line(e, e.cur.ln); let pre = Str.sub(l, 0, e.cur.col)
+  let post = Str.from(l, e.cur.col)
+  match Str.lines(s) {
+    [one] => {
+      Vec.set(e.ls, e.cur.ln, Str.concat([pre, one, post]))
+      e.cur = Pt { ln: e.cur.ln, col: e.cur.col + len(one) }
+    }
+    [first, ..rest] => {
+      Vec.set(e.ls, e.cur.ln, pre ++ first); var i = e.cur.ln; var more = rest
+      while !List.is_empty(more) {
+        i += 1; let t = List.head(more); more = List.tail(more)
+        if List.is_empty(more) {
+          Vec.insert(e.ls, i, t ++ post); e.cur = Pt { ln: i, col: len(t) }
+        }
+        else { Vec.insert(e.ls, i, t) }
+      }
+    }
+    [] => ()
+  }
+  e.mark = e.cur
+}
+fn left_of(e: Edit, p: Pt) -> Pt {
+  if p.col > 0 {
+    let l = line(e, p.ln); var c = p.col - 1
+    while c > 0 && l[c] & 0xC0 == 0x80 { c -= 1 }
+    Pt { ln: p.ln, col: c }
+  }
+  else if p.ln > 0 { Pt { ln: p.ln - 1, col: len(line(e, p.ln - 1)) } } else { p }
+}
+fn right_of(e: Edit, p: Pt) -> Pt {
+  let l = line(e, p.ln)
+  if p.col < len(l) { let (_, k) = Str.decode(l, p.col); Pt { ln: p.ln, col: p.col + k } }
+  else if p.ln + 1 < Vec.size(e.ls) { Pt { ln: p.ln + 1, col: 0 } }
+  else { p }
+}
+fn word_left(e: Edit, p0: Pt) -> Pt {
+  var p = left_of(e, p0)
+  while p.col > 0 && !Lexer.is_ident((line(e, p.ln))[p.col]) { p = left_of(e, p) }
+  while p.col > 0 && Lexer.is_ident((line(e, p.ln))[p.col - 1]) { p = left_of(e, p) }
+  p
+}
+fn word_right(e: Edit, p0: Pt) -> Pt {
+  var p = right_of(e, p0); let l = line(e, p.ln)
+  while p.col < len(l) && Lexer.is_ident(l[p.col]) { p = right_of(e, p) }
+  while p.col < len(l) && l[p.col] == ' ' { p = right_of(e, p) }
+  p
+}
+fn byte_at(s: String, c: Int) -> Int {
+  var i = 0; var n = 0
+  while i < len(s) && n < c { let (_, k) = Str.decode(s, i); i += k; n += 1 }
+  i
+}
+fn vertical(e: Edit, d: Int) -> Pt {
+  let c = if e.goal >= 0 then e.goal else Code.columns(line(e, e.cur.ln), e.cur.col); e.goal = c
+  let ln = clamp(e.cur.ln + d, 0, Vec.size(e.ls) - 1)
+  Pt { ln: ln, col: byte_at(line(e, ln), c) }
+}
+fn indent_of(s: String) -> Int { var i = 0; while i < len(s) && s[i] == ' ' { i += 1 }; i }
+fn move(e: Edit, p: Pt, keep: Bool) { e.cur = p; if !keep { e.mark = p }; e.group = 0 }
+
+-- returns true when the key meant something
+fn key(u: Ui, e: Edit, rows: Int) -> Bool {
+  let shift = u.mods & Ui.mShift != 0; let ctrl = u.mods & Ui.mCtrl != 0; let g = e.goal
+  e.goal = -1; e.blink = 0.0
+  -- the owner of the editor decides what running means
+  if ctrl && u.key == Ui.kEnter { return false }
+  if ctrl {
+    match Str.lower(u.text) {
+      "z" => { if shift { redo(e) } else { undo(e) }; return true }
+      "y" => { redo(e); return true }
+      "a" => {
+        e.mark = Pt { ln: 0, col: 0 }; let n = Vec.size(e.ls) - 1
+        e.cur = Pt { ln: n, col: len(line(e, n)) }
+        return true
+      }
+      "c" => { Out.copy(selected(e)); return true }
+      "x" => { Out.copy(selected(e)); remember(e, 0); erase(e); return true }
+      "/" => { comment(e); return true }
+      _ => ()
+    }
+  }
+  let k = u.key
+  if k == Ui.kLeft {
+    move(
+      e,
+      if ctrl then word_left(e, e.cur)
+      else if !shift && !same(e.cur, e.mark) then fst(range(e))
+      else left_of(e, e.cur),
+      shift
+    )
+  }
+  else if k == Ui.kRight {
+    move(
+      e,
+      if ctrl then word_right(e, e.cur)
+      else if !shift && !same(e.cur, e.mark) then snd(range(e))
+      else right_of(e, e.cur),
+      shift
+    )
+  }
+  else if k == Ui.kUp {
+    e.goal = g; let p = vertical(e, -1); let s = e.goal; move(e, p, shift); e.goal = s
+  }
+  else if k == Ui.kDown {
+    e.goal = g; let p = vertical(e, 1); let s = e.goal; move(e, p, shift); e.goal = s
+  }
+  else if k == Ui.kPgUp {
+    e.goal = g; let p = vertical(e, -rows); let s = e.goal; move(e, p, shift); e.goal = s
+  }
+  else if k == Ui.kPgDn {
+    e.goal = g; let p = vertical(e, rows); let s = e.goal; move(e, p, shift); e.goal = s
+  }
+  else if k == Ui.kHome {
+    if ctrl { move(e, Pt { ln: 0, col: 0 }, shift) }
+    else {
+      let i = indent_of(line(e, e.cur.ln))
+      move(e, Pt { ln: e.cur.ln, col: if e.cur.col == i then 0 else i }, shift)
+    }
+  }
+  else if k == Ui.kEnd {
+    if ctrl { let n = Vec.size(e.ls) - 1; move(e, Pt { ln: n, col: len(line(e, n)) }, shift) }
+    else { move(e, Pt { ln: e.cur.ln, col: len(line(e, e.cur.ln)) }, shift) }
+  }
+  else if k == Ui.kBack {
+    if same(e.cur, e.mark) {
+      let l = line(e, e.cur.ln)
+      if e.cur.col > 0 && indent_of(l) >= e.cur.col && e.cur.col % 2 == 0 {
+        e.mark = Pt { ln: e.cur.ln, col: e.cur.col - 2 }
+      }
+      else { e.mark = if ctrl then word_left(e, e.cur) else left_of(e, e.cur) }
+      let m = e.mark; e.mark = m; remember(e, 2)
+    }
+    else { remember(e, 0) }
+    erase(e)
+  }
+  else if k == Ui.kDel {
+    if same(e.cur, e.mark) { e.mark = right_of(e, e.cur); remember(e, 3) }
+    else { remember(e, 0) }
+    erase(e)
+  }
+  else if k == Ui.kEnter {
+    remember(e, 0); let l = Str.sub(line(e, e.cur.ln), 0, e.cur.col); let t = Str.trim(l)
+    let open = len(t) > 0 && (
+      t[len(t) - 1] == '{'
+        || t[len(t) - 1] == '(' || t[len(t) - 1] == '[' || (e.warp && Str.ends(t, "by"))
+    )
+    let rest = Str.trim(Str.from(line(e, e.cur.ln), e.cur.col))
+    let ind = Str.repeat(" ", indent_of(l) + (if open then 2 else 0))
+    if open && Str.starts(rest, "}") {
+      insert(e, "\n" ++ ind ++ "\n" ++ Str.repeat(" ", indent_of(l)))
+      e.cur = Pt { ln: e.cur.ln - 1, col: len(ind) }; e.mark = e.cur
+    }
+    else { insert(e, "\n" ++ ind) }
+  }
+  else if k == Ui.kTab { indent(e, shift) }
+  else if len(u.text) > 0 && !ctrl && u.text[0] >= 32 {
+    remember(e, if same(e.cur, e.mark) then 1 else 0); insert(e, u.text); if e.warp { spell(e) }
+  }
+  else { return false }
+  true
+}
+-- signs that no keyboard has: \to becomes → as soon as the word is over
+let spellings = {
+  let d = Dict.new()
+  for (a, b) in [
+    ("to", "→"), ("r", "→"), ("iff", "↔"), ("l", "←"), ("and", "∧"), ("or", "∨"),
+    ("not", "¬"), ("n", "¬"), ("forall", "∀"), ("all", "∀"), ("exists", "∃"),
+    ("ex", "∃"), ("ne", "≠"), ("le", "≤"), ("ge", "≥"), ("x", "×"), ("times", "×"),
+    ("o", "∘"), ("comp", "∘"), ("lam", "λ"), ("fun", "λ"), ("dot", "·"), ("t", "▸"),
+    ("nat", "ℕ"), ("a", "α"), ("b", "β"), ("g", "γ"), ("alpha", "α"), ("beta", "β"),
+    ("gamma", "γ"), ("delta", "δ"), ("phi", "φ"), ("psi", "ψ"), ("1", "₁"), ("2", "₂"),
+    ("3", "₃"), ("0", "₀")
+  ] { Dict.put(d, a, b) }
+  d
+}
+fn spell(e: Edit) {
+  let l = line(e, e.cur.ln); let c = e.cur.col; let last = l[c - 1]
+  if c > 1 && l[c - 2] == '\\' && (last == '<' || last == '>' || last == '.') {
+    put_back(
+      e, c - 2, c, if last == '<' then "⟨" else if last == '>' then "⟩" else "·", ""
+    )
+    return ()
+  }
+  if Lexer.is_ident(last) { return () }
+  var i = c - 1; while i > 0 && Lexer.is_ident(l[i - 1]) { i -= 1 }
+  if i > 0 && i < c - 1 && l[i - 1] == '\\' {
+    match Dict.get(spellings, Str.sub(l, i, c - 1 - i)) {
+      Some(s) => put_back(e, i - 1, c, s, if last == ' ' then "" else Str.of_byte(last))
+      None => ()
+    }
+  }
+}
+fn put_back(e: Edit, a: Int, b: Int, s: String, tail: String) {
+  let l = line(e, e.cur.ln)
+  Vec.set(e.ls, e.cur.ln, Str.concat([Str.sub(l, 0, a), s, tail, Str.from(l, b)]))
+  e.cur = Pt { ln: e.cur.ln, col: a + len(s) + len(tail) }; e.mark = e.cur
+}
+-- between places in the text and byte offsets
+fn offset(e: Edit, p: Pt) -> Int {
+  var n = p.col; for i in 0..p.ln { n += len(line(e, i)) + 1 }; n
+}
+fn point(e: Edit, at_: Int) -> Pt {
+  var n = at_; var i = 0; let last = Vec.size(e.ls) - 1
+  while i < last && n > len(line(e, i)) { n -= len(line(e, i)) + 1; i += 1 }
+  Pt { ln: i, col: clamp(n, 0, len(line(e, i))) }
+}
+fn under_mouse(u: Ui, e: Edit, x: Float, y: Float) -> Pt {
+  -- which place of an editor drawn at x y is the pointer at?
+  let lh = line_height(u, e); let cw = Font.mono_adv * e.size * u.k * 0.001
+  let gw = if e.gutter then px(u, 44.0) else px(u, 14.0)
+  let ln = clamp(floor((u.my - y + e.sc.pos - px(u, 10.0)) / lh), 0, Vec.size(e.ls) - 1)
+  Pt { ln: ln, col: byte_at(line(e, ln), max(0, floor((u.mx - x - gw + e.left) / cw))) }
+}
+fn indent(e: Edit, back: Bool) {
+  let (a, b) = range(e); remember(e, 0)
+  if same(a, b) && !back { insert(e, "  "); return () }
+  for i in a.ln..b.ln + 1 {
+    let l = line(e, i)
+    if back { let k = min(2, indent_of(l)); Vec.set(e.ls, i, Str.from(l, k)) }
+    else if len(l) > 0 { Vec.set(e.ls, i, "  " ++ l) }
+  }
+  e.cur = Pt {
+    ln: e.cur.ln, col: clamp(e.cur.col + (if back then -2 else 2), 0, len(line(e, e.cur.ln)))
+  }
+  e.mark = Pt {
+    ln: e.mark.ln, col: clamp(e.mark.col + (if back then -2 else 2), 0, len(line(e, e.mark.ln)))
+  }
+}
+fn comment(e: Edit) {
+  let (a, b) = range(e); remember(e, 0)
+  let all = List.all(List.range(a.ln, b.ln + 1), fn(i) Str.starts(Str.trim(line(e, i)), "--"))
+  for i in a.ln..b.ln + 1 {
+    let l = line(e, i); let k = indent_of(l)
+    if all {
+      let r = Str.from(l, k + 2)
+      Vec.set(e.ls, i, Str.sub(l, 0, k) ++ (if Str.starts(r, " ") then Str.from(r, 1) else r))
+    }
+    else { Vec.set(e.ls, i, Str.sub(l, 0, k) ++ "-- " ++ Str.from(l, k)) }
+  }
+  e.cur = Pt { ln: e.cur.ln, col: min(e.cur.col, len(line(e, e.cur.ln))) }
+  e.mark = Pt { ln: e.mark.ln, col: min(e.mark.col, len(line(e, e.mark.ln))) }
+}
+fn line_height(u: Ui, e: Edit) -> Float = Math.near(e.size * u.k * 1.5)
+fn height(u: Ui, e: Edit) -> Float = line_height(u, e) * float(Vec.size(e.ls)) + px(u, 20.0)
+fn go_to(u: Ui, e: Edit, ln: Int, col: Int) {
+  let l = clamp(ln, 0, Vec.size(e.ls) - 1); e.cur = Pt { ln: l, col: min(col, len(line(e, l))) }
+  e.mark = e.cur; e.sc.goal = fmax(0.0, float(l) * line_height(u, e) - px(u, 160.0))
+  -- (as long as nobody has seen it, it would count as empty, and there would be no way down)
+  e.sc.pos = e.sc.goal; e.sc.size = height(u, e)
+}
+test "one gets to a line of a text that nobody has seen yet" {
+  let u = Ui.new(); let e = new(Str.repeat("a line\n", 300)); go_to(u, e, 200, 0)
+  let want = e.sc.pos
+  Ui.scrolled(u, e.sc, 1, 0.0, 0.0, 300.0, 200.0, fn(_) height(u, e))
+  assert(want > 1000.0 && e.sc.pos == want, "it is at ${e.sc.pos}, and not at ${want}")
+}
+
+fn view(u: Ui, e: Edit, x: Float, y: Float, w: Float, h: Float) {
+  let lh = line_height(u, e); let cw = Font.mono_adv * e.size * u.k * 0.001
+  let gw = if e.gutter then px(u, 44.0) else px(u, 14.0); let tx = x + gw - e.left
+  let pad = px(u, 10.0)
+  let focused = u.focus == e.id; if focused && Ui.over(u, x, y, w, h) { Out.typing() }
+  if focused && (u.kind == 17 || u.kind == 23) && !u.used {
+    if u.kind == 23 { remember(e, 0); insert(e, u.text); u.used = true }
+    else if key(u, e, max(1, trunc(h / lh) - 2)) { u.used = true }
+    if u.used {
+      let cy = float(e.cur.ln) * lh
+      if cy < e.sc.goal { e.sc.goal = cy }
+      else if cy + 2.0 * lh + pad > e.sc.goal + h { e.sc.goal = cy + 2.0 * lh + pad - h }
+      let cx = cw * float(Code.columns(line(e, e.cur.ln), e.cur.col))
+      if cx < e.left { e.left = fmax(0.0, cx - 8.0 * cw) }
+      else if cx > e.left + w - gw - 4.0 * cw { e.left = cx - (w - gw - 12.0 * cw) }
+    }
+  }
+  let tx = x + gw - e.left
+  Ui.scrolled(u, e.sc, e.id + 1, x, y, w, h, fn(top0) {
+    let top = top0 + pad
+    let hit = fn() {
+      let ln = clamp(floor((u.my - top) / lh), 0, Vec.size(e.ls) - 1)
+      Pt { ln: ln, col: byte_at(line(e, ln), max(0, round((u.mx - tx) / cw))) }
+    }
+    if Ui.over(u, x, y, w - px(u, 14.0), h) { u.cursor = 2 }
+    if Ui.over(u, x, y, w - px(u, 14.0), h) && u.pressed && !u.used {
+      u.focus = e.id; u.active = e.id; u.used = true; e.blink = 0.0; let p = hit()
+      move(e, p, u.mods & Ui.mShift != 0)
+      if u.clicks == 2 {
+        let l = line(e, p.ln); var a = p.col; var b = p.col
+        while a > 0 && Lexer.is_ident(l[a - 1]) { a -= 1 }
+        while b < len(l) && Lexer.is_ident(l[b]) { b += 1 }
+        e.mark = Pt { ln: p.ln, col: a }; e.cur = Pt { ln: p.ln, col: b }
+      }
+      if u.clicks >= 3 {
+        e.mark = Pt { ln: p.ln, col: 0 }; e.cur = Pt { ln: p.ln, col: len(line(e, p.ln)) }
+      }
+    } else if u.down && u.active == e.id && u.kind == 18 { e.cur = hit() }
+    let (a, b) = range(e); let i0 = max(0, floor((y - top) / lh))
+    let i1 = min(Vec.size(e.ls), floor((y + h - top) / lh) + 1)
+    for (l0, l1, role) in e.bars {
+      if l1 >= i0 && l0 < i1 {
+        Ui.fill(
+          u, x + px(u, 2.0), top + float(l0) * lh + 2.0, px(u, 3.0),
+          float(l1 - l0 + 1) * lh - 4.0, Code.colour(u.t, role)
+        )
+      }
+    }
+    for i in i0..i1 {
+      let ly = top + float(i) * lh; let s = line(e, i); let base = ly + lh * 0.72
+      if e.gutter {
+        Font.right(
+          u.s, Font.mono, 11.0 * u.k, x + gw - px(u, 12.0), base, Str.of_int(i + 1),
+          if i == e.cur.ln && focused then u.t.soft else u.t.faint
+        )
+      }
+      Ui.clip(u, x + gw - px(u, 6.0), y, w - gw + px(u, 6.0), h, fn() {
+        if !same(a, b) && i >= a.ln && i <= b.ln {
+          let c0 = if i == a.ln then Code.columns(s, a.col) else 0
+          let c1 = if i == b.ln then Code.columns(s, b.col) else Code.columns(s, len(s)) + 1
+          Ui.fill(u, tx + cw * float(c0), ly, cw * float(c1 - c0), lh, u.t.sel)
+        }
+        match e.paint {
+          Some(f) => f(u, tx, base, s), None => Code.draw_line(u, e.size, tx, base, s, e.warp)
+        }
+        for (ln, c0, c1) in e.under {
+          if ln == i {
+            Ui.fill(
+              u, tx + cw * float(Code.columns(s, c0)), ly + lh * 0.86,
+              cw * float(max(1, Code.columns(s, c1) - Code.columns(s, c0))), px(u, 2.0),
+              u.t.madder
+            )
+          }
+        }
+        for (ln, msg, role) in e.hint {
+          if ln == i {
+            let mx = tx + cw * float(Code.columns(s, len(s)) + 2)
+            Font.draw(u.s, Font.italic, 13.0 * u.k, mx, base, msg, Code.colour(u.t, role)); ()
+          }
+        }
+        if focused && i == e.cur.ln {
+          Ui.fill(
+            u, tx + cw * float(Code.columns(s, e.cur.col)), ly + lh * 0.1,
+            fmax(1.0, px(u, 1.6)), lh * 0.8, u.t.madder
+          )
+        }
+      })
+    }
+    float(Vec.size(e.ls)) * lh + 2.0 * pad
+  })
+}

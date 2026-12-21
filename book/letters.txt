@@ -1,0 +1,25 @@
+# Letters
+
+This typeface is called Ithaca. It has no outlines. For every letter it knows the path a pen takes, and the letter is what the pen leaves behind.
+
+!pen Ithaca | The red spot is the pen. Pull at it, and write what you like in the field below.
+
+From the same paths come the thin letters of the headings, the text, *what is said with emphasis*, **what is meant to be found again**, and `the letters of programs`, in which all are equally wide. The table with all paths is [part of the program](src:Font); a line of it looks like this:
+
+```weft
+e 435 45 45 M 25 262 L 412 262 M 435 262 v 225 500 h 0 250 v 230 0 C 305 0 370 30 415 92
+```
+
+That is an *e*: a stroke through the middle, a round over the top, down the left side, and out at the bottom. The Greek ones are there because of Homer: ἄνδρα μοι ἔννεπε, μοῦσα, πολύτροπον, ὃς μάλα πολλὰ πλάγχθη.
+
+How far two letters stand apart is not written down anywhere. Their edges are looked at, and the gap is made to look right.
+
+## Mathematics
+
+$$ \zeta(s) = \sum_{n=1}^{\infty} \frac{1}{n^s} = \prod_{p} \frac{1}{1 - p^{-s}} \qquad \left( \int_{-\infty}^{\infty} e^{-x^2} \, dx \right)^2 = \pi $$
+
+Formulas are written as in TeX, between dollar signs, and set by a [program of a few hundred lines](src:Tex) that knows how much a fraction moves its numerator up, and that roots grow with what stands under them.
+
+## Lines
+
+A paragraph can be broken into lines in very many ways. The usual way is to fill one line after the other and see what is left. Here all ways are compared at once, and the one is taken whose lines are most equal in length, as in books. That is why a word that is changed near the end of a paragraph can move words near its beginning.

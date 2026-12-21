@@ -1,0 +1,291 @@
+-- The day in which this place was made, as a thread: of how many functions it consisted at what
+-- hour, and what happened on the way.
+import Ui (Ui, px)
+
+-- at: minutes since noon; bad: an error was found
+type Mark = { at: Float, bad: Bool, title: String, words: String }
+let first_minute = 46.0                            -- it began at 12:46
+fn minutes(t: String) -> Float {
+  -- "13:42"; whatever is earlier than the beginning is of the next day
+  let h = or_else(Str.to_int(Str.sub(t, 0, 2)), 0)
+  let m = or_else(Str.to_int(Str.from(t, 3)), 0)
+  let a = float((h - 12) * 60 + m); if a < first_minute then a + 1440.0 else a
+}
+fn made(t: String, title: String, words: String) -> Mark =
+  Mark { at: minutes(t), bad: false, title: title, words: words }
+fn wrong(t: String, title: String, words: String) -> Mark =
+  Mark { at: minutes(t), bad: true, title: title, words: words }
+-- so many functions there were when the universe was built at these hours
+let sizes = List.map(
+  [
+    ("12:46", 0), ("14:31", 671), ("15:08", 1744), ("17:56", 1746), ("19:51", 2927),
+    ("21:29", 3111),
+    ("22:22", 3257), ("23:38", 3357), ("00:43", 3474), ("01:23", 3587), ("02:20", 3638),
+    ("03:03", 3810), ("03:58", 3837), ("05:19", 3880), ("06:18", 3880), ("07:30", 4041),
+    ("08:09", 4046), ("08:31", 4082)
+  ],
+  fn(p) (minutes(fst(p)), float(snd(p)))
+)
+let marks = Arr.of_list([
+  made(
+    "12:46", "It begins",
+    "Twenty-four hours, and no other task than to make something worth visiting. Within the hour it is clear what it shall be: a universe in which nothing is lost, and everything else on top of it."
+  ),
+  made(
+    "14:31", "The compiler compiles itself",
+    "It takes half a second. A small translator outside had to help it the first time. The third compiler comes out like the second, and from now on the universe grows by its own hand."
+  ),
+  made(
+    "15:08", "The first page",
+    "Letters, drawn by a pen of its own. A lens to look closer. And the thread of time: 48 jumps through a history of 267 moments, and after each of them all of memory is what it had been."
+  ),
+  wrong(
+    "15:20", "A switch that could do everything",
+    "The search for a law finds one that needs only two pieces for everything. It is not true: the program had not put its switches back between two attempts. All that it had said so far was void."
+  ),
+  made(
+    "15:29", "The law",
+    "There are 105 of them. 23 are really different, two can do what is needed, and one of the two is shorter to say."
+  ),
+  wrong(
+    "15:44", "Dice that threw only zeros",
+    "1,480 gates had been tested, and all was well. But the last bits of the numbers from the dice were nearly always 0, and a gate that is given only zeros has nothing to do. All was well because nothing had happened."
+  ),
+  made(
+    "16:54", "A tree instead of a square",
+    "Memory had been a square with long lines. Now it is a tree of forks, thirty-one deep. The square is thrown away, together with everything that had been found out about it."
+  ),
+  made(
+    "17:36", "Ninety-four instructions",
+    "All of them are woven from gates, also those that divide and those that reckon with fractions. A single light goes through the first of them in the whole of the Loom."
+  ),
+  wrong(
+    "17:50", "Noted before it was read",
+    "A comparison was written down as evidence before anybody had looked at what it said. It said WRONG. The one light had stopped at another place than the other; and behind that there was a real error, too."
+  ),
+  made(
+    "18:41", "Proofs",
+    "Eight pages are accepted, and thirty-two wrong ones refused. That the law can be undone had been tested until now. Now it is a theorem."
+  ),
+  made(
+    "19:15", "Changed from within",
+    "Somebody inside changes the colour of the paper. Thirteen modules are woven anew, and the page goes on in another colour."
+  ),
+  made(
+    "19:51", "Noon in Ithaca",
+    "The sky is there, and in it the sun grows dark on the 16th of April 1178 before Christ, shortly before noon. A chamber by torchlight and a game with pebbles came with it."
+  ),
+  wrong(
+    "20:20", "The answer from another past",
+    "Somebody goes back, writes another program, and gets the answer of the first one. The quick machine had kept its translation by the address where the program lay, and had not known that there is more than one history."
+  ),
+  made(
+    "20:44", "Threads are kept",
+    "A visit of 185 moments is a file of 1.1 kilobytes. Whoever comes back finds the way on."
+  ),
+  made(
+    "21:20", "One light, all instructions",
+    "One single light does a program in which each of the ninety-four occurs: 127 picks, 272 million million cells. It takes twelve minutes, and every bit is right."
+  ),
+  made(
+    "21:29", "A voice",
+    "All 12,107 lines of the Odyssey go into six feet. A throat, a program of a few hundred lines, begins to sing them."
+  ),
+  wrong(
+    "22:05", "A proof without end",
+    "Three harmless theorems take for ever. The program that fills in what a proof leaves out had put a question to itself, had not waited for the answer, and had put it again, and again."
+  ),
+  made(
+    "23:16", "The dream",
+    "The universe plays itself, and not one of 775 million picks is different. It can take the place of what is dreaming it."
+  ),
+  made(
+    "23:43", "A compiler that is right", "The small one. Not for a thousand examples: for all."
+  ),
+  wrong(
+    "00:02", "One answer in 273",
+    "Of 273 questions why, one got a wrong answer. A twin that looks into the past had begun the next moment before the last one was over. Then 1,065 questions were put, and all the answers were right."
+  ),
+  made(
+    "00:26", "The other laws",
+    "All twenty-three can be looked at, and the search for this one can be made once more, in here."
+  ),
+  wrong(
+    "00:50", "A function that hands itself on",
+    "Since half past two in the afternoon the compiler had been forgetting something that a small function needs to pass itself on. No function in here had ever done so. The first one that did belonged to a test for something quite different."
+  ),
+  made(
+    "01:17", "The mirror",
+    "The compiler makes itself once more, only to compare: 33,621 words, and all of them the same."
+  ),
+  made(
+    "01:35", "Without hands, without eyes",
+    "Everything can be reached with the keyboard, and what stands on the pages can be read aloud."
+  ),
+  made(
+    "02:08", "In short lines",
+    "Twenty-four thousand of them. The programs had been written in lines too long for the workshop. The mirror compares: not one instruction has changed."
+  ),
+  wrong(
+    "02:16", "A door that had only been painted",
+    "Links that lead to the lens had never worked for those who come by way of the browser. What they asked for was wiped away before it could be heard. It came out when the first visit was to be watched."
+  ),
+  made(
+    "03:03", "Twelve axes",
+    "To open them one needs everything that can be done in here, each thing once. Behind the last one waits the night in which she knows him."
+  ),
+  made(
+    "03:51", "For those who come later",
+    "A letter to somebody who finds the file and has no browser. A program of 233 lines in C is made after it, and paints the same pages, dot for dot."
+  ),
+  made(
+    "04:05", "Doubt it",
+    "Whoever does not believe what is said in here about exactness can have it tried by his own machine, in a second universe beside the first."
+  ),
+  wrong(
+    "04:20", "The painter who could not keep up",
+    "All was quick, and yet one saw it ten seconds late. Without a graphics card painting takes longer than everything else, and more and more pictures had been ordered. Nobody had asked the painter whether he was done with the last one."
+  ),
+  wrong(
+    "05:00", "On the doorstep",
+    "Light that was turned round just before a gate was thought to be inside already, and took the wrong way out. It had been turned at many hundreds of places, but never on a doorstep."
+  ),
+  made(
+    "05:08", "Taken back by light",
+    "The light undoes a step that it has not made itself. It has nothing to go by but a row in the Cloth."
+  ),
+  made(
+    "05:23", "A whole visit",
+    "Whoever has been here can look at his visit as one cloth, with a pattern for every place, go back along it, and take it with him."
+  ),
+  made(
+    "05:37", "Words have an end",
+    "Numbers have none, and until now the judge had to say that he spoke only of numbers. Now it is a theorem that this does no harm."
+  ),
+  made(
+    "06:18", "Inside a moment",
+    "Four million picks, laid open: who called whom, who painted which dot, and in what order. It can be watched as slowly as one likes."
+  ),
+  wrong(
+    "06:53", "The kernel was right",
+    "A crosspoint had been drawn once more, for a proof, with a vane on the wrong side. No test could notice, for the tests had a picture of their own. The kernel refused the proof, and was suspected first."
+  ),
+  made(
+    "07:14", "The hand loom",
+    "Whoever sets gates on it sees them woven into mirrors and vanes. The kernel goes through them with the light, cell by cell, and what has been woven is a theorem."
+  ),
+  wrong(
+    "07:33", "A signpost to the first line",
+    "Links to a theorem had led to the right page, but only to its beginning. A text that nobody has looked at yet has no height, and so there was no way down."
+  ),
+  wrong(
+    "07:43", "Time that nobody had asked for",
+    "On the hand loom the light did not set out before the pointer moved. A quick test had let time go by whether anybody wanted it or not, and so it had seen nothing."
+  ),
+  made(
+    "08:06", "A second kernel",
+    "Written in another language, from the rules alone. It reads the finished proofs out of memory and accepts all that the first one has accepted. Then sixty thousand of them are damaged, and the two agree about every one."
+  ),
+  made(
+    "08:31", "What rests on what",
+    "The library as one picture: a row for every page, a dot for everything that is defined or proved. Whoever points at one sees all that it rests on, down to the beginning, and all that rests on it."
+  ),
+  made(
+    "10:04", "For all numbers at once",
+    "The gates of the Loom are given letters instead of numbers, and what comes out are formulas. Eighty-four of the ninety-four instructions are right, whatever their operands are. That had been tried until now with some thousands of numbers."
+  ),
+])
+
+fn grown(at_: Float) -> Float { -- how many functions there were, about
+  var x0 = 0.0; var y0 = 0.0
+  for (x, y) in sizes {
+    if x >= at_ && x > x0 { return y0 + (y - y0) * (at_ - x0) / (x - x0) }; x0 = x; y0 = y
+  }
+  y0
+}
+fn clock(m: Float) -> String {
+  let t = mod(trunc(m) + 720, 1440)
+  Str.concat(
+    [Str.pad_left(Str.of_int(t / 60), 2, '0'), ":", Str.pad_left(Str.of_int(t % 60), 2, '0')]
+  )
+}
+
+type Walk = { mut at: Int }
+fn exhibit(_: String) -> Exhibit.Exhibit {
+  let s = Walk { at: 0 }
+  Exhibit.Exhibit {
+    height: fn(w) if w < 520.0 then 404.0 else 318.0,
+    view: fn(u, x, y, w, h) view(u, s, x, y, w, h)
+  }
+}
+fn view(u: Ui, s: Walk, x: Float, y: Float, w: Float, h: Float) {
+  let ch = px(u, 150.0); let top = y + px(u, 8.0); let foot = top + ch; let n = len(marks)
+  fn sx(m: Float) -> Float = x + px(u, 8.0) + (m - first_minute) / 1440.0 * (w - px(u, 16.0))
+  fn sy(k: Float) -> Float = foot - k / 4200.0 * ch
+  -- the night, and the hours
+  let a = sx(minutes("17:00")); Ui.fill(u, x, top, w, ch, u.t.panel)
+  Ui.fill(u, a, top, sx(minutes("08:00")) - a, ch, u.t.deep)
+  for i in 1..9 {
+    let m = 180.0 * float(i); let hx = sx(m)
+    if hx < x + w { Ui.vline(u, hx, top, ch, u.t.line) }
+    Font.center(
+      u.s, Font.text, 12.0 * u.k, hx, foot + px(u, 16.0), Str.of_int((12 + 3 * i) % 24),
+      u.t.faint
+    )
+  }
+  -- how it grew
+  let line = Vec.new(); let last = List.last(sizes)
+  for (m, k) in sizes { Vec.push(line, sx(m)); Vec.push(line, sy(k)) }
+  let area = Vec.new()
+  for i in 0..Vec.size(line) { Vec.push(area, Vec.get(line, i)) }
+  Vec.push(area, sx(fst(last))); Vec.push(area, foot); Vec.push(area, sx(first_minute))
+  Vec.push(area, foot)
+  Gfx.poly(u.s, Vec.to_array(area), Gfx.mix(u.t.panel, u.t.indigo, 50), 256)
+  Gfx.polyline(u.s, Vec.to_array(line), px(u, 1.8), u.t.indigo, 256)
+  Ui.hline(u, x, foot, w, u.t.faint)
+  fn spot(k: Mark) -> (Float, Float) = (sx(k.at), if k.bad then foot else sy(grown(k.at)))
+  -- the pointer takes the mark that lies nearest
+  if Ui.over(u, x, top - px(u, 6.0), w, ch + px(u, 14.0)) {
+    u.cursor = 1; var best = 1.0e9
+    for i in 0..n {
+      let (mx, my) = spot(marks[i]); let d = Math.hypot(mx - u.mx, (my - u.my) * 0.6)
+      if d < best { best = d; s.at = i }
+    }
+  }
+  for i in 0..n {
+    let k = marks[i]; let (mx, my) = spot(k); let on = i == s.at
+    let c = if k.bad then u.t.madder else u.t.weld
+    if on { Ui.vline(u, mx, top, ch, c); Gfx.disc(u.s, mx, my, px(u, 7.5), c, 90) }
+    Gfx.disc(u.s, mx, my, px(u, if on then 5.0 else 3.6), c, 256)
+    Gfx.ring(u.s, mx, my, px(u, if on then 5.0 else 3.6), px(u, 1.0), u.t.paper, 256)
+  }
+  -- what it was
+  let k = marks[s.at]; let by = foot + px(u, 30.0); var bx = x
+  if Ui.button(u, bx, by, "Before", false) { s.at = max(0, s.at - 1) }
+  bx = bx + Ui.button_width(u, "Before") + px(u, 6.0)
+  if Ui.button(u, bx, by, "After", s.at < n - 1) {
+    s.at = min(n - 1, s.at + 1)
+    Out.tell(Str.concat(
+      [clock((marks[s.at]).at), ". ", (marks[s.at]).title, ". ", (marks[s.at]).words]
+    ))
+  }
+  Font.right(
+    u.s, Font.text, 13.0 * u.k, x + w, by + px(u, 19.0),
+    Str.concat(["about ", Str.of_int(round(grown(k.at) / 10.0) * 10), " functions"]), u.t.faint
+  )
+  let ty = by + px(u, 52.0)
+  let tx = Ui.label(u, Font.text, 14.0, x, ty, clock(k.at), u.t.faint) + px(u, 10.0)
+  Ui.label(u, Font.text, 18.0, tx, ty, k.title, if k.bad then u.t.madder else u.t.ink)
+  Desk.prose(u, Font.text, 15.0, x, ty + px(u, 9.0), w, k.words, u.t.soft); ()
+}
+let started = { Exhibit.register("day", exhibit); true }
+
+test "the marks of the day are in order" {
+  for i in 1..len(marks) { assert((marks[i]).at >= (marks[i - 1]).at, (marks[i]).title) }
+  assert(
+    clock(minutes("00:26")) == "00:26"
+      && clock(minutes("12:46")) == "12:46" && clock(minutes("12:30")) == "12:30",
+    "the clock is wrong"
+  )
+  assert(minutes("12:30") > minutes("23:59"), "half past twelve is the next day")
+}

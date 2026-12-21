@@ -1,0 +1,7 @@
+# Worlds
+
+Everything here runs on the machine that the book describes. Every one of these places can be [opened and changed](src:Web) while it runs, and whatever happens in them is remembered: move the pointer to the lower edge of the window, and take it back.
+
+!doors
+
+The easiest way to a world of your own is [here](src:Mine). ([Watch](lens:visit-mine) how one is made.) And a page of your own can be written [here](own:yours).

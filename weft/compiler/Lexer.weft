@@ -1,0 +1,155 @@
+-- Text to tokens.
+import Ast (..)
+
+let keywords = [
+  "import", "type", "let", "var", "fn", "if", "then", "else", "match", "while", "for", "in",
+  "loop",
+  "return", "break", "continue", "true", "false", "test", "mut"]
+let kwset = { let d = Dict.new(); for k in keywords { Dict.put(d, k, k) }; d }
+
+let ops3 = [">>>", "..="]
+let ops2 = [
+  "|>", "||", "&&", "==", "!=", "<=", ">=", "<<", ">>", "->", "=>", "++", "+=", "-=", "*=",
+  "/=", "..", "#["
+]
+let ops1 = [
+  "+", "-", "*", "/", "%", "<", ">", "=", "!", "&", "|", "^", "~", "(", ")", "[", "]", "{", "}",
+  ",", ".", ":", ";", "@", "_"
+]
+let op1tab = { let a = Arr.make(128, ""); for o in ops1 { a[o[0]] = o }; a }
+
+fn is_digit(c: Int) -> Bool = c >= '0' && c <= '9'
+fn is_lower(c: Int) -> Bool = (c >= 'a' && c <= 'z') || c == '_'
+fn is_upper(c: Int) -> Bool = c >= 'A' && c <= 'Z'
+fn is_ident(c: Int) -> Bool = is_lower(c) || is_upper(c) || is_digit(c) || c == '\''
+
+fn digit_val(c: Int) -> Int =
+  if c <= '9' then c - '0' else if c >= 'a' then c - 'a' + 10 else c - 'A' + 10
+
+-- tokens of src[from..to); positions are byte offsets in src
+fn lex(file: String, src: String, from: Int, to: Int) -> Array<Token> {
+  let out = Vec.new()
+  var i = from; var nl = true; var sp = true
+  fn at(k) = if k < to then src[k] else 0
+  fn err(m, p) = error_at(file, src, p, m)
+  fn push(t, p) {
+    Vec.push(out, Token { t: t, pos: p, nl: nl, sp: sp }); nl = false; sp = false
+  }
+  fn esc() -> Int {
+    let c = at(i); i += 1
+    match c {
+      'n' => 10, 't' => 9, 'r' => 13, '0' => 0, 'e' => 27, '\\' => 92, '"' => 34, '\'' => 39
+      '$' => 36
+      _ => err("unknown escape", i - 1)
+    }
+  }
+  while i < to {
+    let c = src[i]
+    if c == '\n' { nl = true; sp = true; i += 1; continue }
+    if c == ' ' || c == '\t' || c == '\r' { sp = true; i += 1; continue }
+    if c == '-' && at(i + 1) == '-' { while i < to && src[i] != '\n' { i += 1 }; continue }
+    let p = i
+    if is_digit(c) {
+      if c == '0' && (at(i + 1) == 'x' || at(i + 1) == 'b') {
+        let base = if at(i + 1) == 'x' then 16 else 2
+        i += 2; var v = 0; let st = i
+        while i < to && is_ident(src[i]) {
+          if src[i] != '_' {
+            let dv = digit_val(src[i])
+            if dv < 0 || dv >= base { err("bad digit in a number", i) }
+            v = v * base + dv
+          }
+          i += 1
+        }
+        if i == st { err("a number needs digits after its prefix", p) }
+        push(TkInt(v), p); continue
+      }
+      while i < to && (is_digit(src[i]) || src[i] == '_') { i += 1 }
+      var fl = false
+      if at(i) == '.' && is_digit(at(i + 1)) {
+        fl = true; i += 1; while i < to && (is_digit(src[i]) || src[i] == '_') { i += 1 }
+      }
+      if (at(i) == 'e' || at(i) == 'E') && (
+        is_digit(at(i + 1)) || ((at(i + 1) == '-' || at(i + 1) == '+') && is_digit(at(i + 2)))
+      ) {
+        fl = true; i += 2; while i < to && is_digit(src[i]) { i += 1 }
+      }
+      if fl { push(TkFloat(Str.sub(src, p, i - p)), p) }
+      else {
+        var v = 0
+        for k in p..i { if src[k] != '_' { v = v * 10 + (src[k] - '0') } }
+        push(TkInt(v), p)
+      }
+      continue
+    }
+    if is_lower(c) && !(c == '_' && !is_ident(at(i + 1))) {
+      while i < to && is_ident(src[i]) { i += 1 }
+      let w = Str.sub(src, p, i - p)
+      push(match Dict.get(kwset, w) { Some(k) => TkOp(k), None => TkId(w) }, p); continue
+    }
+    if is_upper(c) {
+      while i < to && is_ident(src[i]) { i += 1 }
+      push(TkUp(Str.sub(src, p, i - p)), p); continue
+    }
+    if c == '\'' {
+      i += 1; var v = 0
+      if at(i) == '\\' { i += 1; v = esc() }
+      else { let (cp, k) = Str.decode(src, i); v = cp; i += k }
+      if at(i) != '\'' { err("unterminated character literal", p) }
+      i += 1; push(TkInt(v), p); continue
+    }
+    if c == '"' {
+      if at(i + 1) == '"' && at(i + 2) == '"' {
+        var e = i + 3
+        while e < to && !(at(e) == '"' && at(e + 1) == '"' && at(e + 2) == '"') { e += 1 }
+        if e >= to { err("unterminated raw string", p) }
+        var st = i + 3
+        if at(st) == '\n' { st += 1 }
+        push(TkStr([PText(Str.sub(src, st, max(0, e - st)))]), p); i = e + 3; continue
+      }
+      i += 1
+      var parts = []; let cur = Buf.new()
+      loop {
+        if i >= to { err("unterminated string", p) }
+        let d = src[i]
+        if d == '"' { i += 1; break }
+        if d == '\\' { i += 1; Buf.byte(cur, esc()); continue }
+        if d == '$' && at(i + 1) == '{' {
+          let st = i + 2; var depth = 1
+          i += 2
+          while depth > 0 {
+            if i >= to { err("unterminated interpolation", p) }
+            let q = src[i]
+            if q == '{' { depth += 1 } else if q == '}' { depth -= 1 }
+            else if q == '\'' && !is_ident(at(i - 1)) {
+              if at(i + 1) == '\\' { i += 3 }
+              else { i += 1; while i < to && src[i] != '\'' { i += 1 } }
+            }
+            else if q == '"' {
+              i += 1; while i < to && src[i] != '"' { if src[i] == '\\' { i += 1 }; i += 1 }
+            }
+            i += 1
+          }
+          if Buf.size(cur) > 0 { parts = [PText(Buf.to_str(cur)), ..parts]; Buf.clear(cur) }
+          parts = [PCode(st, i - 1), ..parts]; continue
+        }
+        Buf.byte(cur, d); i += 1
+      }
+      if Buf.size(cur) > 0 || List.is_empty(parts) { parts = [PText(Buf.to_str(cur)), ..parts] }
+      push(TkStr(List.rev(parts)), p); continue
+    }
+    var hit = ""
+    let c2 = at(i + 1)
+    if c2 != 0 {
+      if at(i + 2) != 0 {
+        for o in ops3 { if o[0] == c && o[1] == c2 && o[2] == at(i + 2) { hit = o } }
+      }
+      if hit == "" { for o in ops2 { if o[0] == c && o[1] == c2 { hit = o } } }
+    }
+    if hit == "" && c < 128 { hit = op1tab[c] }
+    if hit == "" { err("unexpected character", i) }
+    i += len(hit); push(TkOp(hit), p)
+  }
+  nl = true; push(TkEof, to)
+  Vec.to_array(out)
+}

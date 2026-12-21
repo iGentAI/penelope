@@ -1,0 +1,48 @@
+-- Prelude: names visible everywhere without an import.
+
+type List<a> = Nil | Cons(a, List<a>)
+type Option<a> = None | Some(a)
+type Result<a, e> = Ok(a) | Err(e)
+
+-- Stop the current computation with a message; caught by `attempt`.
+fn fail(msg: String) -> a = @throw(msg)
+
+-- Run f; a failure anywhere inside becomes Err(message).
+fn attempt(f: fn() -> a) -> Result<a, String> = @try(Ok(f()), Err)
+
+fn assert(ok: Bool, msg: String) { if !ok { fail(msg) } }
+
+fn min(a, b) = if a < b then a else b
+fn max(a, b) = if a > b then a else b
+fn abs(x) = if x < 0 then -x else x
+fn clamp(x, lo, hi) = if x < lo then lo else if x > hi then hi else x
+fn fmin(a: Float, b: Float) -> Float = if a < b then a else b
+fn fmax(a: Float, b: Float) -> Float = if a > b then a else b
+fn fabs(x: Float) -> Float = @fabs(x)
+fn fclamp(x: Float, lo: Float, hi: Float) -> Float =
+  if x < lo then lo else if x > hi then hi else x
+fn float(x: Int) -> Float = @itof(x)
+fn trunc(x: Float) -> Int = @ftoi(x)
+fn floor(x: Float) -> Int = @ftoi(@floor(x))
+fn round(x: Float) -> Int = @ftoi(@floor(x + 0.5))
+fn sqrt(x: Float) -> Float = @sqrt(x)
+
+-- mathematical modulus: the result has the sign of m
+fn mod(a: Int, m: Int) -> Int { let r = a % m; if r != 0 && (r ^ m) < 0 then r + m else r }
+-- floor division
+fn fdiv(a: Int, m: Int) -> Int { let q = a / m; if a % m != 0 && (a ^ m) < 0 then q - 1 else q }
+
+fn fst(p: (a, b)) -> a { let (x, _) = p; x }
+fn snd(p: (a, b)) -> b { let (_, y) = p; y }
+fn id(x) = x
+fn ignore(x) { () }
+
+-- text for the reader of a live cell
+var printed: List<String> = []
+fn print(s: String) { printed = [s, ..printed] }
+
+fn is_some(o: Option<a>) -> Bool = match o { Some(_) => true, None => false }
+fn or_else(o: Option<a>, d: a) -> a = match o { Some(x) => x, None => d }
+fn unwrap(o: Option<a>, msg: String) -> a = match o { Some(x) => x, None => fail(msg) }
+fn opt_map(o: Option<a>, f: fn(a) -> b) -> Option<b> =
+  match o { Some(x) => Some(f(x)), None => None }

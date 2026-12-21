@@ -1,0 +1,652 @@
+-- The sky above Ithaca, on any night, or day, of some seven thousand years.
+import Ui (Ui, px)
+import Heaven (V, v3, deg)
+import Math (sin, cos)
+
+type Eye = {
+  mut jd: Float, mut az: Float, mut alt: Float, mut fov: Float, mut rate: Int, mut back: Bool,
+  mut lat: Float, mut lon: Float, mut place: Int, mut lines: Bool, mut names: Bool,
+  mut slip: Float, mut words: String, mut on: String, sc: Ui.Scroll, mut gx: Float,
+  mut gy: Float, mut follow: Bool, mut fresh: Bool
+}
+let eye = Eye {
+  jd: 0.0, az: 160.0 * deg, alt: 30.0 * deg, fov: 90.0, rate: 0, back: false, lat: 38.37 * deg,
+  lon: 20.72 * deg, place: 0, lines: true, names: true, slip: 0.0, words: "", on: "",
+  sc: Ui.new_scroll(), gx: 0.0, gy: 0.0, follow: false, fresh: true
+}
+let places = [
+  ("Ithaca", 38.37, 20.72), ("Troy", 39.96, 26.24), ("Luxor", 25.69, 32.64),
+  ("North Cape", 71.17, 25.78), ("The equator", 0.0, 20.0), ("Cape Town", -33.92, 18.42)
+]
+type Moment = {
+  name: String, y: Int, m: Int, d: Int, h: Float, az: Float, alt: Float, fov: Float, rate: Int,
+  place: Int, words: String, follow: Bool
+}
+-- h: hours by the sun
+fn moment(name, y, m, d, h, az, alt, fov, rate, place, follow, words) = Moment {
+  name: name, y: y, m: m, d: d, h: h, az: az, alt: alt, fov: fov, rate: rate, place: place,
+  words: words, follow: follow
+}
+let moments = [
+  moment(
+    "The sun has perished", -1177, 4, 16, 11.4, 158.0, 30.0, 104.0, 2, 0, true,
+    "“The sun has perished out of heaven, and an evil mist has rushed over us.” So speaks the seer Theoclymenus to the suitors at their table, on the day on which they die (Odyssey 20.356). By the sums done here the moon covered the whole sun over Ithaca on 16 April 1178 BC, from 11:37 to 11:40. Whether the poet knew of it nobody can say. Move the clock of the earth below, and see how little is needed for it to miss."
+  ),
+  moment(
+    "The raft", -1177, 3, 17, 20.6, 340.0, 34.0, 104.0, 0, 0, false,
+    "“And sleep did not fall upon his eyelids as he watched the Pleiades, and late-setting Boötes, and the Bear.” On his raft Odysseus keeps the Bear on his left hand and sails east (Odyssey 5.270). In that age the Bear walked close around the pole and never bathed in the Ocean, as the poem says."
+  ),
+  moment(
+    "An older pole", -2786, 3, 21, 20.0, 0.0, 30.0, 64.0, 4, 2, false,
+    "When the pyramids were new, all heaven turned about Thuban, in the Dragon. Let the nights run and watch what stands still. Then go on by centuries: the axis of the earth sways like that of a top, once round in 26,000 years, and hands the pole from star to star."
+  ),
+  moment(
+    "The great conjunction", 2020, 12, 21, 17.9, 225.0, 14.0, 34.0, 0, 0, false,
+    "Jupiter and Saturn so close that they looked like one star, on the shortest day of 2020. They had not stood so near to each other in a night sky since 1226."
+  ),
+  moment(
+    "The shadow over Luxor", 2027, 8, 2, 12.0, 190.0, 40.0, 112.0, 2, 2, true,
+    "More than six minutes of darkness, on 2 August 2027, with the sun almost straight above the temples."
+  ),
+  moment(
+    "The sun that does not set", 2027, 6, 21, 22.5, 345.0, 14.0, 90.0, 3, 3, false,
+    "Midsummer at the North Cape. The sun comes down towards the sea and thinks better of it."
+  )
+]
+fn go(e: Eye, m: Moment) {
+  let (_, la, lo) = List.nth(places, m.place); e.place = m.place; e.lat = la * deg
+  e.lon = lo * deg; e.jd = Heaven.day_number(m.y, m.m, float(m.d)) + m.h / 24.0 - lo / 360.0
+  e.az = m.az * deg; e.alt = m.alt * deg; e.fov = m.fov; e.rate = m.rate; e.back = false
+  e.words = m.words; e.on = m.name; e.follow = m.follow; e.slip = 0.0
+}
+
+-- ------------------------------------------------------------------ the catalogue
+let letters = {
+  let a = Arr.make(128, 0)
+  let s = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  for i in 0..64 { a[s[i]] = i }
+  a
+}
+type Cat = {
+  n: Int, x: Array<Float>, y: Array<Float>, z: Array<Float>, mag: Array<Float>, col: Array<Int>,
+  sx: Array<Float>, sy: Array<Float>, names: List<(Int, String)>,
+  figs: List<(String, V, Int, List<List<Int>>)>
+}
+fn star_colour(bv: Float) -> Int = if bv < 0.0 then Gfx.mix(0xFFFFFF, 0x9DB8FF, 200)
+  else if bv < 0.6 then Gfx.mix(0xE4ECFF, 0xFFFFFF, trunc(bv * 420.0))
+  else if bv < 1.2 then Gfx.mix(0xFFFFFF, 0xFFD49A, trunc((bv - 0.6) * 420.0))
+  else Gfx.mix(0xFFD49A, 0xFF9E6A, min(256, trunc((bv - 1.2) * 400.0)))
+fn towards(ra: Float, de: Float) -> V = v3(cos(de) * cos(ra), cos(de) * sin(ra), sin(de))
+var cat_: Option<Cat> = None
+fn cat() -> Cat = match cat_ { Some(c) => c, None => {
+  let s = Stars.catalogue; let n = len(s) / 8
+  fn num(i, k) -> Int { var v = 0; for j in i..i + k { v = v * 64 + letters[s[j]] }; v }
+  let c = Cat {
+    n: n, x: Arr.raw(n, 0.0), y: Arr.raw(n, 0.0), z: Arr.raw(n, 0.0), mag: Arr.raw(n, 0.0),
+    col: Arr.raw(n, 0), sx: Arr.raw(n, 0.0), sy: Arr.raw(n, 0.0)
+    names: List.map(Str.split(Stars.names, ';'), fn(t) {
+      let i = Str.index(t, ':', 0)
+      (or_else(Str.to_int(Str.sub(t, 0, i)), 0), Str.from(t, i + 1))
+    })
+    figs: List.map(Str.split(Stars.figures, ';'), fn(t) match Str.split(t, '|') {
+      [nm, at_, rank, ls] => (
+        nm,
+        match List.map(Str.words(at_), Str.to_float) {
+          [a, b] => towards(a * deg, b * deg), _ => v3(1.0, 0.0, 0.0)
+        },
+        or_else(Str.to_int(rank), 3),
+        List.map(Str.split(ls, ','), fn(l) List.map(Str.words(l), fn(w)
+          or_else(Str.to_int(w), 0)
+        ))
+      )
+      _ => fail("a figure")
+    })
+  }
+  for i in 0..n {
+    let v = towards(
+      float(num(i * 8, 3)) / 262144.0 * Math.tau,
+      (float(num(i * 8 + 3, 3)) / 262143.0 * 180.0 - 90.0) * deg
+    )
+    c.x[i] = v.x; c.y[i] = v.y; c.z[i] = v.z; c.mag[i] = float(num(i * 8 + 6, 1)) * 0.12 - 1.5
+    c.col[i] = star_colour(float(num(i * 8 + 7, 1)) * 0.04 - 0.4)
+  }
+  cat_ = Some(c); c
+} }
+
+-- ------------------------------------------------------------------ looking
+fn dot(a: V, b: V) -> Float = a.x * b.x + a.y * b.y + a.z * b.z
+fn cross(a: V, b: V) -> V =
+  v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+fn comb(a: Float, p: V, b: Float, q: V, c: Float, r: V) -> V =
+  v3(a * p.x + b * q.x + c * r.x, a * p.y + b * q.y + c * r.y, a * p.z + b * q.z + c * r.z)
+-- the window: right, up, forward as directions among the stars of date; r: how many pixels a
+-- small angle of one radian takes
+type Lens = { ri: V, up: V, fo: V, zen: V, nor: V, eas: V, cx: Float, cy: Float, r: Float }
+fn lens(s: Heaven.Sky, e: Eye, cx: Float, cy: Float, h: Float) -> Lens {
+  let zen = v3(cos(s.lat) * cos(s.lst), cos(s.lat) * sin(s.lst), sin(s.lat))
+  let nor = v3(-sin(s.lat) * cos(s.lst), -sin(s.lat) * sin(s.lst), cos(s.lat))
+  let eas = v3(-sin(s.lst), cos(s.lst), 0.0)
+  let fo = comb(cos(e.alt) * cos(e.az), nor, cos(e.alt) * sin(e.az), eas, sin(e.alt), zen)
+  let up = comb(-sin(e.alt) * cos(e.az), nor, -sin(e.alt) * sin(e.az), eas, cos(e.alt), zen)
+  let ri = comb(-sin(e.az), nor, cos(e.az), eas, 0.0, zen)
+  Lens {
+    ri: ri, up: up, fo: fo, zen: zen, nor: nor, eas: eas, cx: cx, cy: cy,
+    r: h * 0.5 / (2.0 * Math.tan(e.fov * deg * 0.25))
+  }
+}
+fn project(l: Lens, v: V) -> (Float, Float, Bool) {
+  let c = dot(v, l.fo); let k = 2.0 / fmax(0.02, 1.0 + c) * l.r
+  (l.cx + dot(v, l.ri) * k, l.cy - dot(v, l.up) * k, c > -0.7)
+}
+fn at_height(l: Lens, alt: Float, az: Float) -> V =
+  comb(cos(alt) * cos(az), l.nor, cos(alt) * sin(az), l.eas, sin(alt), l.zen)
+
+-- the colours of the sky for a height of the sun (degrees): above, and near the horizon
+let tones = [
+  (-18.0, 0x05070F, 0x0C1120), (-12.0, 0x080D1E, 0x1B2744), (-7.0, 0x14234A, 0x6E5560),
+  (-2.0, 0x2C4B80, 0xD98F5C), (3.0, 0x44709F, 0xF1C48E), (12.0, 0x4A80BD, 0xC4D7E6),
+  (90.0, 0x3A73BC, 0xAFCBE4)
+]
+fn tone(h: Float) -> (Int, Int) {
+  var a = List.head(tones)
+  for t in tones {
+    let (x, z, y) = t; let (x0, z0, y0) = a
+    if h <= x {
+      let k = if x > x0 then trunc(256.0 * fclamp((h - x0) / (x - x0), 0.0, 1.0)) else 256
+      return (Gfx.mix(z0, z, k), Gfx.mix(y0, y, k))
+    }
+    a = t
+  }
+  let (_, z, y) = a; (z, y)
+}
+-- a soft light around a point
+fn glow(
+  u: Ui, x: Float, y: Float, rad: Float, c: Int, most: Float, x0: Float, y0: Float, x1: Float,
+  y1: Float
+) {
+  let ax = max(trunc(x0), floor(x - rad)); let bx = min(trunc(x1), floor(x + rad))
+  let ay = max(trunc(y0), floor(y - rad)); let by = min(trunc(y1), floor(y + rad))
+  let v = Gfx.word(c); let k = 1.0 / (rad * rad)
+  for j in ay..by {
+    let dy = float(j) - y; var p = u.s.base + 4 * (j * u.s.stride + ax)
+    for i in ax..bx {
+      let dx = float(i) - x; let q = 1.0 - (dx * dx + dy * dy) * k
+      if q > 0.0 { Gfx.blend_run(p, 1, v, trunc(most * q * q * q)) }
+      p += 4
+    }
+  }
+}
+-- 0 open sea, 1 mountains
+fn land_at(az: Float) -> Float =
+  Math.smooth((fabs(Math.fmod(az / deg + 60.0, 360.0) - 180.0) - 62.0) / 26.0)
+fn hills(az: Float) -> Float {
+  let f = fn(w, p) sin(az * w + p); let land = land_at(az)
+  (0.35 + land * (
+    2.4 + 1.3 * f(3.0, 1.0) + 0.8 * f(7.0, 2.1) + 0.45 * f(17.0, 0.3) + 0.2 * f(41.0, 1.9)
+  )) * deg
+}
+
+fn draw(u: Ui, e: Eye, s: Heaven.Sky, x: Float, y: Float, w: Float, h: Float) -> Lens {
+  let l = lens(s, e, x + w * 0.5, y + h * 0.5, h); let k = u.k; let c = cat()
+  let (hs, _) = Heaven.alt_az(s, s.sun); let cov = Heaven.covered(s)
+  let dark = if cov > 0.0 then Math.smooth((cov - 0.93) / 0.075) else 0.0
+  let (z0, h0) = tone(hs / deg)
+  let day = fclamp((hs / deg + 10.0) / 14.0, 0.0, 1.0) * (1.0 - 0.85 * dark)
+  let dim = 1.0 - 0.45 * Math.smooth((cov - 0.3) / 0.65)
+  let zen = Gfx.mix(
+    Gfx.mix(0, z0, trunc(256.0 * (if cov > 0.0 then dim else 1.0))), 0x101A33,
+    trunc(dark * 235.0)
+  )
+  let hor = Gfx.mix(
+    Gfx.mix(0, h0, trunc(256.0 * (if cov > 0.0 then fmin(1.0, dim + 0.1) else 1.0))), 0xA8704E,
+    trunc(dark * 200.0)
+  )
+  -- the air
+  for j in 0..trunc(h) {
+    let th = 2.0 * Math.atan((l.cy - y - float(j)) / (2.0 * l.r))
+    let a = fclamp((e.alt + th) / (55.0 * deg), 0.0, 1.0)
+    Gfx.rect(
+      u.s, trunc(x), trunc(y) + j, trunc(w), 1, Gfx.mix(hor, zen, trunc(256.0 * sqrt(a)))
+    )
+  }
+  let night = 1.0 - day
+  let lim = -1.2 + 7.4 * Math.smooth((night - 0.25) / 0.7) + (
+    if e.fov < 60.0 then (60.0 - e.fov) * 0.02 else 0.0
+  )
+  let (sx, sy, sv) = project(l, Heaven.unit(s.sun)); let sr = fmax(s.sun_r * l.r, 4.5 * k)
+  if sv && hs > -8.0 * deg {
+    let q = if hs < 10.0 * deg then 0xFFB36B else 0xFFF6DC
+    glow(
+      u, sx, sy, fmin(h * 0.55, fmax(h * 0.3, sr * 7.0)), q,
+      (if hs < 6.0 * deg then 190.0 else 150.0)
+        * (1.0 - 0.97 * dark) * fclamp(hs / deg / 8.0 + 1.0, 0.0, 1.0),
+      x, y, x + w, y + h
+    )
+  }
+  -- the stars: one matrix from the catalogue to the window
+  let (p0, p1, p2) = Heaven.precession(s.t)
+  fn row(v: V) -> V = comb(v.x, p0, v.y, p1, v.z, p2)
+  let mr = row(l.ri); let mu = row(l.up); let mf = row(l.fo)
+  fn cast(v: V) -> (Float, Float, Bool) {
+    let f = dot(v, mf); let q = 2.0 / fmax(0.02, 1.0 + f) * l.r
+    (l.cx + dot(v, mr) * q, l.cy - dot(v, mu) * q, f > -0.7)
+  }
+  let x1 = x + w; let y1 = y + h
+  let seen = max(0, min(c.n, if lim > 5.9 then c.n else {
+    var n = 0; while n < c.n && c.mag[n] < lim { n += 64 }; n
+  }))
+  for i in 0..c.n {
+    let a = c.x[i]; let b = c.y[i]; let d = c.z[i]; let f = a * mf.x + b * mf.y + d * mf.z
+    if f > -0.6 {
+      let q = 2.0 / (1.0 + f) * l.r; c.sx[i] = l.cx + (a * mr.x + b * mr.y + d * mr.z) * q
+      c.sy[i] = l.cy - (a * mu.x + b * mu.y + d * mu.z) * q
+    }
+    else { c.sx[i] = -9999.0; c.sy[i] = -9999.0 }
+  }
+  if e.lines && night > 0.5 {
+    let al = trunc((night - 0.5) * 130.0)
+    for (_, _, _, ls) in c.figs {
+      for ps in ls {
+        var last = -1
+        for i in ps {
+          if last >= 0 {
+            let ax = c.sx[last]; let ay = c.sy[last]; let bx = c.sx[i]; let by = c.sy[i]
+            if (ax > x || bx > x)
+              && (ax < x1 || bx < x1) && (ay > y || by > y) && (ay < y1 || by < y1)
+              && ax > -9000.0 && bx > -9000.0 && fabs(ax - bx) + fabs(ay - by) < h * 1.5 {
+                Gfx.line(u.s, ax, ay, bx, by, k, 0x86A9E6, al)
+              }
+          }
+          last = i
+        }
+      }
+    }
+  }
+  for i in 0..seen {
+    let ax = c.sx[i]; let ay = c.sy[i]; let m = c.mag[i]
+    if m < lim && ax > x && ax < x1 && ay > y && ay < y1 {
+      let b = lim - m
+      if m < 2.6 || (e.fov < 30.0 && m < 4.5) {
+        let r = k * fmin(4.2, 0.7 + b * 0.36)
+        if m < 1.2 { Gfx.disc(u.s, ax, ay, r * 2.6, c.col[i], trunc(26.0 * fmin(1.0, b))) }
+        Gfx.disc(u.s, ax, ay, r, c.col[i], trunc(256.0 * fmin(1.0, b * 0.8)))
+      }
+      else {
+        let z = fmin(1.0, b * 0.36); let n = if k > 1.4 then 3 else 2
+        Gfx.rect_a(
+          u.s, round(ax) - 1, round(ay) - 1, n, n, c.col[i], trunc(40.0 + 200.0 * z * z)
+        )
+      }
+    }
+  }
+  if e.names && night > 0.5 {
+    let al = trunc((night - 0.5) * 380.0)
+    for (i, n) in c.names {
+      let m = c.mag[i]; let ax = c.sx[i]; let ay = c.sy[i]
+      if m < (if e.fov > 70.0 then 1.7 else if e.fov > 35.0 then 2.8 else 4.6)
+        && ax > x && ax < x1 && ay > y && ay < y1 {
+          Font.draw_a(u.s, Font.text, 12.5 * k, ax + 7.0 * k, ay + 4.0 * k, n, 0xC9C2B4, al); ()
+        }
+    }
+    if e.lines {
+      for (n, v, rank, _) in c.figs {
+        if rank == 1 || e.fov < 80.0 {
+          let (ax, ay, ok) = cast(v)
+          if ok && ax > x && ax < x1 && ay > y && ay < y1 {
+            let tw = Font.width(Font.italic, 14.0 * k, n)
+            Font.draw_a(u.s, Font.italic, 14.0 * k, ax - tw * 0.5, ay, n, 0x86A9E6, al * 3 / 4)
+            ()
+          }
+        }
+      }
+    }
+  }
+  -- those that wander
+  List.eachi(
+    [
+      ("Mercury", 0xD8CFC0, 2.4), ("Venus", 0xFFFDF0, 4.4), ("Mars", 0xFF9A6B, 3.0),
+      ("Jupiter", 0xFFF0D2, 3.8), ("Saturn", 0xF2DDA8, 3.0)
+    ],
+    fn(i, p) {
+      let (n, col, r) = p; let (ax, ay, ok) = project(l, Heaven.unit(s.wander[i]))
+      let bright = if i == 1 || i == 3 then night > 0.12 else night > 0.35
+      if ok && bright && ax > x && ax < x1 && ay > y && ay < y1 {
+        Gfx.disc(u.s, ax, ay, r * k * 2.2, col, 40); Gfx.disc(u.s, ax, ay, r * k, col, 256)
+        if e.names {
+          Font.draw(u.s, Font.bold, 12.5 * k, ax + 9.0 * k, ay + 4.0 * k, n, col); ()
+        }
+      }
+    }
+  )
+  sun_moon(u, e, s, l, day, dark, 1.0)
+  -- the ground, piece by piece round the horizon
+  let ground = Gfx.mix(0x04060A, 0x56624A, trunc(day * 230.0))
+  let sea = Gfx.mix(0x060A14, 0x3E6486, trunc(day * 230.0))
+  let span = e.fov * w / h * 0.75 + 30.0; let step = 2.0
+  -- only the edge has to be smooth
+  for i in 0..trunc(fmin(360.0, span * 2.0) / step) {
+    let a0 = e.az / deg - fmin(180.0, span) + step * float(i)
+    let q = fn(a: Float, b: Float) project(l, at_height(l, b, a * deg))
+    let a1 = a0 + step * 1.06; let (ax, ay, o1) = q(a0, hills(a0 * deg))
+    let (bx, by, o2) = q(a1, hills(a1 * deg)); let (cx, cy, o3) = q(a1, -34.0 * deg)
+    let (dx, dy, o4) = q(a0, -34.0 * deg)
+    if o1 && o2 && o3 && o4 && (ay < y1 || by < y1) && bx > ax {
+      let col =
+        if e.place == 0 then Gfx.mix(sea, ground, trunc(256.0 * land_at((a0 + 1.0) * deg)))
+        else ground
+      let low = fmin(y1, fmax(ay, by) + 1.0)
+      Gfx.poly(u.s, #[ax, ay, bx, by, bx, low + 1.0, ax, low + 1.0], col, 256)
+      let r0 = max(trunc(x), floor(ax))
+      Gfx.rect(
+        u.s, r0, floor(low), min(trunc(x1), floor(bx) + 1) - r0, trunc(y1) - floor(low) + 1, col
+      )
+      ignore((cx, cy, dx, dy))
+    }
+  }
+  l
+}
+fn winds(u: Ui, l: Lens, x: Float, y: Float, w: Float, h: Float) { -- the names of the winds
+  for (n, a) in [
+    ("Boreas · north", 0.0), ("Euros · east", 90.0), ("Notos · south", 180.0),
+    ("Zephyros · west", 270.0)
+  ] {
+    let (ax, ay, ok) = project(l, at_height(l, -3.2 * deg, a * deg))
+    if ok && ax > x && ax < x + w && ay < y + h + 20.0 {
+      Font.center(u.s, Font.italic, 15.0 * u.k, ax, fmin(ay, y + h - 8.0 * u.k), n, 0xD8CDB6)
+    }
+  }
+}
+fn sun_moon(u: Ui, e: Eye, s: Heaven.Sky, l: Lens, day: Float, dark: Float, grow: Float) {
+  -- grow: how much larger than true
+  let k = u.k; let (sx, sy, sv) = project(l, Heaven.unit(s.sun))
+  let least = if grow > 1.0 then 0.0 else 4.5 * k; let sr = fmax(s.sun_r * l.r * grow, least)
+  let (mx, my, mv) = project(l, Heaven.unit(s.moon))
+  let mr = fmax(s.moon_r * l.r * grow, least * s.moon_r / s.sun_r)
+  let apart = Heaven.angle(s.sun, s.moon) / deg
+  let (hs, _) = Heaven.alt_az(s, s.sun)
+  let low = Gfx.mix(0xFF9A50, 0xFFFBEC, trunc(256.0 * fclamp(hs / deg / 14.0, 0.0, 1.0)))
+  if sv { if dark > 0.5 { corona(u, sx, sy, sr, dark) }; Gfx.disc(u.s, sx, sy, sr, low, 256) }
+  if mv {
+    let near = apart < 6.0; let c = Gfx.mix(0xF3EEDD, 0xD9E2EA, trunc(day * 200.0))
+    let phase = s.phase * Math.tau; let lit = (1.0 - cos(phase)) * 0.5
+    if near && !(sr <= 5.0 * k && apart > 0.6) {
+      let q = if dark > 0.5 then 0x0A0E1A else Gfx.mix(0x101626, 0x6F97C6, trunc(day * 200.0))
+      if apart < 0.75 {
+        Gfx.disc(u.s, mx, my, mr, if apart < 0.56 then Gfx.mix(q, 0x0A0E1A, 130) else q, 256)
+      }
+    }
+    else if !near || day < 0.4 {
+      -- lit side towards the sun
+      let dir = Math.atan2(sy - my, sx - mx); let ca = cos(dir); let sa = sin(dir)
+      let v = Vec.new(); let t = cos(phase)
+      Gfx.disc(u.s, mx, my, mr * 2.4, c, trunc(30.0 * lit * (1.0 - day * 0.7)))
+      Gfx.disc(
+        u.s, mx, my, mr, Gfx.mix(0x20263A, 0x6D95C4, trunc(day * 256.0)),
+        if day > 0.6 then 0 else 200
+      )
+      for i in 0..21 {
+        let a = -1.5708 + Math.pi * float(i) / 20.0; let px_ = mr * cos(a); let py = mr * sin(a)
+        Vec.push(v, mx + px_ * ca - py * sa); Vec.push(v, my + px_ * sa + py * ca)
+      }
+      for i in 0..21 {
+        let a = 1.5708 - Math.pi * float(i) / 20.0; let px_ = mr * cos(a) * t
+        let py = mr * sin(a); Vec.push(v, mx + px_ * ca - py * sa)
+        Vec.push(v, my + px_ * sa + py * ca)
+      }
+      Gfx.poly(u.s, Vec.to_array(v), c, trunc(256.0 - 90.0 * day))
+      if e.names && grow == 1.0 && day < 0.6 {
+        Font.draw(u.s, Font.bold, 12.5 * k, mx + mr + 6.0 * k, my + 4.0 * k, "Moon", c); ()
+      }
+    }
+  }
+}
+fn corona(u: Ui, x: Float, y: Float, r: Float, a: Float) {
+  let v = Vec.new(); let n = 180
+  for i in 0..n {
+    let t = Math.tau * float(i) / float(n)
+    let q = 1.0 + 0.95 * Math.pow(
+      fabs(cos(t + 0.3)), 3.0
+    ) + 0.24 * sin(t * 7.0 + 1.0) + 0.16 * sin(t * 13.0 + 4.0) + 0.1 * sin(t * 29.0)
+    Vec.push(v, x + r * (1.0 + q) * cos(t)); Vec.push(v, y + r * (1.0 + q) * sin(t))
+  }
+  let ps = Vec.to_array(v)
+  for k in 0..6 {
+    let f = 1.0 - float(k) * 0.13
+    let w =
+      Arr.init(len(ps), fn(i) if i & 1 == 0 then x + (ps[i] - x) * f else y + (ps[i] - y) * f)
+    Gfx.poly(u.s, w, 0xE8EEFA, trunc(a * (18.0 + float(k) * 9.0)))
+  }
+  Gfx.ring(u.s, x, y, r * 1.03, r * 0.05, 0xFF7A8A, trunc(a * 220.0))
+  Gfx.disc(u.s, x + r * 0.8, y - r * 0.68, r * 0.07, 0xFF6B7D, 256)
+}
+-- a round window through which sun and moon are seen large and in true proportion
+fn telescope(u: Ui, e: Eye, s: Heaven.Sky, x: Float, y: Float, r: Float) {
+  let cov = Heaven.covered(s); let sun_ = cov > -1.4; let at_ = if sun_ then s.sun else s.moon
+  let (ha, _) = Heaven.alt_az(s, at_)
+  if ha < -1.0 * deg { return () }
+  let (hs, _) = Heaven.alt_az(s, s.sun)
+  let dark = if cov > 0.0 then Math.smooth((cov - 0.93) / 0.075) else 0.0
+  let day = fclamp((hs / deg + 10.0) / 14.0, 0.0, 1.0); let (z, _) = tone(hs / deg)
+  let sky =
+    Gfx.mix(Gfx.mix(z, 0x05070F, trunc((1.0 - day) * 150.0)), 0x0A1020, trunc(dark * 256.0))
+  Gfx.disc(u.s, x, y, r + px(u, 4.0), 0x2B2218, 256)
+  Gfx.disc(u.s, x, y, r + px(u, 1.5), 0xA07A3E, 256); Gfx.disc(u.s, x, y, r, sky, 256)
+  let (al, az) = Heaven.alt_az(s, at_)
+  let q = Eye { ..e, az: az, alt: al, fov: 1.0, names: false }
+  let l0 = lens(s, q, x, y, 2.0 * r); let l = Lens { ..l0, r: r / (0.92 * deg) }
+  let sc = u.s; let a = sc.cx0; let b = sc.cy0; let c = sc.cx1; let d = sc.cy1
+  sc.cx0 = max(a, trunc(x - r * 0.98)); sc.cy0 = max(b, trunc(y - r * 0.98))
+  sc.cx1 = min(c, trunc(x + r * 0.98)); sc.cy1 = min(d, trunc(y + r * 0.98))
+  sun_moon(u, q, s, l, day * (1.0 - dark), dark, 1.0001); sc.cx0 = a; sc.cy0 = b; sc.cx1 = c
+  sc.cy1 = d
+  Font.center(
+    u.s, Font.italic, 13.5 * u.k, x, y + r + px(u, 20.0),
+    if sun_ then (
+      if cov >= 1.0 then "the sun is gone"
+      else if cov > 0.0 then Str.concat([Str.of_int(trunc(cov * 100.0)), " % covered"])
+      else "the sun"
+    )
+    else "the moon",
+    0xE9E2D3
+  )
+}
+
+-- ------------------------------------------------------------------ the place
+let months = #[
+  "January", "February", "March", "April", "May", "June", "July", "August", "September",
+  "October", "November", "December"
+]
+fn two(n: Int) -> String = Str.pad_left(Str.of_int(n), 2, '0')
+fn clock(d: Float) -> String {
+  let m = trunc(d * 1440.0 + 0.0001); Str.concat([two(m / 60), ":", two(m % 60)])
+}
+fn day_name(jd: Float) -> String {
+  let (y, m, d) = Heaven.date(jd)
+  Str.concat([
+    Str.of_int(trunc(d)), " ", months[m - 1], " ",
+    if y > 0 then Str.of_int(y) else Str.of_int(1 - y) ++ " BC"
+  ])
+}
+let rates = [0.0, 1.0, 60.0, 1200.0, 86164.0905, 864000.0]
+let rate_names = [
+  "still", "as it is", "a minute a second", "twenty minutes a second", "a night a second",
+  "ten days a second"
+]
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let e = eye
+  if e.fresh { e.fresh = false; go(e, List.head(moments)) }
+  let room = Desk.share(u, x0, y0, w0, h0, 252.0); let h = room.h; let x = room.x
+  let w = room.w
+  if e.rate > 0 {
+    u.anim = true
+    if u.kind == 22 {
+      e.jd = e.jd + (if e.back then -1.0 else 1.0) * List.nth(rates, e.rate) * u.dt / 86400.0
+    }
+  }
+  -- turning the head, bringing things nearer
+  if Ui.over(u, x, y0, w, h) {
+    u.cursor = 3
+    if u.pressed && !u.used {
+      u.used = true; u.active = 6161; e.gx = u.mx; e.gy = u.my; e.follow = false
+    }
+    if u.wheel != 0.0 && !u.used {
+      u.used = true; e.fov = fclamp(e.fov * Math.exp(u.wheel * 0.0011), 0.9, 125.0)
+    }
+  }
+  if u.down && u.active == 6161 {
+    let k = e.fov * deg / h
+    e.az = Heaven.wrap(e.az - (u.mx - e.gx) * k / fmax(0.25, cos(e.alt)))
+    e.alt = fclamp(e.alt + (u.my - e.gy) * k, -4.0 * deg, 89.0 * deg); e.gx = u.mx; e.gy = u.my
+  }
+  let s = Heaven.look(e.jd, e.lat, e.lon, e.slip)
+  if e.follow {
+    let (a, z) = Heaven.alt_az(s, s.sun)
+    if a > 0.0 {
+      e.az = z
+      e.alt = fclamp(
+        a - (e.fov * 0.5 - 14.0) * deg * (if e.fov > 60.0 then 0.72 else 0.0), 4.0 * deg,
+        88.0 * deg
+      )
+    }
+  }
+  Ui.clip(u, x, y0, w, h, fn() {
+    let l = draw(u, e, s, x, y0, w, h); winds(u, l, x, y0, w, h); let r = px(u, 74.0)
+    if w > px(u, 420.0) { telescope(u, e, s, x + w - r - px(u, 26.0), y0 + r + px(u, 22.0), r) }
+    hover(u, l, x, y0, w, h)
+  })
+  panel(u, e, s, room.ax, room.ay, room.aw, room.ah)
+}
+fn hover(u: Ui, l: Lens, x: Float, y: Float, w: Float, h: Float) { -- what is that star?
+  if !Ui.over(u, x, y, w, h) || u.down { return () }
+  let c = cat(); var best = 14.0 * u.k; var hit = -1; ignore(l)
+  for (i, _) in c.names {
+    let d = Math.hypot(c.sx[i] - u.mx, c.sy[i] - u.my); if d < best { best = d; hit = i }
+  }
+  if hit >= 0 {
+    match List.find(c.names, fn(n) fst(n) == hit) {
+      Some((_, n)) => Ui.tooltip(u, Str.concat([n, ", magnitude ", Str.fixed(c.mag[hit], 1)]))
+      None => ()
+    }
+  }
+}
+fn panel(u: Ui, e: Eye, s: Heaven.Sky, x: Float, y: Float, sw: Float, h: Float) {
+  Ui.fill(u, x, y, sw, h, u.t.panel); Ui.vline(u, x + sw - 1.0, y, h, u.t.line)
+  let pad = px(u, 16.0); let w = sw - 2.0 * pad; let local = e.jd + e.lon / Math.tau
+  Ui.scrolled(u, e.sc, 6162, x, y, sw, h, fn(top) {
+    var cy = top + px(u, 12.0)
+    Ui.label(u, Font.text, 20.0, x + pad, cy + px(u, 20.0), day_name(local), u.t.ink)
+    cy = cy + px(u, 28.0)
+    let (hs, _) = Heaven.alt_az(s, s.sun)
+    Ui.label(
+      u, Font.text, 14.5, x + pad, cy + px(u, 15.0),
+      Str.concat([
+        clock(Math.frac(local + 0.5)), " by the sun, ",
+        if hs > 0.0 then "day" else if hs > -18.0 * deg then "twilight" else "night"
+      ]),
+      u.t.soft
+    )
+    cy = cy + px(u, 28.0)
+    fn step(n, d, dx) {
+      let bw = px(u, 20.0); let bx = x + pad + dx
+      if tiny(u, bx, cy, "‹") { e.jd = e.jd - d; e.on = "" }
+      Ui.label(u, Font.text, 13.0, bx + bw + px(u, 4.0), cy + px(u, 14.0), n, u.t.soft)
+      if tiny(u, bx + px(u, 66.0), cy, "›") { e.jd = e.jd + d; e.on = "" }
+    }
+    step("minute", 1.0 / 1440.0, 0.0); step("hour", 1.0 / 24.0, px(u, 112.0))
+    cy = cy + px(u, 24.0); step("day", 1.0, 0.0); step("month", 29.530588, px(u, 112.0))
+    cy = cy + px(u, 24.0); step("year", 365.2422, 0.0); step("century", 36524.22, px(u, 112.0))
+    cy = cy + px(u, 32.0)
+    let r = Ui.slider(u, 6163, x + pad, cy, w, float(e.rate), 0.0, 5.0); e.rate = round(r)
+    cy = cy + px(u, 20.0)
+    Ui.label(
+      u, Font.text, 13.0, x + pad, cy + px(u, 12.0), List.nth(rate_names, e.rate), u.t.faint
+    )
+    if Ui.link(
+      u, Font.text, 13.0, x + pad + w - px(u, 62.0), cy + px(u, 12.0),
+      if e.back then "backwards" else "forwards", u.t.indigo
+    ) { e.back = !e.back }
+    cy = cy + px(u, 26.0)
+    if Ui.link(
+      u, if e.on == "Now" then Font.bold else Font.text, 15.0, x + pad, cy + px(u, 14.0), "Now",
+      u.t.soft
+    ) {
+      e.jd = 2440587.5 + float(u.now) / 86400000.0; e.on = "Now"
+      e.words = "The sky as it is at this moment."; e.rate = 1; e.back = false; e.follow = false
+      if e.fov < 20.0 { e.fov = 90.0 }
+    }
+    cy = cy + px(u, 21.0)
+    for m in moments {
+      let on = m.name == e.on
+      if Ui.link(
+        u, if on then Font.bold else Font.text, 15.0, x + pad, cy + px(u, 14.0), m.name,
+        if on then u.t.ink else u.t.soft
+      ) { go(e, m) }
+      cy = cy + px(u, 21.0)
+    }
+    cy = cy + px(u, 6.0)
+    if e.words != "" {
+      cy = Desk.prose(u, Font.text, 13.5, x + pad, cy, w, e.words, u.t.soft) + px(u, 4.0)
+    }
+    let song = if e.on == (List.nth(moments, 0)).name then "world:Singer#4"
+      else if e.on == (List.nth(moments, 1)).name then "world:Singer#5"
+      else ""
+    if song != "" {
+      if Ui.link(
+        u, Font.text, 14.0, x + pad, cy + px(u, 14.0), "Hear these lines sung", u.t.indigo
+      ) { Shell.go(song) }
+      cy = cy + px(u, 24.0)
+    }
+    else { cy = cy + px(u, 6.0) }
+    Ui.label(
+      u, Font.text, 13.0, x + pad, cy + px(u, 13.0),
+      Str.concat(
+        ["the clock of the earth: ", if fabs(e.slip) < 5.0 then "as believed" else Str.concat([
+          Str.of_int(trunc(fabs(e.slip) / 60.0)),
+          if e.slip > 0.0 then " min. later" else " min. earlier"
+        ])]
+      ),
+      u.t.faint
+    )
+    cy = cy + px(u, 18.0); let sl = Ui.slider(u, 6164, x + pad, cy, w, e.slip, -1500.0, 1500.0)
+    e.slip = if fabs(sl) < 30.0 then 0.0 else sl; cy = cy + px(u, 28.0)
+    e.lines = Ui.toggle(u, x + pad, cy, "figures", e.lines)
+    e.names = Ui.toggle(u, x + pad + px(u, 108.0), cy, "names", e.names); cy = cy + px(u, 30.0)
+    var bx = x + pad
+    List.eachi(places, fn(i, p) {
+      let (n, la, lo) = p; let nw = Ui.measure(u, Font.text, 13.5, n)
+      if bx + nw > x + sw - pad { bx = x + pad; cy = cy + px(u, 20.0) }
+      if Ui.link(
+        u, if i == e.place then Font.bold else Font.text, 13.5, bx, cy + px(u, 13.0), n,
+        if i == e.place then u.t.ink else u.t.indigo
+      ) {
+        let t = Math.frac(e.jd + e.lon / Math.tau); e.place = i; e.lat = la * deg
+        e.lon = lo * deg; e.jd = floor_(e.jd) + t - e.lon / Math.tau; e.follow = false
+      }
+      bx = bx + nw + px(u, 12.0)
+    })
+    cy = cy + px(u, 26.0)
+    cy - top + px(u, 16.0)
+  })
+}
+fn floor_(x: Float) -> Float = @floor(x)
+fn tiny(u: Ui, x: Float, y: Float, s: String) -> Bool {
+  let w = px(u, 20.0); let h = px(u, 19.0); let o = Ui.over(u, x, y, w, h)
+  Gfx.round_rect(u.s, x, y, w, h, px(u, 3.0), if o then u.t.deep else u.t.paper, 256)
+  Font.center(u.s, Font.text, 15.0 * u.k, x + w * 0.5, y + px(u, 14.0), s, u.t.ink)
+  Ui.click(u, Ui.ident(s) + trunc(x) * 7 + trunc(y - Math.fmod(y, 1.0)) * 3, x, y, w, h)
+}
+let started = {
+  Shell.register("Sky", fn() Shell.Place { title: "The sky above Ithaca", view: view }); true
+}
+-- "world:Sky#1": there is a moment somebody wants to see
+let lands = {
+  let before = Shell.landing
+  Shell.landing = fn(p, l) {
+    if p == "world:Sky" {
+      let n = clamp(or_else(Str.to_int(l), 0), 0, List.len(moments) - 1)
+      go(eye, List.nth(moments, n)); eye.fresh = false
+    }
+    else { before(p, l) }
+  }
+  true
+}

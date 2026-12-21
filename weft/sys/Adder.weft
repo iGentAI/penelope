@@ -1,0 +1,151 @@
+-- How the Loom adds, gate by gate, for numbers of four bits. The order of the gates is that of
+-- the Loom (and of the proof on the page "adder" of the library): three at every place on the
+-- way up, three on the way down.
+import Ui (Ui, px)
+
+let places = 4
+-- wires from above: the carry, then b and a of every place. A gate turns `target` over if the
+-- wires a and b (or only a) are set
+type Gate = { target: Int, a: Int, b: Int }
+fn wb(i: Int) -> Int = 1 + 2 * i
+fn wa(i: Int) -> Int = 2 + 2 * i
+fn below(i: Int) -> Int = if i == 0 then 0 else wa(i - 1) -- where the carry into place i lives
+let gates = {
+  let v = Vec.new(); fn g(t, a, b) { Vec.push(v, Gate { target: t, a: a, b: b }) }
+  for i in 0..places {
+    let c = below(i); g(wb(i), wa(i), -1); g(c, wa(i), -1); g(wa(i), c, wb(i))
+  }
+  for k in 0..places {
+    let i = places - 1 - k; let c = below(i); g(wa(i), c, wb(i)); g(c, wa(i), -1)
+    g(wb(i), c, -1)
+  }
+  Vec.to_array(v)
+}
+fn fires(s: Int, g: Gate) -> Bool = (s >> g.a) & 1 == 1 && (g.b < 0 || (s >> g.b) & 1 == 1)
+fn after(s0: Int, n: Int) -> Int {
+  var s = s0; for i in 0..n { let g = gates[i]; if fires(s, g) { s = s ^ (1 << g.target) } }; s
+}
+fn load(a: Int, b: Int, c: Int) -> Int {
+  var s = c
+  for i in 0..places { s = s | (((b >> i) & 1) << wb(i)) | (((a >> i) & 1) << wa(i)) }
+  s
+}
+fn read_(s: Int, w: fn(Int) -> Int) -> Int {
+  var r = 0; for i in 0..places { r = r | (((s >> w(i)) & 1) << i) }; r
+}
+
+type Adder = { mut a: Int, mut b: Int, mut c: Int, mut at: Float, mut run: Int }
+fn exhibit(_: String) -> Exhibit.Exhibit {
+  let t = Adder { a: 5, b: 6, c: 0, at: 0.0, run: 0 }; let n = len(gates)
+  let lines = 2 * places + 1
+  Exhibit.fixed(300.0, fn(u, x, y, w, h) {
+    if t.run != 0 {
+      u.anim = true
+      if u.kind == 22 {
+        t.at = t.at + u.dt * 5.0 * float(t.run)
+        if t.at >= float(n) { t.at = float(n); t.run = 0 }
+        if t.at <= 0.0 { t.at = 0.0; t.run = 0 }
+      }
+    }
+    let lab = px(u, 74.0); let x0 = x + lab; let gw = (w - lab - px(u, 46.0)) / float(n)
+    let dy = px(u, 25.0); let y0 = y + px(u, 22.0); let done = floor(t.at)
+    let s0 = load(t.a, t.b, t.c)
+    fn wy(k) = y0 + dy * float(k)
+    -- the wires, thick where they carry a one
+    var s = s0
+    for i in 0..n + 1 {
+      let xa = if i == 0 then x0 - px(u, 6.0) else x0 + gw * (float(i) - 0.5)
+      let xb = if i == n then x0 + gw * float(n) + px(u, 4.0) else x0 + gw * (float(i) + 0.5)
+      let past = i <= done
+      for k in 0..lines {
+        let one = (s >> k) & 1 == 1
+        Ui.fill(
+          u, xa, wy(k) - (if one && past then px(u, 1.4) else 0.5), xb - xa,
+          if one && past then px(u, 2.8) else 1.0,
+          if !past then u.t.line else if one then 0xD9982B else u.t.faint
+        )
+      }
+      if i < n && i < done { let g = gates[i]; if fires(s, g) { s = s ^ (1 << g.target) } }
+    }
+    -- the gates
+    var q = s0
+    for i in 0..n {
+      let g = gates[i]; let gx = x0 + gw * (float(i) + 0.5); let on = i < done && fires(q, g)
+      if i < done && on { q = q ^ (1 << g.target) }
+      let c = if i >= done then u.t.faint else if on then u.t.madder else u.t.soft
+      let top = min(g.target, if g.b < 0 then g.a else min(g.a, g.b))
+      let bot = max(g.target, max(g.a, g.b))
+      Ui.fill(u, gx - 0.5 * u.k, wy(top), fmax(1.0, u.k), wy(bot) - wy(top), c)
+      Gfx.disc(u.s, gx, wy(g.a), px(u, 3.2), c, 256)
+      if g.b >= 0 { Gfx.disc(u.s, gx, wy(g.b), px(u, 3.2), c, 256) }
+      let r = px(u, 7.0); let ty = wy(g.target)
+      Gfx.disc(u.s, gx, ty, r, if on then u.t.madder else u.t.paper, 256)
+      Gfx.ring(u.s, gx, ty, r, px(u, 1.3), c, 256); let k = if on then u.t.paper else c
+      Ui.fill(u, gx - r * 0.6, ty - 0.5 * u.k, r * 1.2, fmax(1.0, u.k), k)
+      Ui.fill(u, gx - 0.5 * u.k, ty - r * 0.6, fmax(1.0, u.k), r * 1.2, k)
+      if i == n / 2 {
+        Ui.fill(
+          u, x0 + gw * float(i), y0 - px(u, 12.0), 1.0, dy * float(lines) - px(u, 2.0), u.t.line
+        )
+      }
+    }
+    for k in 0..lines {
+      let name = if k == 0 then "carry"
+        else Str.concat([if k & 1 == 1 then "b" else "a", Str.of_char(0x2080 + (k - 1) / 2)])
+      Font.right(
+        u.s, Font.italic, 15.0 * u.k, x0 - px(u, 32.0), wy(k) + px(u, 5.0), name, u.t.soft
+      )
+      Font.center(
+        u.s, Font.mono, 15.0 * u.k, x0 - px(u, 17.0), wy(k) + px(u, 5.0),
+        Str.of_int((s0 >> k) & 1), u.t.ink
+      )
+      Font.center(
+        u.s, Font.mono, 15.0 * u.k, x0 + gw * float(n) + px(u, 18.0), wy(k) + px(u, 5.0),
+        Str.of_int((s >> k) & 1), if (s >> k) & 1 != (s0 >> k) & 1 then u.t.madder else u.t.ink
+      )
+      if Ui.click(u, 9200 + k, x, wy(k) - dy * 0.5, lab, dy) {
+        t.at = 0.0; t.run = 0
+        if k == 0 { t.c = 1 - t.c }
+        else if k & 1 == 1 { t.b = t.b ^ (1 << ((k - 1) / 2)) }
+        else { t.a = t.a ^ (1 << ((k - 1) / 2)) }
+      }
+    }
+    let by = y0 + dy * float(lines) + px(u, 4.0); var bx = x
+    fn btn(l, p) -> Bool {
+      let r = Ui.button(u, bx, by, l, p); bx = bx + Ui.button_width(u, l) + px(u, 7.0); r
+    }
+    if btn(if t.run > 0 then "Hold" else if done == n then "Once more" else "Add", t.run == 0) {
+      if t.run > 0 { t.run = 0 } else { if done == n { t.at = 0.0 }; t.run = 1 }
+    }
+    if done > 0 { if btn("Back", false) { t.run = -1 } }
+    if btn("Step", false) { t.run = 0; t.at = fmin(float(n), float(done + 1)) }
+    let a = read_(s, wa); let b = read_(s, wb)
+    Ui.label(
+      u, Font.text, 15.5, bx + px(u, 6.0), by + px(u, 19.0),
+      if done == n then Str.concat([
+        Str.of_int(t.a), " + ", Str.of_int(t.b), if t.c == 1 then " + 1" else "", " = ",
+        Str.of_int(b), if t.a + t.b + t.c > 15 then ", and a carry of sixteen is lost" else "",
+        ". a is still ", Str.of_int(a), ", the carry line is as it was."
+      ])
+      else Str.concat([
+        "a = ", Str.of_int(t.a), ", b = ", Str.of_int(t.b),
+        ". Press a bit on the left to turn it over."
+      ]),
+      if done == n then u.t.verdigris else u.t.soft
+    )
+    ()
+  })
+}
+let started = { Exhibit.register("adder", exhibit); true }
+test "four bits are added" {
+  for a in 0..16 {
+    for b in 0..16 {
+      for c in 0..2 {
+        let s = after(load(a, b, c), len(gates))
+        assert(read_(s, wa) == a && read_(s, wb) == (a + b + c) & 15 && s & 1 == c, Str.concat(
+          [Str.of_int(a), " + ", Str.of_int(b)]
+        ))
+      }
+    }
+  }
+}

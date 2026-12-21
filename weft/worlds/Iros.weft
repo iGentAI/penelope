@@ -1,0 +1,16 @@
+-- Iros, who begs in the town and is known for his stomach. He sits on the threshold of a house
+-- that is not his, and thinks it is for him to say who comes in. (Odyssey 18.1)
+
+let friends = ["Antinoos", "Eurymachos"]
+-- may he come in?
+fn lets_in(who: String) -> Bool = List.contains(friends, who)
+
+-- what he says when somebody knocks for the nth time and is not let in
+let words = #[
+  "Away from the door, old man, or you will be dragged off by the foot.",
+  "Do you not see how they all wink at me, and want me to drag you?",
+  "There is not enough here for two.",
+  "I could knock the teeth out of your jaws like those of a sow that eats the corn.",
+  "Still there?"
+]
+fn says(n: Int) -> String = words[mod(n, len(words))]

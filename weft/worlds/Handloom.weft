@@ -1,0 +1,948 @@
+-- The hand loom. Somebody sets gates, as the Loom has them: a bit is turned over, always, or if
+-- one or two others are set. Here they are woven into mirrors and vanes in the same way as
+-- there: every bit is a ring that hangs down, every gate a band of lines across. Then a light
+-- goes through it by the law; and if it is wished, the kernel goes with it, cell by cell, and
+-- proves what it does.
+import Ui (Ui, px)
+import Light (Board)
+
+let letters = #["a", "b", "c", "d"]
+let most = 8                                       -- so many gates find room
+-- a line of the draft: for every thread 0 nothing, 1 a dot (it is asked), 2 a cross (it is
+-- turned over)
+type Line = Array<Int>
+type Gate = { t: Int, c: List<Int> }               -- which bit it turns, and which it asks
+fn gate(l: Line) -> Option<Gate> { -- if there is a cross in it
+  var t = -1; var c = []
+  for i in 0..len(l) { if l[i] == 2 { t = i } else if l[i] == 1 { c = [i, ..c] } }
+  if t < 0 then None else Some(Gate { t: t, c: List.rev(c) })
+}
+fn gates(ls: List<Line>) -> List<Gate> = List.filter_map(ls, gate)
+fn turn(v: Array<Int>, g: Gate) {
+  if List.all(g.c, fn(i) v[i] == 1) { v[g.t] = 1 - v[g.t] }
+}
+-- what becomes of the bits, by what the draft says
+fn after(v: Array<Int>, ls: List<Line>) -> Array<Int> {
+  let r = Arr.copy(v); for g in gates(ls) { turn(r, g) }; r
+}
+-- the bits of a number, a the lowest; and back
+fn bits(n: Int, k: Int) -> Array<Int> = Arr.init(k, fn(i) (n >> i) & 1)
+fn number(v: Array<Int>) -> Int { var n = 0; for i in 0..len(v) { n = n | (v[i] << i) }; n }
+
+-- ------------------------------------------------------------------ weaving
+-- The crosspoints, as the library of Warp has drawn them, and which cell of the picture lies
+-- where ring and line cross. LLAC is CALL in the mirror.
+let parts = #[("TEST", 2, 2), ("CALL", 2, 0), ("LLAC", 0, 0), ("FLIP", 1, 0)]
+type Piece = { kind: Int, bit: Int, x: Int, y: Int }
+-- bands: from which row to which every line of the draft goes. first, last: the rows in which
+-- light comes in and goes out; -1 if there is no gate
+type Plan = {
+  k: Int, w: Int, h: Int, mirrors: List<(Int, Int, Int)>, pieces: List<Piece>,
+  bands: Array<(Int, Int)>, first: Int, last: Int
+}
+-- Every gate goes across at least twice: to the right it asks, and calls the ring that is to be
+-- turned over; back to the left it asks the same once more, backwards, and so the ways are
+-- joined again. A bit that hangs to the left of one that is asked has to be called from the
+-- right: two ways more.
+fn far(g: Gate) -> Bool = match List.rev(g.c) { [c, .._] => g.t < c, [] => false }
+fn plan(k: Int, ls: List<Line>) -> Plan {
+  let gs = gates(ls); let m = if List.any(gs, far) then 9 else 3; let right = m + 8 * k + 1
+  let dots = List.fold(gs, 0, fn(n, g) max(n, List.len(g.c)))
+  var y = 1; var first = -1; var last = -1; var mir = []; var ps = []; var bands = []
+  fn ring(i: Int) -> Int = m + 4 + 8 * i
+  fn put(kind: Int, i: Int, row: Int) {
+    let (_, cx, cy) = parts[kind]
+    ps = [Piece { kind: kind, bit: i, x: ring(i) - cx, y: row - cy }, ..ps]
+  }
+  for l in ls { match gate(l) {
+    -- a line without a cross is no gate yet; some room is left for it
+    None => { bands = [(y, y + 4), ..bands]; y += 4 }
+    Some(g) => {
+      let n = List.len(g.c); let high = match n { 0 => 4, 1 => 5, _ => 7 }; let y0 = y
+      let ways = if far(g) then 4 else 2
+      fn line(p: Int) -> Int = y0 + 2 * n + high * p
+      fn ask(p: Int) { List.eachi(g.c, fn(q, i) put(0, i, line(p) - 2 * q)) }
+      ask(0)
+      if ways == 2 { put(1, g.t, line(0) - 2 * n); ask(1) }
+      else { put(2, g.t, line(1) - 2 * n); ask(3) }
+      -- at the edges every way turns into the next
+      for p in 0..ways {
+        for q in 0..n + 1 {
+          let r = if q == 0 then line(p) - 2 * n
+            else if q == 1 && n == 2 then line(p) - 1
+            else line(p) + 1
+          mir = [(right + 2 * q, r, if p & 1 == 0 then 2 else 1), ..mir]
+          if ways == 4 && (p == 1 || p == 2) {
+            mir = [(m - 4 - 2 * q, r, if p == 1 then 1 else 2), ..mir]
+          }
+        }
+      }
+      if first < 0 { first = line(0) }
+      else { mir = [(m - 2, last, 1), (m - 2, line(0), 2), ..mir] }
+      last = line(ways - 1); bands = [(y, y + high * ways), ..bands]; y += high * ways
+    }
+  } }
+  -- the rings are closed above and below, and in each stands a FLIP, so that it knows what it
+  -- is even if nobody asks
+  for i in 0..k {
+    let c = ring(i); put(3, i, y)
+    mir = [(c, 0, 1), (c + 3, 0, 2), (c, y + 2, 2), (c + 3, y + 2, 1), ..mir]
+  }
+  Plan {
+    k: k, w: right + 2 * dots + 1, h: y + 3, mirrors: List.rev(mir), pieces: List.rev(ps),
+    bands: Arr.of_list(List.rev(bands)), first: first, last: last
+  }
+}
+fn picture(kind: Int, set: Bool) -> List<List<Int>> {
+  let (n, _, _) = parts[kind]
+  Light.picture(Str.concat([n, if set then " true" else " false"]))
+}
+fn holds(q: Piece) -> Bool = q.kind == 0 || q.kind == 3 -- its vanes show what the bit is
+-- the matter, when the bits are v. wrong: cells that somebody has changed: column, row, what
+-- stands there now
+fn weave(p: Plan, v: Array<Int>, wrong: List<(Int, Int, Int)>) -> Array<Int> {
+  let m = Arr.raw(p.w * p.h, 0)
+  for (x, y, c) in p.mirrors { m[y * p.w + x] = c }
+  for q in p.pieces {
+    List.eachi(picture(q.kind, holds(q) && v[q.bit] == 1), fn(j, r) List.eachi(r, fn(i, c) {
+      if c != 0 { m[(q.y + j) * p.w + q.x + i] = c }
+    }))
+  }
+  for (x, y, c) in wrong { m[y * p.w + x] = c }
+  m
+}
+-- Light comes in where it should. Where it leaves, in which direction, and after how many
+-- cells; nothing if it is still inside after a very long time. m is what it leaves behind
+fn shine(p: Plan, m: Array<Int>) -> Option<(Int, Int, Int, Int)> {
+  var x = 0; var y = p.first; var d = 1; var n = 0
+  while n < 20000 {
+    let i = y * p.w + x; let (c, e) = Light.meet(m[i], d); m[i] = c; n += 1
+    let a = x + Light.dx(e); let b = y + Light.dy(e)
+    if a < 0 || b < 0 || a >= p.w || b >= p.h { return Some((x, y, e, n)) }
+    x = a; y = b; d = e
+  }
+  None
+}
+fn alike(a: Array<Int>, b: Array<Int>) -> Bool {
+  for i in 0..len(a) { if a[i] != b[i] { return false } }; true
+}
+
+-- ------------------------------------------------------------------ what it may be for
+-- f: what shall become of the bits, as a number, a the lowest. least: with so few gates it can
+-- be done, and not with fewer (all ways have been tried); 0: it cannot be done
+type Wish = { title: String, words: String, k: Int, f: fn(Int) -> Int, least: Int }
+let wishes = #[
+  Wish {
+    title: "If a, then b", words: "Turn b over if a is set.", k: 2,
+    f: fn(v) v ^ ((v & 1) << 1), least: 1
+  },
+  Wish {
+    title: "An exchange", words: "Let a and b change places.", k: 2,
+    f: fn(v) ((v & 1) << 1) | (v >> 1), least: 3
+  },
+  Wish {
+    title: "Adding two bits",
+    words: "b becomes the sum of a and b. If something is to be carried, c is turned over.",
+    k: 3, f: fn(v) (v ^ ((v & 1) << 1)) ^ ((v & (v >> 1) & 1) << 2), least: 2
+  },
+  Wish {
+    title: "At least one", words: "Turn c over if a is set, or b, or both.", k: 3,
+    f: fn(v) v ^ (((v | (v >> 1)) & 1) << 2), least: 3
+  },
+  Wish {
+    title: "One further",
+    words: "a, b and c are a number; a is its lowest place, c its highest. Let it grow by one. After seven comes nought.",
+    k: 3, f: fn(v) (v + 1) & 7, least: 3
+  },
+  Wish {
+    title: "An exchange, if asked", words: "Let a and b change places, but only if c is set.",
+    k: 3, f: fn(v) if v >> 2 == 1 then 4 | ((v & 1) << 1) | ((v >> 1) & 1) else v, least: 3
+  },
+  Wish {
+    title: "Two places",
+    words: "a and b are a number below four, b its higher place; so are c and d. Add the first to the second. What is carried beyond d is lost.",
+    k: 4, f: fn(v) (v & 3) | ((((v & 3) + (v >> 2)) & 3) << 2), least: 3
+  },
+  Wish {
+    title: "Adding three",
+    words: "c becomes the sum of a, b and c. If something is to be carried, d is turned over. a and b stay as they are.",
+    k: 4,
+    f: fn(v) {
+      let s = (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1)
+      (v & 3) | ((s & 1) << 2) | ((v & 8) ^ ((s >> 1) << 3))
+    },
+    least: 4
+  },
+  Wish {
+    title: "All three", words: "Turn d over if a, b and c are set, all three of them.", k: 4,
+    f: fn(v) if v & 7 == 7 then v ^ 8 else v, least: 0
+  }
+]
+let no_way =
+  "It cannot be done with four threads. They can stand in sixteen ways, and every gate makes these ways change places, pair by pair: four pairs, or two. This wish wants a single pair to be exchanged, and all others to stay. Whatever is done by gates comes to an even number. (With a fifth thread to lay something down on it would take three gates.)"
+-- with how few gates each of them has been done here; 0: not yet
+let solved: Array<Int> = {
+  let a = Arr.make(len(wishes), 0); Boot.kept("Handloom.solved", @typeof(a), a)
+}
+fn fits(q: Wish, ls: List<Line>) -> Bool =
+  List.all(List.range(0, 1 << q.k), fn(n) number(after(bits(n, q.k), ls)) == q.f(n))
+
+-- ------------------------------------------------------------------ the loom
+-- A proof is written piece by piece, and every piece is read as soon as it is written: first
+-- what has been woven, then one case after the other, and in the end all of them in one
+-- sentence. marks: for every case 0 nothing yet, 1 accepted, 2 refused; was: what the bits were
+-- before it began
+type Proof = {
+  texts: Array<String>, mut n: Int, mut on: Bool, marks: Array<Int>, mut said: String,
+  mut good: Bool, was: Array<Int>
+}
+let no_proof = Proof {
+  texts: #[], n: 0, on: false, marks: #[], said: "", good: false, was: #[]
+}
+-- rings: what stands in the FLIP of every ring, so that it is noticed when one is turned over
+type Hand = {
+  mut k: Int, mut ls: List<Line>, mut v: Array<Int>, mut wrong: List<(Int, Int, Int)>,
+  mut p: Plan, mut b: Board, mut said: String, mut good: Bool, mut which: Int, mut pace: Float,
+  mut proof: Proof, mut frame: Int, mut why: Bool, drafts: Array<List<Line>>, rings: Array<Int>,
+  sc: Ui.Scroll, ps: Ui.Scroll
+}
+let half_adder = [#[1, 1, 2], #[1, 2, 0]]
+let hand = Hand {
+  k: 3, ls: half_adder, v: #[1, 1, 0], wrong: [], p: plan(3, half_adder), b: Light.board(1, 1),
+  said: "", good: false, which: -1, pace: 0.36, proof: no_proof, frame: -1, why: false,
+  drafts: Arr.make(len(wishes) + 1, []), rings: Arr.make(4, 0), sc: Ui.new_scroll(),
+  ps: Ui.new_scroll()
+}
+-- the light stands before the door again, and the bits are what they are said to be
+fn load(h: Hand) {
+  let p = h.p; let b = Light.board(p.w, p.h)
+  Arr.blit(weave(p, h.v, h.wrong), 0, b.m, 0, len(b.m))
+  b.y = max(0, p.first); b.lit = p.first >= 0; h.b = b; h.said = ""
+  for q in p.pieces { if q.kind == 3 { h.rings[q.bit] = knows(h, q) } }
+}
+-- the vane in the FLIP of a ring: 3 if the bit is not set, 4 if it is
+fn knows(h: Hand, q: Piece) -> Int = h.b.m[(q.y + 1) * h.p.w + q.x + 1]
+fn changed(h: Hand) { -- another draft: everything is woven anew, and nothing is proved yet
+  h.p = plan(h.k, h.ls); h.proof = no_proof; load(h)
+  if h.which >= 0 {
+    let q = wishes[h.which]; let n = List.len(gates(h.ls))
+    if n > 0 && fits(q, h.ls) && (solved[h.which] == 0 || n < solved[h.which]) {
+      solved[h.which] = n
+    }
+  }
+}
+fn dots(l: Line) -> Int { var n = 0; for x in l { if x == 1 { n += 1 } }; n }
+-- where a thread and a line cross: nothing, a dot, a cross, and nothing again
+fn press(h: Hand, j: Int, i: Int) {
+  let all_ = if j < List.len(h.ls) then h.ls else List.append(h.ls, [Arr.make(h.k, 0)])
+  let l = Arr.copy(List.nth(all_, j)); let had = l[i]
+  if had == 0 && dots(l) < 2 { l[i] = 1 }
+  else if had < 2 { for q in 0..h.k { if l[q] == 2 { l[q] = 0 } }; l[i] = 2 }
+  else { l[i] = 0 }
+  h.wrong = []
+  h.ls = List.filter(
+    List.mapi(all_, fn(q, o) if q == j then l else o),
+    fn(o) List.any(Arr.to_list(o), fn(x) x != 0)
+  )
+  changed(h)
+}
+fn take(h: Hand, i: Int) { -- another wish; -1: none. What was begun is kept
+  h.drafts[h.which + 1] = h.ls; h.which = i; h.ls = h.drafts[i + 1]; h.wrong = []; h.why = false
+  if i >= 0 { h.k = (wishes[i]).k }
+  else { match h.ls { [l, .._] => { h.k = len(l) }, [] => () } }
+  h.v = bits(if h.k == 2 then 1 else 3, h.k); changed(h)
+}
+fn threads(h: Hand, k: Int) { -- more of them, or fewer
+  if k == h.k { return () }; h.wrong = []
+  h.ls = List.filter(
+    List.map(h.ls, fn(l) Arr.init(k, fn(i) if i < h.k then l[i] else 0)),
+    fn(l) List.any(Arr.to_list(l), fn(x) x != 0)
+  )
+  h.v = Arr.init(k, fn(i) if i < h.k then h.v[i] else 0); h.k = k; changed(h)
+}
+
+-- ------------------------------------------------------------------ in words
+fn values(v: Array<Int>) -> String = Str.join(
+  List.mapi(Arr.to_list(v), fn(i, x) Str.concat([letters[i], " = ", Str.of_int(x)])), ", "
+)
+fn names(k: Int) -> String = Str.join(List.map(List.range(0, k), fn(i) letters[i]), " ")
+-- the piece that lies on a cell, if there is one
+fn piece_at(p: Plan, x: Int, y: Int) -> Option<Piece> = List.find(p.pieces, fn(q) {
+  let (w, h) = match q.kind { 0 => (4, 4), 3 => (3, 2), _ => (3, 3) }
+  x >= q.x && x < q.x + w && y >= q.y && y < q.y + h
+})
+fn about(p: Plan, m: Int, x: Int, y: Int) -> String = match piece_at(p, x, y) {
+  Some(q) => {
+    let l = letters[q.bit]
+    match q.kind {
+      0 =>
+        Str.concat(["TEST: is ", l, " set? Then the light goes on above, and otherwise below"])
+      1 => Str.concat(["CALL: once round the ring of ", l, ", and it is turned over"])
+      2 => Str.concat(["CALL, from the right: once round the ring of ", l])
+      _ => Str.concat(["FLIP: it turns over whenever light comes down the ring of ", l])
+    }
+  }
+  None => if m == 0 then "" else "a mirror"
+}
+fn arrived(h: Hand) { -- the light has come out
+  let b = h.b; let v = after(h.v, h.ls); let place = b.x == -1 && b.y == h.p.last
+  let same_ = alike(weave(h.p, v, h.wrong), b.m); h.good = place && same_
+  h.said =
+    if h.good then Str.concat([
+      "It has passed ", Str.of_int(b.ticks), " cells and left behind ", values(v),
+      if number(v) == number(h.v) then ": nothing was to be turned over."
+      else ", as the gates say."
+    ])
+    else if !place then "It has come out at a wrong place."
+    else "It has come out at the right place, but what it has left behind is no answer."
+}
+
+-- ------------------------------------------------------------------ the proof
+let page = "woven"                                 -- where it stands in the library
+let glyphs = #["·", "╱", "╲", "↱", "↰", "⬎", "⬏", "↲", "↳", "⬑", "⬐"]
+-- in the order in which `cases a <;> cases b` makes them
+fn case_(n: Int, k: Int) -> Array<Int> = Arr.init(k, fn(i) (n >> (k - 1 - i)) & 1)
+fn truth(v: Array<Int>) -> String =
+  Str.join(List.map(Arr.to_list(v), fn(x) if x == 1 then "true" else "false"), " ")
+fn when_(v: Array<Int>) -> String =
+  "when_" ++ Str.concat(List.map(Arr.to_list(v), fn(x) Str.of_int(x)))
+-- how many cells light needs at most in what is woven rightly, rounded up to fifties
+fn fifties(h: Hand) -> Int {
+  var n = 0
+  for i in 0..1 << h.k {
+    match shine(h.p, weave(h.p, bits(i, h.k), [])) {
+      Some((_, _, _, c)) => { n = max(n, c) }, None => ()
+    }
+  }
+  (n + 49) / 50
+}
+fn write(h: Hand) -> Array<String> {
+  let p = h.p; let ns = names(h.k); let bare = Arr.raw(p.w * p.h, 0)
+  for (x, y, c) in p.mirrors { bare[y * p.w + x] = c }
+  let rows = List.map(List.range(0, p.h), fn(y)
+    "    " ++ Str.join(List.map(List.range(0, p.w), fn(x) glyphs[bare[y * p.w + x]]), " ")
+  )
+  let laid = List.map(p.pieces, fn(q) {
+    let (n, _, _) = parts[q.kind]
+    Str.concat([
+      "(", Str.of_int(q.x), ", ", Str.of_int(q.y), ", ", n, " ",
+      if holds(q) then letters[q.bit] else "false", ")"
+    ])
+  })
+  var woven =
+    Str.concat(["lay_all ⟦\n", Str.join(rows, "\n"), " ⟧ [\n    ", in_lines(laid), "]"])
+  for (x, y, c) in h.wrong {
+    woven = Str.concat([
+      "Picture.put (", woven, ")\n    ", Str.of_int(x), " ", Str.of_int(y), " ", glyphs[c]
+    ])
+  }
+  if !List.is_empty(h.wrong) { woven = woven ++ "  -- somebody has changed this" }
+  let says = List.map(gates(h.ls), fn(g) {
+    let t = letters[g.t]
+    Str.concat(["  let ", t, " := ", match g.c {
+      [] => "!" ++ t
+      [a] => Str.concat([t, " ^^ ", letters[a]])
+      _ => Str.concat([t, " ^^ (", Str.join(List.map(g.c, fn(i) letters[i]), " && "), ")"])
+    }, "\n"])
+  })
+  let steps = Str.concat(["shine (50 * ", Str.of_int(fifties(h)), ") (woven "])
+  fn claim(a: String) -> String = Str.concat([
+    steps, a, ") 0 ", Str.of_int(p.first), " east =\n      some ⟨after_gates ", a, ", 0, ",
+    Str.of_int(p.last),
+    ", west⟩"
+  ])
+  let all_ = List.range(0, 1 << h.k)
+  let first = Str.concat([
+    "-- What was woven on the hand loom, cell by cell: the mirrors at the edges, and\n-- every crosspoint with the place of its corner.\ndef woven (",
+    ns, " : Bool) : Picture := ", woven,
+    "\n\n-- What the draft says, gate by gate. So it should look when light has left.\ndef after_gates (",
+    ns, " : Bool) : Picture :=\n", Str.concat(says), "  woven ", ns,
+    "\n\n-- Light comes in on the left. One case after the other: "
+      ++ "where does it come\n-- out, and what has it left behind?"
+  ])
+  let cases_ = List.map(all_, fn(n) {
+    let v = case_(n, h.k)
+    Str.concat([
+      "theorem ", when_(v), " :\n    ", claim(truth(v)),
+      " :=\n  by_crossing void (by decide) (by decide)"
+    ])
+  })
+  let last = Str.concat([
+    "-- And so, whatever the bits are:\ntheorem woven_does (", ns, " : Bool) :\n    ",
+    claim(ns), " := by\n  ",
+    Str.join(List.map(List.range(0, h.k), fn(i) "cases " ++ letters[i]), " <;> "), "\n",
+    Str.concat(List.map(all_, fn(n) Str.concat(["  exact ", when_(case_(n, h.k)), "\n"]))),
+    "#print woven_does"
+  ])
+  Arr.of_list([first, ..List.append(cases_, [last])])
+}
+-- three to a line
+fn in_lines(xs: List<String>) -> String {
+  var s = []
+  List.eachi(xs, fn(i, x) {
+    s = [if i == 0 then "" else if i % 3 == 0 then ",\n    " else ", ", ..s]; s = [x, ..s]
+  })
+  Str.concat(List.rev(s))
+}
+fn prove(h: Hand) {
+  h.proof = Proof {
+    texts: write(h), n: 0, on: true, marks: Arr.make(1 << h.k, 0), said: "", good: false,
+    was: Arr.copy(h.v)
+  }
+}
+fn go_on(h: Hand) { -- one piece more
+  let q = h.proof; let text = Str.join(List.take(Arr.to_list(q.texts), q.n + 1), "\n\n") ++ "\n"
+  let p = match Warp.page(page) {
+    Some(p) => { Warp.update(p, text); p }, None => Warp.new_page(page, text)
+  }
+  match Dict.get(Proofs.rooms, page) { Some(r) => Edit.set_text(r.ed, text), None => () }
+  Warp.read_all(p); Warp.quiet(p); let i = q.n - 1; q.n = q.n + 1
+  let no = List.find(Warp.notes(p), fn(n) n.kind == 2)
+  if i >= 0 && i < len(q.marks) { q.marks[i] = if is_some(no) then 2 else 1 }
+  -- the case that is next, or that was refused, can be seen on the loom
+  h.v = if is_some(no) && i >= 0 && i < len(q.marks) then case_(i, h.k)
+    else if !is_some(no) && i + 1 < len(q.marks) then case_(i + 1, h.k)
+    else Arr.copy(q.was)
+  load(h)
+  match no {
+    Some(n) => { q.on = false; q.said = refused(h, i, n.text); Out.tell(q.said) }
+    None => if q.n == len(q.texts) {
+      let doubts = match Kernel.find("woven_does") {
+        Some(k) => List.filter(k.leans, fn(a) a != "propext" && a != "funext")
+        None => ["nothing at all"]
+      }
+      q.on = false; q.good = List.is_empty(doubts)
+      q.said = if q.good then Str.concat([
+        "Proved. Whatever ", listed(h.k),
+        " are: light that comes in on the left goes out on the left again, and has done what the gates say, and nothing else. The kernel has gone with it through all ",
+        Str.of_int(len(q.marks)), " cases, cell by cell."
+      ])
+      else
+        "The kernel accepts it. But it leans on something that nobody has proved: "
+          ++ Str.join(doubts, ", ")
+      if q.good { Out.flag("it is proved") }
+      Out.tell(q.said)
+    }
+  }
+}
+fn listed(k: Int) -> String =
+  match k { 2 => "a and b", 3 => "a, b and c", _ => "a, b, c and d" }
+-- What is said when the kernel does not agree; and what the light really does then
+fn refused(h: Hand, i: Int, text: String) -> String {
+  if i < 0 || i >= len(h.proof.marks) { return "The kernel refuses it: " ++ text }
+  let v = case_(i, h.k); let m = weave(h.p, v, h.wrong)
+  Str.concat([
+    "The kernel refuses it, and it is right. For ", values(v), " the light ",
+    match shine(h.p, m) {
+      None => "does not come out for a very long time."
+      Some((x, y, d, _)) => if x != 0
+        || y != h.p.last || d != 3 then "comes out at another place."
+        else if !alike(m, weave(h.p, after(v, h.ls), h.wrong)) then
+          "comes out where it should, but leaves something else behind."
+        else "needs longer than it should."
+    },
+    " Send it, and you see it."
+  ])
+}
+
+-- ------------------------------------------------------------------ what one sees
+fn speed(h: Hand) -> Float = 14.0 * Math.pow(10.0, h.pace * 2.4)
+fn gold(u: Ui) -> Int = if u.t.night then 0xFFD98A else 0xD9982B
+-- every ring has its tone, which sounds when it is turned over; backwards on the way back
+let tones = #[293.66, 349.23, 440.0, 523.25]
+fn sound(u: Ui, h: Hand) {
+  for q in h.p.pieces {
+    if q.kind == 3 && knows(h, q) != h.rings[q.bit] {
+      h.rings[q.bit] = knows(h, q); Sound.quiet = 0.0
+      Sound.pluck(tones[q.bit], 0.4, 0.3 + 0.13 * float(q.bit), 1.2, h.b.run < 0)
+    }
+  }
+  if Sound.quiet < 1.6 { u.anim = true; if u.kind == 22 { Sound.flow(u.dt) } }
+}
+fn live(u: Ui, h: Hand) {
+  let b = h.b; let was = b.run; Light.live(u, b, speed(h)); sound(u, h)
+  if was > 0 && b.run == 0 && !Light.inside(b, b.x, b.y) { arrived(h) }
+  if was < 0 && b.run == 0 {
+    h.good = true; h.said = "Everything is as it was before. The way back is the same way."
+  }
+  if h.proof.on {
+    u.anim = true
+    -- first it is painted who is next, then he has his turn
+    if u.kind == 22 && b.run == 0 { go_on(h) }
+  }
+}
+fn sign(u: Ui, x: Float, y: Float, what: Int, c: Int, a: Int) { -- a dot, or a cross
+  if what == 1 { Gfx.disc(u.s, x, y, px(u, 4.6), c, a) }
+  if what == 2 {
+    let r = px(u, 9.5); let t = fmax(1.0, px(u, 1.5)); Gfx.disc(u.s, x, y, r, u.t.paper, a)
+    Gfx.ring(u.s, x, y, r - t * 0.5, t, c, a)
+    Ui.fill_a(u, x - r, y - t * 0.5, 2.0 * r, t, c, a)
+    Ui.fill_a(u, x - t * 0.5, y - r, t, 2.0 * r, c, a)
+  }
+}
+-- The draft: threads hang down, lines go across. ys: how high every line lies, one more than
+-- there are; top and foot: where the threads begin and end; a thread is thick where the bit is
+-- set
+fn draft(
+  u: Ui, h: Hand, x: Float, ts: Float, top: Float, foot: Float, ys: Array<Float>, rh: Float
+) -> Int {
+  -- (a press may change it while it is being drawn)
+  let ls = h.ls; let n = List.len(ls); let v = Arr.copy(h.v); var hot = -1; var from = top
+  fn tx(i: Int) -> Float = Math.near(x + ts * (float(i) + 0.5))
+  fn thread(a: Float, b: Float) {
+    for i in 0..h.k {
+      let one = v[i] == 1; let t = if one then px(u, 3.0) else fmax(1.0, u.k)
+      Ui.fill(u, tx(i) - t * 0.5, a, t, b - a, if one then gold(u) else u.t.faint)
+    }
+  }
+  List.eachi(ls, fn(j, l) {
+    thread(from, ys[j]); from = ys[j]
+    match gate(l) { Some(g) => turn(v, g), None => () }
+  })
+  thread(from, foot)
+  for j in 0..min(n + 1, most) {
+    let l = if j < n then List.nth(ls, j) else Arr.make(h.k, 0); let y = ys[j]
+    let whole = is_some(gate(l)); let c = if whole then u.t.ink else u.t.faint
+    if Ui.over(u, x, y - rh * 0.5, ts * float(h.k), rh) {
+      hot = j; if j == n { Ui.fill_a(u, x, y - rh * 0.5, ts * float(h.k), rh, u.t.deep, 150) }
+    }
+    var a = -1; var b = -1
+    for i in 0..h.k { if l[i] != 0 { if a < 0 { a = i }; b = i } }
+    if a >= 0 { Ui.fill(u, tx(a), y - 0.5 * u.k, tx(b) - tx(a), fmax(1.0, u.k), c) }
+    for i in 0..h.k {
+      sign(u, tx(i), y, l[i], c, 256); let qx = x + ts * float(i)
+      if Ui.over(u, qx, y - rh * 0.5, ts, rh) && l[i] == 0 {
+        sign(u, tx(i), y, if dots(l) < 2 then 1 else 2, u.t.madder, 110)
+      }
+      u.name = Str.concat([
+        "line ", Str.of_int(j + 1), ", thread ", letters[i],
+        match l[i] { 0 => ", empty", 1 => ", a dot", _ => ", a cross" }
+      ])
+      if Ui.click(u, 9300 + 8 * j + i, qx, y - rh * 0.5, ts, rh) { press(h, j, i) }
+    }
+    if j == n && n == 0 {
+      Font.center(
+        u.s, Font.italic, 13.0 * u.k, x + ts * float(h.k) * 0.5, foot + px(u, 40.0),
+        "press a thread for a dot,", u.t.faint
+      )
+      Font.center(
+        u.s, Font.italic, 13.0 * u.k, x + ts * float(h.k) * 0.5, foot + px(u, 56.0),
+        "twice for a cross", u.t.faint
+      )
+    }
+  }
+  -- the bits above can be turned over by hand; those below are what has become of them
+  let out = after(h.v, h.ls)
+  let gone = h.b.ticks > 0 && !Light.inside(h.b, h.b.x, h.b.y) && h.good
+  for i in 0..h.k {
+    let c = tx(i); let s = px(u, 24.0); let one = h.v[i] == 1; let y = top - s
+    let o = Ui.over(u, c - s * 0.5, y, s, s)
+    Gfx.round_rect(
+      u.s, c - s * 0.5, y, s, s, px(u, 4.0), if one then u.t.weld else u.t.deep, 256
+    )
+    if o { Ui.rounded_frame(u, c - s * 0.5, y, s, s, px(u, 4.0), u.t.ink) }
+    Font.center(
+      u.s, Font.text, 14.0 * u.k, c, y + px(u, 17.0), if one then "1" else "0",
+      if one then 0xFFFFFF else u.t.soft
+    )
+    Font.center(u.s, Font.italic, 17.0 * u.k, c, y - px(u, 7.0), letters[i], u.t.ink)
+    u.name = Str.concat([letters[i], " is ", Str.of_int(h.v[i])])
+    if Ui.click(u, 9290 + i, c - s * 0.5, y, s, s) { h.v[i] = 1 - h.v[i]; load(h) }
+    Font.center(
+      u.s, if gone then Font.bold else Font.text, 15.0 * u.k, c, foot + px(u, 17.0),
+      Str.of_int(out[i]),
+      if !gone then u.t.faint else if out[i] != h.v[i] then u.t.madder else u.t.ink
+    )
+  }
+  hot
+}
+-- what has been woven, s dots to a cell
+fn cloth(u: Ui, h: Hand, x: Float, y: Float, s: Float, hot: Int) {
+  let p = h.p; let b = h.b; let w = s * float(p.w); let hh = s * float(p.h)
+  Light.ground(u, b, x, y, s)
+  -- the rings, each in the light of its bit, which its FLIP knows at any moment
+  for q in p.pieces {
+    if q.kind == 3 {
+      let set = knows(h, q) == 4; let t = fmax(1.0, Math.near(s * 0.1))
+      let c = if set then Gfx.mix(u.t.panel, gold(u), 150) else Gfx.mix(u.t.panel, u.t.ink, 40)
+      let a = Light.at_x(x, s, q.x + 1) - t * 0.5; let e = a + 3.0 * s
+      let top = Light.at_x(y, s, 0) - t * 0.5; let foot = Light.at_x(y, s, p.h - 1) - t * 0.5
+      Ui.fill(u, a, top, e - a, t, c); Ui.fill(u, a, foot, e - a + t, t, c)
+      Ui.fill(u, a, top, t, foot - top, c); Ui.fill(u, e, top, t, foot - top, c)
+      Font.center(
+        u.s, Font.italic, 14.0 * u.k, a + 1.5 * s, y - px(u, 6.0), letters[q.bit], u.t.faint
+      )
+    }
+  }
+  fn band(j: Int, a: Int) {
+    if j >= 0 && j < len(p.bands) {
+      let (y0, y1) = p.bands[j]
+      Ui.fill_a(u, x, y + s * float(y0), w, s * float(y1 - y0), gold(u), a)
+    }
+  }
+  band(hot, 26); let on = b.ticks > 0 && Light.inside(b, b.x, b.y)
+  if on {
+    for j in 0..len(p.bands) {
+      let (y0, y1) = p.bands[j]; if b.y >= y0 && b.y < y1 && j != hot { band(j, 16) }
+    }
+  }
+  Light.lay(u, b, x, y, s)
+  for (i, j, _) in h.wrong {
+    Gfx.ring(
+      u.s, x + s * (float(i) + 0.5), y + s * (float(j) + 0.5), s * 0.8, fmax(1.5, s * 0.12),
+      u.t.madder, 256
+    )
+  }
+  if p.first >= 0 { -- where it comes in, and where it shall go out
+    for (row, right, c) in [(p.first, true, gold(u)), (p.last, false, u.t.ink)] {
+      let ay = Light.at_x(y, s, row); let r = px(u, 5.0); let a = x - px(u, 13.0)
+      if right { Gfx.poly(u.s, #[a, ay - r, a + 1.6 * r, ay, a, ay + r], c, 256) }
+      else { Gfx.poly(u.s, #[a + 1.6 * r, ay - r, a, ay, a + 1.6 * r, ay + r], c, 256) }
+    }
+  }
+  if Ui.over(u, x, y, w, hh) {
+    let cx = clamp(trunc((u.mx - x) / s), 0, p.w - 1)
+    let cy = clamp(trunc((u.my - y) / s), 0, p.h - 1)
+    let m = b.m[cy * p.w + cx]; let t = about(p, m, cx, cy)
+    let mine = m != 0 && (match piece_at(p, cx, cy) { Some(q) => !holds(q), None => true })
+    if t != "" { Ui.tooltip(u, if mine then t ++ ". Press it, and it is turned" else t) }
+    if mine && b.run == 0 {
+      u.cursor = 1
+      if u.pressed && !u.used { u.used = true; spoil(h, cx, cy) }
+    }
+  }
+}
+-- Somebody turns a mirror, or a vane that does not hold a bit. Then the cloth is another one
+fn turned(m: Int) -> Int = if m < 3 then 3 - m else 3 + ((m - 3) ^ 1)
+fn spoil(h: Hand, x: Int, y: Int) {
+  let own = (weave(h.p, h.v, []))[y * h.p.w + x]
+  let new = turned(match List.find(h.wrong, fn(q) { let (a, b, _) = q; a == x && b == y }) {
+    Some((_, _, c)) => c, None => own
+  })
+  h.wrong = List.filter(h.wrong, fn(q) { let (a, b, _) = q; a != x || b != y })
+  if new != own { h.wrong = [(x, y, new), ..h.wrong] }
+  h.proof = no_proof; load(h)
+}
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let h = hand; let room = Desk.share(u, x0, y0, w0, h0, 268.0); let slim = Desk.narrow(u, w0)
+  if len(h.b.m) != h.p.w * h.p.h { load(h) }
+  if h.frame != Shell.frame_no { h.frame = Shell.frame_no; live(u, h) }
+  let p = h.p; let n = List.len(h.ls); let k = float(h.k); let x = room.x; let w = room.w
+  Ui.fill(u, x, y0, w, room.h, u.t.paper)
+  let ts = px(u, if slim then 46.0 else 38.0); let dw = ts * k; let head = px(u, 62.0)
+  let gap = px(u, 46.0); let fw = float(p.w); let fh = float(p.h); let tail_ = px(u, 64.0)
+  let s = Math.near(
+    if slim then fclamp((w - px(u, 44.0)) / fw, 4.0, px(u, 16.0))
+    else fclamp(
+      fmin((w - dw - gap - px(u, 48.0)) / fw, (room.h - head - tail_ - px(u, 36.0)) / fh),
+      px(u, 8.0), px(u, 24.0)
+    )
+  )
+  let rh = px(u, 34.0); let lines = min(n + 1, most)
+  let own = head + rh * float(lines) + px(u, 10.0)
+  let whole = if slim then own + px(u, 40.0) + s * fh + px(u, 30.0)
+    else head + s * fh + tail_ + px(u, 20.0)
+  Ui.scrolled(u, h.sc, 9281, x, y0, w, room.h, fn(t0) {
+    let top = t0 + head + (if slim then 0.0 else fmax(0.0, (room.h - whole) * 0.35))
+    if slim {
+      let ys = Arr.init(n + 1, fn(j) top + rh * (float(j) + 0.5) + px(u, 5.0))
+      let hot = draft(u, h, x + (w - dw) * 0.5, ts, top, top + own - head, ys, rh)
+      cloth(
+        u, h, Math.near(x + (w - s * fw) * 0.5 + px(u, 6.0)),
+        Math.near(top + own - head + px(u, 34.0)), s, hot
+      )
+    }
+    else {
+      let left = Math.near(x + (w - dw - gap - s * fw) * 0.5); let by = Math.near(top)
+      let ys = Arr.init(n + 1, fn(j) if j == n then by + s * fh + px(u, 14.0) else {
+        let (a, b) = p.bands[j]; by + s * float(a + b) * 0.5
+      })
+      let hot =
+        draft(u, h, left, ts, by - px(u, 6.0), by + s * fh + px(u, 32.0), ys, fmin(rh, s * 7.0))
+      cloth(u, h, left + dw + gap, by, s, hot)
+    }
+    -- if it is larger than the window, one goes along with the light
+    if h.b.run != 0 && !slim && whole > room.h {
+      h.sc.goal = head + s * float(h.b.y) - room.h * 0.45
+    }
+    whole
+  })
+  panel(u, h, room.ax, room.ay, room.aw, room.ah)
+  -- (a button may have set something going just now)
+  if h.b.run != 0 || h.proof.on { u.anim = true }
+}
+fn panel(u: Ui, h: Hand, x: Float, y: Float, sw: Float, hh: Float) {
+  Ui.fill(u, x, y, sw, hh, u.t.panel); Ui.vline(u, x + sw - 1.0, y, hh, u.t.line)
+  let pad = px(u, 16.0); let w = sw - 2.0 * pad; let l = x + pad; let b = h.b; let q = h.proof
+  let any = h.p.first >= 0
+  Ui.scrolled(u, h.ps, 9282, x, y, sw, hh, fn(top) {
+    var cy = top + px(u, 14.0)
+    fn say(s: String, size: Float, c: Int, after_: Float) {
+      cy = Desk.prose(u, Font.text, size, l, cy, w, s, c) + px(u, after_)
+    }
+    let out = b.ticks > 0 && !Light.inside(b, b.x, b.y)
+    let send = if b.run > 0 then "Hold" else if out then "And once more" else "Send the light"
+    if any {
+      if Ui.button(u, l, cy, send, b.run <= 0) {
+        if b.run > 0 { b.run = 0 }
+        else {
+          -- what it has left behind is what the next one finds
+          if out {
+            if h.good { h.v = after(h.v, h.ls) }; load(h)
+          }
+          h.said = ""; h.b.run = 1
+        }
+        u.again = true
+      }
+      if b.ticks > 0 {
+        if Ui.button(u, l + Ui.button_width(u, send) + px(u, 7.0), cy, "Turn it round", false) {
+          b.run = if b.run < 0 then 1 else -1; h.said = ""; u.again = true
+        }
+      }
+      cy = cy + px(u, 38.0)
+      Ui.label(u, Font.text, 13.0, l, cy + px(u, 13.0), "pace", u.t.faint)
+      h.pace = Ui.slider(u, 9283, l + px(u, 40.0), cy, w - px(u, 40.0), h.pace, 0.0, 1.0)
+      cy = cy + px(u, 30.0)
+    }
+    if h.said != "" { say(h.said, 14.5, if h.good then u.t.verdigris else u.t.madder, 8.0) }
+    if !List.is_empty(h.wrong) {
+      say(
+        "The cloth is no longer what was woven. See what the light makes of it, and what the kernel says.",
+        14.5, u.t.madder, 2.0
+      )
+      if Ui.link(u, Font.text, 14.5, l, cy + px(u, 14.0), "Mend it", u.t.indigo) {
+        h.wrong = []; h.proof = no_proof; load(h); u.again = true
+      }
+      cy = cy + px(u, 28.0)
+    }
+    if h.which < 0 {
+      say(
+        "Threads are bits, and every line is a gate: the thread with the cross is turned over if those with the dots are set. Press where a thread and a line cross, and beside it you see what becomes of it: mirrors and vanes, and one light that has to do it all.",
+        14.5, u.t.soft, 8.0
+      )
+      Ui.label(u, Font.text, 14.0, l, cy + px(u, 18.0), "threads", u.t.faint)
+      threads(h, Ui.choice(u, l + px(u, 58.0), cy, ["2", "3", "4"], h.k - 2) + 2)
+      cy = cy + px(u, 38.0)
+    }
+    else {
+      let a = wishes[h.which]; let m = List.len(gates(h.ls)); let ok = m > 0 && fits(a, h.ls)
+      Ui.label(u, Font.text, 18.0, l, cy + px(u, 17.0), a.title, u.t.ink); cy = cy + px(u, 26.0)
+      say(a.words, 14.5, u.t.soft, 8.0)
+      if ok {
+        say(Str.concat([
+          "That is it, with ", if m == 1 then "one gate" else Str.of_int(m) ++ " gates",
+          if m == a.least then ". With fewer it cannot be done."
+          else Str.concat([". It can be done with ", Str.of_int(a.least), "."])
+        ]), 14.5, u.t.verdigris, 8.0)
+      }
+      if a.least == 0 {
+        if h.why { say(no_way, 14.5, u.t.murex, 8.0) }
+        else {
+          if Ui.link(u, Font.text, 14.5, l, cy + px(u, 14.0), "It does not work", u.t.indigo) {
+            h.why = true; u.again = true
+          }
+          cy = cy + px(u, 28.0)
+        }
+      }
+    }
+    if n_more(h) {
+      if Ui.link(u, Font.text, 14.0, l, cy + px(u, 13.0), "take all away", u.t.faint) {
+        h.ls = []; h.wrong = []; changed(h); u.again = true
+      }
+      if Ui.link(
+        u, Font.text, 14.0, l + px(u, 98.0), cy + px(u, 13.0), "the other way round", u.t.faint
+      ) { h.ls = List.rev(h.ls); h.wrong = []; changed(h); u.again = true }
+      cy = cy + px(u, 28.0)
+    }
+    -- all cases, and what the kernel says to each of them
+    if any {
+      let cols = if h.k == 4 then 2 else 1; let each = (1 << h.k) / cols; let rh = px(u, 17.5)
+      let cw = w / float(cols); let dw = px(u, 9.6)
+      for c in 0..cols {
+        for i in 0..2 * h.k {
+          Font.draw(
+            u.s, Font.italic, 13.0 * u.k,
+            l + cw * float(c) + dw * (float(i) + (if i < h.k then 0.0 else 2.0)),
+            cy + px(u, 10.0), letters[i % h.k], u.t.faint
+          )
+          ()
+        }
+      }
+      cy = cy + px(u, 15.0)
+      for n in 0..1 << h.k {
+        let v = case_(n, h.k); let o = after(v, h.ls); let cx = l + cw * float(n / each)
+        let ry = cy + rh * float(n % each); let base = ry + px(u, 13.0)
+        let here = number(v) == number(h.v)
+        if here { Ui.fill(u, cx - px(u, 4.0), ry, cw - px(u, 4.0), rh, u.t.deep) }
+        for i in 0..h.k {
+          Font.draw(
+            u.s, Font.mono, 13.0 * u.k, cx + dw * float(i), base, Str.of_int(v[i]), u.t.ink
+          )
+          Font.draw(
+            u.s, Font.mono, 13.0 * u.k, cx + dw * (float(h.k + i) + 2.0), base, Str.of_int(o[i]),
+            if o[i] != v[i] then u.t.madder else u.t.ink
+          )
+          ()
+        }
+        Font.draw(
+          u.s, Font.text, 12.0 * u.k, cx + dw * (float(h.k) + 0.25), base, "→", u.t.faint
+        )
+        let mk = if len(q.marks) > n then q.marks[n] else 0
+        let (s, c) =
+          if mk == 1 then ("✓", u.t.verdigris) else if mk == 2 then ("✗", u.t.madder)
+          else if q.on && q.n == n + 1 then ("…", u.t.weld) else ("", u.t.faint)
+        Font.draw(u.s, Font.text, 13.0 * u.k, cx + dw * (float(2 * h.k) + 2.7), base, s, c)
+        u.name = Str.concat(["the case ", values(v)])
+        if Ui.click(u, 9340 + n, cx - px(u, 4.0), ry, cw - px(u, 4.0), rh) { h.v = v; load(h) }
+      }
+      cy = cy + rh * float(each) + px(u, 10.0)
+      if Ui.button(
+        u, l, cy,
+        if q.on then "Stop" else if q.good then "Prove it again" else "Let it be proved",
+        !q.on && !q.good
+      ) { if q.on { q.on = false } else { b.run = 0; prove(h) }; u.again = true }
+      cy = cy + px(u, 38.0)
+      if q.on {
+        say(Str.concat([
+          "The kernel goes with the light, cell by cell: ",
+          if q.n == 0 then "it looks at what was woven"
+          else if q.n <= len(q.marks) then
+            Str.concat(["case ", Str.of_int(q.n), " of ", Str.of_int(len(q.marks))])
+          else "all of it in one sentence", " …"
+        ]), 14.5, u.t.weld, 8.0)
+      }
+      else if q.said == "" {
+        say(
+          "What the table says has only been reckoned from the draft. Whether the mirrors and vanes do it can be proved.",
+          14.0, u.t.faint, 8.0
+        )
+      }
+      if q.said != "" {
+        say(q.said, 14.5, if q.good then u.t.verdigris else u.t.madder, 2.0)
+        if q.n > 0 {
+          if Ui.link(
+            u, Font.text, 14.5, l, cy + px(u, 14.0), "It stands in the library now", u.t.indigo
+          ) { Shell.go(if q.good then "warp:woven#woven_does" else "warp:woven") }
+          cy = cy + px(u, 22.0)
+          if q.good {
+            if Ui.link(
+              u, Font.text, 14.5, l, cy + px(u, 14.0), "Ask a second kernel", u.t.indigo
+            ) { Shell.go("lens:trial-second") }
+            cy = cy + px(u, 22.0)
+          }
+          cy = cy + px(u, 6.0)
+        }
+      }
+    }
+    Ui.hline(u, l, cy, w, u.t.line); cy = cy + px(u, 8.0)
+    Ui.label(u, Font.italic, 14.0, l, cy + px(u, 14.0), "Wishes", u.t.faint)
+    cy = cy + px(u, 24.0)
+    for i in -1..len(wishes) {
+      let on = i == h.which
+      if Ui.link(
+        u, if on then Font.bold else Font.text, 14.5, l, cy + px(u, 14.0),
+        if i < 0 then "None: weave what you like" else (wishes[i]).title,
+        if on then u.t.ink else u.t.soft
+      ) { take(h, i); u.again = true }
+      if i >= 0 && solved[i] != 0 {
+        Font.right(
+          u.s, Font.text, 14.0 * u.k, x + sw - pad, cy + px(u, 14.0), "✓", u.t.verdigris
+        )
+      }
+      cy = cy + px(u, 21.5)
+    }
+    cy = cy + px(u, 8.0)
+    for (s, to) in [
+      ("How it is woven", "src:Handloom#plan"),
+      ("What the crosspoints do, proved", "warp:loom#test_flips"),
+      ("The great Loom", "loom")
+    ] {
+      if Ui.link(u, Font.text, 14.5, l, cy + px(u, 14.0), s, u.t.indigo) { Shell.go(to) }
+      cy = cy + px(u, 23.0)
+    }
+    cy - top + px(u, 24.0)
+  })
+}
+fn n_more(h: Hand) -> Bool = !List.is_empty(h.ls)
+
+-- for the photograph: three bits are being added
+fn posed() -> fn() -> () {
+  let h = hand; let (k, ls, v) = (h.k, h.ls, h.v)
+  h.k = 4; h.ls = [#[1, 0, 1, 2], #[1, 0, 2, 0], #[0, 1, 1, 2], #[0, 1, 2, 0]]
+  h.v = #[1, 1, 0, 0]
+  changed(h)
+  for _ in 0..262 { ignore(Light.forth(h.b)) }
+  for i in 0..len(h.b.turned) { h.b.turned[i] = 0.0 }
+  fn() { h.k = k; h.ls = ls; h.v = v; changed(h); h.sc.pos = 0.0; h.sc.goal = 0.0 }
+}
+let started = {
+  Shell.register("Handloom", fn() Shell.Place { title: "The hand loom", view: view }); true
+}
+
+test "what is woven does what the draft says" {
+  let r = Math.rng(7)
+  for n in 0..40 {
+    let k = 2 + Math.below(r, 3)
+    let ls = List.map(List.range(0, 1 + Math.below(r, 5)), fn(_) {
+      let l = Arr.make(k, 0)
+      for _ in 0..Math.below(r, 3) { l[Math.below(r, k)] = 1 }
+      l[Math.below(r, k)] = 2; l
+    })
+    let p = plan(k, ls)
+    for i in 0..1 << k {
+      let v = bits(i, k); let m = weave(p, v, [])
+      match shine(p, m) {
+        Some((x, y, d, _)) => assert(
+          x == 0 && y == p.last && d == 3 && alike(m, weave(p, after(v, ls), [])),
+          "draft ${n}, ${v}: it comes out at ${x}, ${y}"
+        )
+        None => fail("draft ${n}, ${v}: it does not come out")
+      }
+    }
+  }
+}
+test "the wishes can be fulfilled, but for one" {
+  for (i, ls) in [
+    (0, [#[1, 2]]), (1, [#[2, 1], #[1, 2], #[2, 1]]), (2, half_adder),
+    (3, [#[1, 0, 2], #[1, 1, 2], #[0, 1, 2]]), (4, [#[1, 1, 2], #[1, 2, 0], #[2, 0, 0]]),
+    (5, [#[2, 1, 0], #[1, 2, 1], #[2, 1, 0]]),
+    (6, [#[0, 1, 0, 2], #[1, 0, 1, 2], #[1, 0, 2, 0]]),
+    (7, [#[1, 0, 1, 2], #[1, 0, 2, 0], #[0, 1, 1, 2], #[0, 1, 2, 0]])
+  ] {
+    let q = wishes[i]; assert(fits(q, ls) && List.len(ls) == q.least, q.title)
+  }
+  -- how many of the sixteen ways change places, two by two
+  fn pairs(f: fn(Int) -> Int) -> Int {
+    var n = 0
+    for v in 0..16 { assert(f(f(v)) == v, "not two by two"); if f(v) > v { n += 1 } }
+    n
+  }
+  for t in 0..4 { for a in 0..4 { for b in 0..4 { if t != a && t != b {
+    for c in [[], [a], [a, b]] {
+      let n = pairs(fn(v) { let w = bits(v, 4); turn(w, Gate { t: t, c: c }); number(w) })
+      assert(n & 1 == 0, "a gate that exchanges ${n} pairs")
+    }
+  } } } }
+  assert(pairs((wishes[8]).f) == 1, "the last wish")
+}
+test "the kernel goes with the light, and notices when something is wrong" {
+  let h = Hand {
+    ..hand, k: 2, ls: [#[1, 2]], v: #[0, 0], wrong: [], p: plan(2, [#[1, 2]]), which: -1,
+    sc: Ui.new_scroll(), ps: Ui.new_scroll()
+  }
+  fn asked() -> Proof { prove(h); while h.proof.on { go_on(h) }; h.proof }
+  let q = asked(); assert(q.good && Arr.to_list(q.marks) == [1, 1, 1, 1], q.said)
+  -- the mirror at the right edge that sends the light back; and a vane besides
+  let (x, y, c) = List.head(h.p.mirrors); spoil(h, x, y)
+  assert(h.wrong == [(x, y, 3 - c)], "another cell was changed"); let q = asked()
+  assert(
+    !q.good && List.contains(Arr.to_list(q.marks), 2), "a cloth with a hole in it is accepted"
+  )
+  assert(Str.contains(q.said, values(h.v)), "the refused case is not on the loom")
+  let v = unwrap(List.find(h.p.pieces, fn(q) q.kind == 1), "no CALL"); spoil(h, v.x, v.y)
+  assert(List.len(h.wrong) == 2 && !(asked()).good, "a cloth with two holes in it is accepted")
+  spoil(h, v.x, v.y); spoil(h, x, y)
+  assert(List.is_empty(h.wrong), "what was turned back is not as it was")
+  for m in 1..11 { assert(turned(m) != m && turned(turned(m)) == m, "matter ${m}") }
+  match Warp.page(page) { Some(p) => Warp.update(p, ""), None => () }
+}

@@ -1,0 +1,20 @@
+Penelope contains some work of others.
+
+The stars. Positions, names and figures come from d3-celestial, and go back to the Hipparcos catalogue.
+    Copyright (c) 2015, Olaf Frohn. BSD 3-Clause licence.
+
+Sun, moon and planets. The series are VSOP87 by P. Bretagnon and G. Francou, and the tables of chapter 47
+of Jean Meeus, Astronomical Algorithms, after J. Chapront and M. Chapront-Touzé. They were taken from the
+package astronomia.
+    Copyright (c) 2013 Sonia Keys. Copyright (c) 2016 Commenthol. MIT licence.
+
+Both licences stand in full in book/licences.txt, which is the page "Licences" of the book inside Penelope.
+
+Homer. Some hundred lines of the Odyssey and eight of the Iliad are quoted in Greek, as they stand in the
+Perseus Digital Library, https://www.perseus.tufts.edu/ (CC BY-SA 4.0). The translations are Penelope's own.
+    Homer. The Odyssey with an English Translation. Edited by A. T. Murray. London: William Heinemann;
+    New York: G. P. Putnam's Sons, 1919.
+    Homer. Homeri Opera. Edited by David B. Monro and Thomas W. Allen. 3rd edition. Oxford: Clarendon
+    Press, 1908-1920.
+    Both texts: https://github.com/PerseusDL/canonical-greekLit (tlg0012.tlg002.perseus-grc2 and
+    tlg0012.tlg001.perseus-grc2).

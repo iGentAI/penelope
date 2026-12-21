@@ -1,0 +1,82 @@
+-- Sound: strings that are plucked, mixed into a stretch of memory that the world outside plays.
+let rate = 32000
+let most = 4096                                  -- frames in one stretch at most
+-- each word holds a left and a right 16-bit sample (and two spare ones)
+let out = Arr.raw(most + 2, 0)
+let mix_l = Arr.raw(most, 0.0)
+let mix_r = Arr.raw(most, 0.0)
+
+-- A string is a row of samples that runs in a circle and is smoothed a little every time round
+-- (Karplus and Strong). A note can also be played from its end to its beginning.
+type Voice = {
+  line: Array<Float>, mut size: Int, mut at: Int, mut left: Int, mut gain: Float,
+  mut pan: Float, mut keep: Float, mut last: Float, mut whole: Array<Float>, mut back: Bool
+}
+let voices = Arr.init(14, fn(_) Voice {
+  line: Arr.raw(1024, 0.0), size: 1, at: 0, left: 0, gain: 0.0, pan: 0.5, keep: 0.0, last: 0.0,
+  whole: #[], back: false
+})
+var next_voice = 0
+let noise = Math.rng(88)
+var owed = 0.0                                   -- time for which nothing has been made yet
+var quiet = 0.0                                  -- how long nothing has sounded
+-- whoever else wants to add something to the next n samples
+var others: fn(Int) -> () = fn(n) ()
+
+fn string(v: Voice, freq: Float, dull: Float) { -- set a string in motion
+  let n = clamp(round(float(rate) / freq), 8, 1023); v.size = n; v.at = 0; v.last = 0.0
+  var s = 0.0; var sum = 0.0
+  for i in 0..n {
+    s = s * dull + (1.0 - dull) * Math.between(noise, -1.0, 1.0); v.line[i] = s; sum = sum + s
+  }
+  sum = sum / float(n); var top = 0.001
+  for i in 0..n { v.line[i] = v.line[i] - sum; top = fmax(top, fabs(v.line[i])) }
+  for i in 0..n { v.line[i] = v.line[i] / top }
+}
+fn tick(v: Voice) -> Float {
+  let x = v.line[v.at]; let y = v.keep * (0.5 * x + 0.5 * v.last); v.last = x; v.line[v.at] = y
+  v.at = if v.at + 1 >= v.size then 0 else v.at + 1; x
+}
+fn pluck(freq: Float, gain: Float, pan: Float, secs: Float, back: Bool) {
+  let v = voices[next_voice]; next_voice = (next_voice + 1) % len(voices); string(v, freq, 0.55)
+  v.gain = gain; v.pan = pan; v.back = back; v.left = trunc(secs * float(rate))
+  v.keep = Math.pow(0.001, 1.0 / (freq * secs * 1.3))
+  if back {
+    let n = v.left; let w = Arr.raw(n, 0.0)
+    for i in 0..n { w[n - 1 - i] = tick(v) }
+    v.whole = w
+  }
+  quiet = 0.0
+}
+fn silence() { for v in voices { v.left = 0; v.whole = #[] } }
+-- make what sounds during the next dt seconds and hand it over
+fn flow(dt: Float) {
+  owed = owed + dt; let n = min(most, trunc(owed * float(rate)))
+  if n < 32 { return () }
+  owed = if n == most then 0.0 else owed - float(n) / float(rate); quiet = quiet + dt
+  if quiet > 6.0 { return () }
+  for i in 0..n { mix_l[i] = 0.0; mix_r[i] = 0.0 }
+  for v in voices { if v.left > 0 {
+    let k = min(n, v.left); let gl = v.gain * @sqrt(1.0 - v.pan); let gr = v.gain * @sqrt(v.pan)
+    let total = len(v.whole)
+    for i in 0..k {
+      let x = if v.back then v.whole[total - v.left + i] else tick(v)
+      let f = fmin(1.0, float(v.left - i) * 0.002); mix_l[i] = mix_l[i] + x * gl * f
+      mix_r[i] = mix_r[i] + x * gr * f
+    }
+    v.left = v.left - k; if v.left == 0 { v.whole = #[] }
+  } }
+  let f = others; f(n)
+  let p = Mem.addr(out) + 8
+  for i in 0..n { @st32(p + 4 * i, 0, (level(mix_l[i]) & 0xFFFF) | (level(mix_r[i]) << 16)) }
+  Out.sound(p, n, rate)
+}
+-- loud things are pressed together, not cut off
+fn level(x: Float) -> Int {
+  let y = x / (1.0 + fabs(x) * 0.6); clamp(round(y * 30000.0), -32000, 32000)
+}
+-- steps of a scale: 0 is the root
+fn note(root: Float, scale: Array<Int>, step: Int) -> Float {
+  let n = len(scale); let o = fdiv(step, n)
+  root * Math.pow(2.0, float(o) + float(scale[mod(step, n)]) / 12.0)
+}

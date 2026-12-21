@@ -1,0 +1,24 @@
+-- A growable byte buffer for building strings.
+
+type Buf = { mut n: Int, mut b: Bytes }
+
+fn new() -> Buf = Buf { n: 0, b: Str.bytes(64) }
+fn reserve(b: Buf, k: Int) {
+  if b.n + k > len(b.b) {
+    let c = Str.bytes(max(len(b.b) * 2, b.n + k))
+    @copy(@cast(c) + 8, @cast(b.b) + 8, b.n)
+    b.b = c
+  }
+}
+fn byte(b: Buf, c: Int) { if b.n == len(b.b) { reserve(b, 1) }; b.b[b.n] = c; b.n = b.n + 1 }
+fn str(b: Buf, s: String) {
+  let k = len(s)
+  reserve(b, k)
+  @copy(@cast(b.b) + 8 + b.n, @cast(s) + 8, k)
+  b.n = b.n + k
+}
+fn int(b: Buf, x: Int) { str(b, Str.of_int(x)) }
+fn char(b: Buf, c: Int) { if c < 128 { byte(b, c) } else { str(b, Str.of_char(c)) } }
+fn size(b: Buf) -> Int = b.n
+fn clear(b: Buf) { b.n = 0 }
+fn to_str(b: Buf) -> String = Str.sub(@cast(b.b), 0, b.n)

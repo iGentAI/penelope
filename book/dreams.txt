@@ -1,0 +1,34 @@
+# Dreams
+
+> δοιαὶ γάρ τε πύλαι ἀμενηνῶν εἰσὶν ὀνείρων·
+> αἱ μὲν γὰρ κεράεσσι τετεύχαται, αἱ δ’ ἐλέφαντι.
+>
+> For there are two gates of the strengthless dreams: one is made of horn, and one of ivory. — *Odyssey* 19.562
+
+Penelope says this to a stranger, who is Odysseus, and she does not know it. She has dreamt that her husband will come home. What passes through the gate of ivory, she says, was only a dream. What passes through the gate of horn comes true.
+
+## A machine that plays another
+
+In 1936 Alan Turing described a machine that can do what any other machine does, if one gives it a description of that machine to read. Every computer since then is of this kind. So is the Loom. That is easily said, and here it can be tried.
+
+There is a [program](src:Dream#run) of some two hundred lines in here that plays the Loom. It reads an instruction, does what it says, and goes on to the next. It keeps the memory of the machine that it plays in its own memory, page by page. What it plays can be anything that runs on such a machine. The nearest thing at hand is: all of this.
+
+[Fall asleep](world:Dream), and everything there is in here is copied in one instant. The copy goes on in its frame. It has its own programs, its own library, its own time, and you can go in.
+
+## How exact a dream is
+
+The same ninety things were done in a dream and awake: pages turned, stars looked at, theorems proved again, programs written, a stack made to overflow. After each of them both had made the same number of steps, 775 million in the end, and all 256 million bytes of memory were the same.
+
+So nothing in the dream can find out that it is one. It could ask how late it is, but the time comes from outside, as it does here.^[Everything that you do comes from outside, too. It comes to the dream through this universe, and to this universe through a browser. Whether there is something outside of *that* has been asked before.]
+
+One instruction in the dream costs fifteen out here. In the dream one can fall asleep once more, and then it costs two hundred and thirty. For a third dream there is not enough room.
+
+## The two gates
+
+A dream that leaves by the gate of ivory is gone. Its memory is given back.
+
+If you send it through the gate of horn, it takes the place of what there is. Every page of its memory is put where it belongs out here, over what was there before. This has to be done with some care, as the pages of the dream lie scattered over the very memory they are to replace. They are moved along chains: a page can be written as soon as nothing that lies in it is still needed. Where a chain closes to a ring, one page is lifted out, the others move on, and it is put down in the last gap. The [program](src:Dream#come_true) that does this must not be swept away by it; so it looks back first to see whether all who are waiting for it are known to the dream as well.
+
+Then the first thing happens in the new universe: it is told how large its window is. It has lived through everything you did in there, and nothing you did out here since you fell asleep.
+
+Even that can be undone. A dream that comes true is one moment on the thread of time, with a flag on it.

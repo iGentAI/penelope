@@ -1,0 +1,35 @@
+-- Mutable hash tables with integer keys.
+
+type Ints<v> = { mut n: Int, mut keys: Array<Int>, mut vals: Array<v>, mut used: Array<Int> }
+
+fn new() -> Ints<v> =
+  Ints { n: 0, keys: Arr.raw(16, 0), vals: Arr.make(16, @cast(0)), used: Arr.raw(16, 0) }
+fn slot(t: Ints<v>, k: Int) -> Int {
+  let m = len(t.keys) - 1; let h = k * -7046029254386353131
+  var i = (h >>> 40) & m
+  while t.used[i] != 0 && t.keys[i] != k { i = (i + 1) & m }
+  i
+}
+fn has(t: Ints<v>, k: Int) -> Bool = t.used[slot(t, k)] != 0
+fn get(t: Ints<v>, k: Int) -> Option<v> {
+  let i = slot(t, k); if t.used[i] != 0 then Some(t.vals[i]) else None
+}
+fn find(t: Ints<v>, k: Int, d: v) -> v {
+  let i = slot(t, k); if t.used[i] != 0 then t.vals[i] else d
+}
+fn put(t: Ints<v>, k: Int, x: v) {
+  let i = slot(t, k)
+  if t.used[i] != 0 { t.vals[i] = x }
+  else {
+    t.used[i] = 1; t.keys[i] = k; t.vals[i] = x; t.n = t.n + 1
+    if t.n * 2 > len(t.keys) {
+      let ks = t.keys; let vs = t.vals; let us = t.used; let m = len(ks) * 2
+      t.keys = Arr.raw(m, 0); t.vals = Arr.make(m, @cast(0)); t.used = Arr.raw(m, 0); t.n = 0
+      for j in 0..len(ks) { if us[j] != 0 { put(t, ks[j], vs[j]) } }
+    }
+  }
+}
+fn clear(t: Ints<v>) { t.n = 0; Arr.fill(t.used, 0); Arr.fill(t.vals, @cast(0)) }
+fn each(t: Ints<v>, f: fn(Int, v) -> b) {
+  for i in 0..len(t.keys) { if t.used[i] != 0 { f(t.keys[i], t.vals[i]) } }
+}

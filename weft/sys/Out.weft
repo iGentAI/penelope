@@ -1,0 +1,45 @@
+-- What the universe says to the world outside: requests left in memory for the host to read
+-- after each moment. Nothing here changes the course of the universe.
+--   0x240 wants frames   0x248 cursor shape   0x250 a text is being touched
+--   0x278 number of requests   0x280.. requests (6 words each)
+
+-- what has to be put away again as soon as the world outside has had a look at it
+var afterwards: Option<fn() -> ()> = None
+fn begin() {
+  match afterwards { Some(f) => { afterwards = None; f() }, None => () }
+  Mem.poke(0x240, 0); Mem.poke(0x248, 0); Mem.poke(0x250, 0); Mem.poke(0x278, 0)
+}
+fn frames(on: Bool) { if on { Mem.poke(0x240, 1) } }
+fn cursor(k: Int) { Mem.poke(0x248, k) }
+-- the pointer is on a text that takes letters: a telephone may show its keyboard
+fn typing() { Mem.poke(0x250, 1) }
+fn send(cmd: Int, a: Int, b: Int, c: Int, s: String) {
+  let n = Mem.peek(0x278)
+  if n < 12 {
+    let p = 0x280 + 48 * n; Mem.poke(p, cmd); Mem.poke(p + 8, a); Mem.poke(p + 16, b)
+    Mem.poke(p + 24, c); Mem.poke(p + 32, @cast(s)); Mem.poke(0x278, n + 1)
+  }
+}
+fn copy(s: String) = send(1, 0, 0, 0, s)              -- put text on the clipboard
+fn save(name: String, s: String) { send(2, 0, 0, 0, name); send(3, 0, 0, 0, s) } -- offer a file
+-- ask the lens (the viewer) to go somewhere: x, y in pixels of the plane, scale in screen
+-- pixels per plane pixel times 1000
+fn gaze(x: Int, y: Int, scale: Int) = send(4, x, y, scale, "")
+-- named places: "law", "loom", "cloth", "home"
+fn lens(what: String) = send(5, 0, 0, 0, what)
+-- play n frames at addr, each a left and a right 16-bit sample
+fn sound(addr: Int, n: Int, rate: Int) = send(6, addr, n, rate, "")
+fn full(on: Bool) = send(7, if on then 1 else 0, 0, 0, "")
+-- let the lens go to the vane that holds this bit
+fn vane(addr: Int, bit: Int) = send(9, addr, bit, 0, "")
+-- a flag on the thread of time, where this moment ends
+fn flag(s: String) = send(8, 0, 0, 0, s)
+-- back to the moment after which n more things have happened
+fn back(n: Int) = send(12, n, 0, 0, "")
+-- a picture to be kept as a file: w x h dots at addr, `stride` to a row
+fn picture(addr: Int, w: Int, h: Int, stride: Int, name: String) =
+  send(13, addr, w | (h << 16), stride, name)
+-- where one is now, and what stands there, for those who cannot see it
+fn words(s: String) = send(10, 0, 0, 0, s)
+-- something short that somebody who cannot see should be told at once
+fn tell(s: String) = send(11, 0, 0, 0, s)

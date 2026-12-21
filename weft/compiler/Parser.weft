@@ -1,0 +1,466 @@
+-- Tokens to syntax trees: a hand-written recursive descent parser.
+import Ast (..)
+
+type P = { file: String, src: String, mut toks: Array<Token>, mut i: Int, mut norec: Bool }
+
+fn cur(p: P) -> Token = p.toks[p.i]
+fn describe(t: Token) -> String = match t.t {
+  TkInt(n) => Str.of_int(n), TkFloat(s) => s, TkStr(_) => "a string", TkId(s) => s, TkUp(s) => s
+  TkOp(s) => "`" ++ s ++ "`", TkEof => "the end of the text"
+}
+fn perr(p: P, pos: Int, msg: String) -> a = error_at(p.file, p.src, pos, msg)
+fn is(p: P, s: String) -> Bool = match cur(p).t { TkOp(o) => o == s, _ => false }
+fn peek_is(p: P, k: Int, s: String) -> Bool = if p.i + k >= len(p.toks) then false
+  else match p.toks[p.i + k].t { TkOp(o) => o == s, _ => false }
+fn next(p: P) -> Token { let t = cur(p); p.i = p.i + 1; t }
+fn eat(p: P, s: String) -> Bool = if is(p, s) { p.i = p.i + 1; true } else { false }
+fn need(p: P, s: String) -> Int {
+  let t = cur(p)
+  if !eat(p, s) { perr(p, t.pos, Str.concat(["expected `", s, "` but found ", describe(t)])) }
+  t.pos
+}
+fn need_id(p: P) -> String {
+  let t = next(p)
+  match t.t { TkId(s) => s, _ => perr(p, t.pos, "expected a name but found " ++ describe(t)) }
+}
+fn need_up(p: P) -> String {
+  let t = next(p)
+  match t.t {
+    TkUp(s) => s, _ => perr(p, t.pos, "expected a capitalised name but found " ++ describe(t))
+  }
+}
+fn is_up(p: P) -> Bool = match cur(p).t { TkUp(_) => true, _ => false }
+fn is_id(p: P) -> Bool = match cur(p).t { TkId(_) => true, _ => false }
+fn with_rec(p: P, flag: Bool, f: fn() -> a) -> a {
+  let s = p.norec; p.norec = flag; let r = f(); p.norec = s; r
+}
+-- items separated by commas up to a closing token (which is consumed)
+fn commas(p: P, close: String, f: fn() -> a) -> List<a> {
+  var r = []
+  while !is(p, close) { r = [f(), ..r]; if !eat(p, ",") { break } }
+  need(p, close)
+  List.rev(r)
+}
+
+fn parse(file: String, src: String) -> List<Item> {
+  let p =
+    P { file: file, src: src, toks: Lexer.lex(file, src, 0, len(src)), i: 0, norec: false }
+  var r = []
+  while cur(p).t != TkEof { r = [item(p), ..r] }
+  List.rev(r)
+}
+fn parse_expr(file: String, src: String) -> Expr {
+  let p =
+    P { file: file, src: src, toks: Lexer.lex(file, src, 0, len(src)), i: 0, norec: false }
+  let e = block_body(p, p.toks[0].pos)
+  if cur(p).t != TkEof { perr(p, cur(p).pos, "unexpected " ++ describe(cur(p))) }
+  e
+}
+fn end_pos(p: P) -> Int = if p.i == 0 then 0 else p.toks[p.i - 1].pos
+
+fn item(p: P) -> Item {
+  let t = cur(p); let pos = t.pos
+  if eat(p, "import") {
+    let m = need_up(p); var names = []; var all = false
+    if is(p, "(") && !cur(p).nl {
+      next(p)
+      if eat(p, "..") { all = true; need(p, ")") }
+      else {
+        names = commas(p, ")", fn() {
+          let t = next(p)
+          match t.t { TkId(s) => s, TkUp(s) => s, _ => perr(p, t.pos, "expected a name") }
+        })
+      }
+    }
+    return MImport(pos, m, names, all)
+  }
+  if eat(p, "type") { return type_decl(p, pos) }
+  if is(p, "let") || is(p, "var") {
+    let mutable = is(p, "var"); next(p)
+    let name = need_id(p)
+    let ann = if eat(p, ":") then Some(ty(p)) else None
+    need(p, "="); let e = expr(p)
+    return MLet(pos, name, ann, e, mutable, end_pos(p))
+  }
+  if eat(p, "fn") {
+    let name = need_id(p); let f = fn_rest(p, pos, name); return MFn(pos, name, f, end_pos(p))
+  }
+  if eat(p, "test") {
+    let t = next(p)
+    match t.t {
+      TkStr([PText(s)]) => return MTest(pos, s, block(p))
+      _ => perr(p, t.pos, "expected the name of the test")
+    }
+  }
+  perr(p, pos, "expected a definition but found " ++ describe(t))
+}
+
+fn tparams(p: P) -> List<String> = if eat(p, "<") then commas(p, ">", fn() need_id(p)) else []
+
+fn type_decl(p: P, pos: Int) -> Item {
+  let name = need_up(p); let ps = tparams(p)
+  need(p, "=")
+  if is(p, "{") {
+    next(p); var fs = []
+    while !is(p, "}") {
+      let m = eat(p, "mut"); let n = need_id(p)
+      need(p, ":"); fs = [(n, m, ty(p)), ..fs]; eat(p, ",")
+    }
+    need(p, "}")
+    return MRec(pos, name, ps, List.rev(fs))
+  }
+  if is(p, "|") || (is_up(p) && (peek_is(p, 1, "(") || peek_is(p, 1, "|"))) {
+    eat(p, "|"); var cs = []
+    loop {
+      let c = need_up(p)
+      let args = if is(p, "(") && !cur(p).nl { next(p); commas(p, ")", fn() ty(p)) } else { [] }
+      cs = [(c, args), ..cs]
+      if !eat(p, "|") { break }
+    }
+    return MAdt(pos, name, ps, List.rev(cs))
+  }
+  MAlias(pos, name, ps, ty(p))
+}
+
+fn ty(p: P) -> TyE {
+  let pos = cur(p).pos
+  if eat(p, "fn") {
+    need(p, "("); let args = commas(p, ")", fn() ty(p)); need(p, "->"); return AFun(args, ty(p))
+  }
+  if eat(p, "(") { return match commas(p, ")", fn() ty(p)) { [t] => t, ts => ATup(ts) } }
+  if is_id(p) { return AVar(need_id(p)) }
+  var name = need_up(p); var m = ""
+  if is(p, ".") && (match p.toks[p.i + 1].t {
+    TkUp(_) => true, _ => false
+  }) { next(p); m = name; name = need_up(p) }
+  var args = []
+  if eat(p, "<") {
+    while !is(p, ">") && !is(p, ">>") && !is(p, ">>>") {
+      args = [ty(p), ..args]; if !eat(p, ",") { break }
+    }
+    close_angle(p)
+  }
+  ACon(pos, m, name, List.rev(args))
+}
+fn close_angle(p: P) {
+  let t = cur(p)
+  if eat(p, ">") { return () }
+  let rest =
+    if is(p, ">>") then ">" else if is(p, ">>>") then ">>" else perr(p, t.pos, "expected `>`")
+  p.toks[p.i] = Token { t: TkOp(rest), pos: t.pos + 1, nl: false, sp: false }
+}
+
+fn param(p: P) -> Param {
+  let q = pattern(p); Param { ppat: q, pann: if eat(p, ":") then Some(ty(p)) else None }
+}
+fn mkfn(pos: Int, name: String, ps: List<Param>, ret: Option<TyE>, body: Expr) -> Fn =
+  Fn {
+    fnpos: pos, fnname: name, params: ps, ret: ret, body: body, caps: [], fdepth: 0,
+    selfl: None, fslot: -1, fvalue: false
+  }
+fn fn_rest(p: P, pos: Int, name: String) -> Fn {
+  need(p, "("); let ps = commas(p, ")", fn() param(p))
+  let ret = if eat(p, "->") then Some(ty(p)) else None
+  let body = if is(p, "{") then block(p) else { need(p, "="); expr(p) }
+  mkfn(pos, name, ps, ret, body)
+}
+
+fn block(p: P) -> Expr {
+  let pos = need(p, "{")
+  let e = block_body(p, pos)
+  need(p, "}")
+  e
+}
+fn block_body(p: P, pos: Int) -> Expr = with_rec(p, false, fn() {
+  var ss = []
+  while !is(p, "}") && cur(p).t != TkEof {
+    if eat(p, ";") { continue }
+    ss = [stmt(p), ..ss]
+    let t = cur(p)
+    if !is(p, "}") && !is(p, ";") && !t.nl {
+      perr(p, t.pos, "expected a new line or `;` before " ++ describe(t))
+    }
+  }
+  mk(pos, EBlock(List.rev(ss)))
+})
+fn stmt(p: P) -> Stmt {
+  let pos = cur(p).pos
+  if eat(p, "let") {
+    let q = pattern(p); let ann = if eat(p, ":") then Some(ty(p)) else None
+    need(p, "="); return SLet(pos, q, ann, expr(p), false)
+  }
+  if eat(p, "var") {
+    let q = mkp(cur(p).pos, PVar(need_id(p)))
+    let ann = if eat(p, ":") then Some(ty(p)) else None
+    need(p, "="); return SLet(pos, q, ann, expr(p), true)
+  }
+  if is(p, "fn") && (match p.toks[p.i + 1].t { TkId(_) => true, _ => false }) {
+    next(p); let np = cur(p).pos; let name = need_id(p)
+    return SFn(pos, mkp(np, PVar(name)), fn_rest(p, pos, name))
+  }
+  SExpr(assign(p))
+}
+fn assign(p: P) -> Expr {
+  let e = expr(p); let t = cur(p)
+  if t.nl { return e }
+  match t.t {
+    TkOp("=") => { next(p); mk(t.pos, EAssign(e, expr(p))) }
+    TkOp("+=") => compound(p, e, t.pos, "+")
+    TkOp("-=") => compound(p, e, t.pos, "-")
+    TkOp("*=") => compound(p, e, t.pos, "*")
+    TkOp("/=") => compound(p, e, t.pos, "/")
+    _ => e
+  }
+}
+fn compound(p: P, e: Expr, pos: Int, op: String) -> Expr {
+  next(p); let r = expr(p); mk(pos, EAssign(e, mk(pos, EBin(op, mk(e.pos, e.k), r))))
+}
+
+fn expr(p: P) -> Expr = bin(p, 1)
+-- binary operators: (precedence, 1 left | 2 right | 3 none)
+fn prec(op: String) -> (Int, Int) = match op {
+  "|>" => (1, 1), "||" => (2, 1), "&&" => (3, 1)
+  "==" => (4, 3), "!=" => (4, 3), "<" => (4, 3), "<=" => (4, 3), ">" => (4, 3), ">=" => (4, 3)
+  "++" => (5, 2), "|" => (6, 1), "^" => (6, 1), "&" => (7, 1)
+  "<<" => (8, 1), ">>" => (8, 1), ">>>" => (8, 1)
+  "+" => (9, 1), "-" => (9, 1), "*" => (10, 1), "/" => (10, 1), "%" => (10, 1)
+  _ => (0, 0)
+}
+fn bin(p: P, lev: Int) -> Expr {
+  var a = unary(p)
+  loop {
+    let t = cur(p)
+    match t.t {
+      TkOp(op) => {
+        let (pr, assoc) = prec(op)
+        if pr < lev || pr == 0 { return a }
+        if t.nl && op == "-" && !p.toks[p.i + 1].sp { return a }
+        next(p)
+        let b = bin(p, if assoc == 2 then pr else pr + 1)
+        if op == "|>" {
+          a = match b.k {
+            ECall(f, args) => mk(b.pos, ECall(f, [a, ..args])), _ => mk(b.pos, ECall(b, [a]))
+          }
+        }
+        else { a = mk(t.pos, EBin(op, a, b)) }
+        if assoc == 3 {
+          match cur(p).t {
+            TkOp(o2) => {
+              let (q, _) = prec(o2)
+              if q == 4 { perr(p, cur(p).pos, "comparisons cannot be chained") }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => return a
+    }
+  }
+}
+fn unary(p: P) -> Expr {
+  let t = cur(p)
+  if eat(p, "-") {
+    let a = unary(p)
+    return match a.k {
+      EInt(n) => mk(t.pos, EInt(-n))
+      EFloat(s) => mk(t.pos, EFloat(if s[0] == '-' then Str.from(s, 1) else "-" ++ s))
+      _ => mk(t.pos, EUn("-", a))
+    }
+  }
+  if eat(p, "!") { return mk(t.pos, EUn("!", unary(p))) }
+  if eat(p, "~") { return mk(t.pos, EUn("~", unary(p))) }
+  postfix(p, primary(p))
+}
+fn args(p: P) -> List<Expr> = with_rec(p, false, fn() commas(p, ")", fn() expr(p)))
+fn postfix(p: P, e0: Expr) -> Expr {
+  var e = e0
+  loop {
+    let t = cur(p)
+    if is(p, "(") && !t.nl { next(p); e = mk(t.pos, ECall(e, args(p))) }
+    else if is(p, "[") && !t.nl {
+      next(p); let i = with_rec(p, false, fn() expr(p)); need(p, "]")
+      e = mk(t.pos, EIndex(e, i))
+    }
+    else if is(p, ".") {
+      next(p); let n = next(p)
+      match n.t {
+        TkInt(i) => { e = mk(t.pos, EProj(e, i)) }
+        TkId(f) => { e = mk(n.pos, EField(e, f)) }
+        _ => perr(p, n.pos, "expected a field name")
+      }
+    }
+    else { return e }
+  }
+}
+
+fn primary(p: P) -> Expr {
+  let t = next(p); let pos = t.pos
+  match t.t {
+    TkInt(n) => mk(pos, EInt(n))
+    TkFloat(s) => mk(pos, EFloat(s))
+    TkStr([PText(s)]) => mk(pos, EStr(s))
+    TkStr(parts) => mk(pos, EInterp(List.map(parts, fn(x) match x {
+      PText(s) => mk(pos, EStr(s)), PCode(a, b) => sub_expr(p, a, b)
+    })))
+    TkId(s) => mk(pos, EVar("", s))
+    TkUp(s) => upper(p, pos, s)
+    TkOp(o) => keyword(p, pos, o)
+    TkEof => perr(p, pos, "unexpected end of the text")
+  }
+}
+fn sub_expr(p: P, a: Int, b: Int) -> Expr {
+  let q =
+    P { file: p.file, src: p.src, toks: Lexer.lex(p.file, p.src, a, b), i: 0, norec: false }
+  let e = expr(q)
+  if cur(q).t != TkEof { perr(q, cur(q).pos, "unexpected text in interpolation") }
+  e
+}
+fn upper(p: P, pos: Int, s: String) -> Expr {
+  var m = ""; var name = s
+  if is(p, ".") && !cur(p).sp {
+    match p.toks[p.i + 1].t {
+      TkId(v) => { next(p); next(p); return mk(pos, EVar(s, v)) }
+      TkUp(c) => { next(p); next(p); m = s; name = c }
+      _ => ()
+    }
+  }
+  if is(p, "{") && !p.norec && !cur(p).nl {
+    next(p); var base = None; var fs = []
+    with_rec(p, false, fn() {
+      while !is(p, "}") {
+        if eat(p, "..") { base = Some(expr(p)) }
+        else {
+          let np = cur(p).pos; let n = need_id(p)
+          fs = [(n, if eat(p, ":") then expr(p) else mk(np, EVar("", n))), ..fs]
+        }
+        if !eat(p, ",") && !cur(p).nl { break }
+      }
+    })
+    need(p, "}")
+    return mk(pos, ERec(m, name, base, List.rev(fs)))
+  }
+  mk(pos, ECtor(m, name))
+}
+fn keyword(p: P, pos: Int, o: String) -> Expr = match o {
+  "true" => mk(pos, EBool(true))
+  "false" => mk(pos, EBool(false))
+  "@" => { let n = need_id(p); need(p, "("); mk(pos, EPrim(n, args(p))) }
+  "(" => {
+    let es = with_rec(p, false, fn() commas(p, ")", fn() {
+      let e = expr(p); if eat(p, ":") then mk(pos, EAnn(e, ty(p))) else e
+    }))
+    match es { [e] => e, _ => mk(pos, ETuple(es)) }
+  }
+  "[" => { let (es, tl) = elements(p); mk(pos, EList(es, tl)) }
+  "#[" => { let (es, _) = elements(p); mk(pos, EArr(es)) }
+  "{" => { p.i = p.i - 1; block(p) }
+  "fn" => {
+    need(p, "("); let ps = commas(p, ")", fn() param(p))
+    let ret = if eat(p, "->") then Some(ty(p)) else None
+    mk(pos, EFn(mkfn(pos, "", ps, ret, if is(p, "{") then block(p) else assign(p))))
+  }
+  "if" => {
+    let c = with_rec(p, true, fn() expr(p))
+    if eat(p, "then") {
+      let a = assign(p); mk(pos, EIf(c, a, if eat(p, "else") then Some(assign(p)) else None))
+    }
+    else {
+      let a = block(p)
+      mk(pos, EIf(
+        c, a, if eat(p, "else") then Some(if is(p, "if") then expr(p) else block(p)) else None
+      ))
+    }
+  }
+  "match" => {
+    let e = with_rec(p, true, fn() expr(p)); need(p, "{"); var arms = []
+    with_rec(p, false, fn() {
+      while !is(p, "}") {
+        if eat(p, ",") { continue }
+        let ap = cur(p).pos; let q = pattern(p)
+        let g = if eat(p, "if") then Some(expr(p)) else None
+        need(p, "=>"); arms = [Arm { apos: ap, pat: q, guard: g, body: assign(p) }, ..arms]
+      }
+    })
+    need(p, "}"); mk(pos, EMatch(e, List.rev(arms)))
+  }
+  "while" => { let c = with_rec(p, true, fn() expr(p)); mk(pos, EWhile(c, block(p))) }
+  "loop" => mk(pos, EWhile(mk(pos, EBool(true)), block(p)))
+  "for" => {
+    let q = pattern(p); need(p, "in")
+    let it = with_rec(p, true, fn() {
+      let a = expr(p)
+      if eat(p, "..") { IRange(a, expr(p), false) }
+      else if eat(p, "..=") { IRange(a, expr(p), true) }
+      else { IOver(a) }
+    })
+    mk(pos, EFor(q, it, block(p)))
+  }
+  "return" => mk(pos, EReturn(
+    if cur(p).nl || is(p, "}") || is(p, ",") || is(p, ";") then None else Some(expr(p))
+  ))
+  "break" => mk(pos, EBreak)
+  "continue" => mk(pos, EContinue)
+  _ => perr(p, pos, Str.concat(["unexpected `", o, "`"]))
+}
+fn elements(p: P) -> (List<Expr>, Option<Expr>) = with_rec(p, false, fn() {
+  var es = []; var tl = None
+  while !is(p, "]") {
+    if eat(p, "..") { tl = Some(expr(p)); break }
+    es = [expr(p), ..es]
+    if !eat(p, ",") { break }
+  }
+  need(p, "]")
+  (List.rev(es), tl)
+})
+
+-- ------------------------------------------------------------------ patterns
+fn pattern(p: P) -> Pat {
+  let pos = cur(p).pos; let a = pat_atom(p)
+  if !is(p, "|") { return a }
+  var alts = [a]
+  while eat(p, "|") { alts = [pat_atom(p), ..alts] }
+  mkp(pos, POr(List.rev(alts)))
+}
+fn int_tok(p: P) -> Int {
+  let neg = eat(p, "-"); let t = next(p)
+  match t.t { TkInt(n) => if neg then -n else n, _ => perr(p, t.pos, "expected a number") }
+}
+fn pat_atom(p: P) -> Pat {
+  let t = next(p); let pos = t.pos
+  match t.t {
+    TkOp("_") => mkp(pos, PAny)
+    TkId(s) => if eat(p, "@") then mkp(pos, PAs(s, pat_atom(p))) else mkp(pos, PVar(s))
+    TkOp("-") => { p.i = p.i - 1; mkp(pos, PInt(int_tok(p))) }
+    TkInt(n) => if eat(p, "..=") then mkp(pos, PRange(n, int_tok(p))) else mkp(pos, PInt(n))
+    TkOp("true") => mkp(pos, PBool(true))
+    TkOp("false") => mkp(pos, PBool(false))
+    TkStr([PText(s)]) => mkp(pos, PStr(s))
+    TkOp("(") => match commas(p, ")", fn() pattern(p)) { [q] => q, qs => mkp(pos, PTuple(qs)) }
+    TkOp("[") => {
+      var ps = []; var tl = None
+      while !is(p, "]") {
+        if eat(p, "..") { tl = Some(if is(p, "]") then mkp(pos, PAny) else pattern(p)); break }
+        ps = [pattern(p), ..ps]
+        if !eat(p, ",") { break }
+      }
+      need(p, "]"); mkp(pos, PList(List.rev(ps), tl))
+    }
+    TkUp(s) => {
+      var m = ""; var name = s
+      if is(p, ".") { next(p); m = s; name = need_up(p) }
+      if eat(p, "(") { return mkp(pos, PCtor(m, name, Some(commas(p, ")", fn() pattern(p))))) }
+      if is(p, "{") && !cur(p).nl {
+        next(p); var fs = []
+        while !is(p, "}") {
+          if eat(p, "..") { break }
+          let np = cur(p).pos; let n = need_id(p)
+          fs = [(n, if eat(p, ":") then pattern(p) else mkp(np, PVar(n))), ..fs]
+          if !eat(p, ",") { break }
+        }
+        need(p, "}"); return mkp(pos, PRec(m, name, List.rev(fs)))
+      }
+      mkp(pos, PCtor(m, name, None))
+    }
+    _ => perr(p, pos, Str.concat(["unexpected ", describe(t), " in a pattern"]))
+  }
+}

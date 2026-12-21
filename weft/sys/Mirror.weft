@@ -1,0 +1,315 @@
+-- The mirror. The compiler of this universe compiles itself once more, to a place where nobody
+-- will run it, and every instruction that comes out is held against the one that is running. On
+-- the left what there is, on the right what has just been made.
+import Ui (Ui, px)
+import Infer (World, FnInfo)
+
+-- the yard: memory for code and for things that stay, at the far end of both. The running
+-- programs come there only when everything has been woven anew many times; at every step it is
+-- looked after that they have not. (Where the yard ends the compiler stops by itself.)
+let yard_code = 0x00A80000
+let yard_data = 0x02980000
+fn free() -> Bool = Mem.peek32(0x60) <= yard_code && Mem.peek(0x68) <= yard_data
+-- dots from the middle to the side of the picture, and its rows
+let half = 170
+let rows = 112
+type Look = {
+  -- from: the number of the first word of every function; k: words to a dot
+  mut w: Option<World>, all: Bool, mut todo: List<String>, funs: Vec.Vec<FnInfo>,
+  from: Vec.Vec<Int>, total: Int, k: Int, img: Array<Int>,
+  -- twin: what lies here, and where the same thing lies in the yard; types: where descriptions
+  -- of types lie
+  twin: Ints.Ints<Int>, types: Ints.Ints<Int>,
+  -- n: functions compared
+  mut n: Int, mut words: Int, mut code: Int, mut data: Int, mut odd: List<String>,
+  mut odds: Int, mut time: Float, mut name: String, mut err: String
+}
+var look: Option<Look> = None
+
+fn mods(all: Bool) -> List<String> {
+  -- the modules in their order: up to the last one of the compiler, or all
+  var r = []
+  for n in Dict.keys(Boot.world.mods) {
+    if !List.contains(["Cell", "Asked", "Glass0", "Judged", "Mine"], n) {
+      r = [n, ..r]; if n == "Boot" && !all { return List.rev(r) }
+    }
+  }
+  List.rev(r)
+}
+fn latest(v: Vec.Vec<FnInfo>, m: String) -> List<FnInfo> {
+  -- the functions of a module as it was compiled last
+  var i = Vec.size(v) - 1
+  while i >= 0 && (Vec.get(v, i)).imodn != m { i -= 1 }
+  var r = []; let last = if i < 0 then "" else (Vec.get(v, i)).iname
+  let pos = if i < 0 then 0 else (Vec.get(v, i)).ipos
+  while i >= 0 {
+    let f = Vec.get(v, i)
+    if f.imodn != m || !List.is_empty(r) && f.iname == last && f.ipos == pos { return r }
+    r = [f, ..r]; i -= 1
+  }
+  r
+}
+fn dye(op: Int, t: Ui.Theme) -> Int = if op == 1 then t.faint
+  else if op < 0x10 then t.weld
+  else if op < 0x40 then t.verdigris
+  else if op < 0x60 then t.murex
+  else if op < 0x80 then t.indigo
+  else t.madder
+fn colour(op: Int, t: Ui.Theme) -> Int = Gfx.word(dye(op, t))
+-- words of the instruction at a
+fn size_at(a: Int) -> Int {
+  let w = Mem.peek32(a)
+  match w & 255 { 0x03 => 2, 0x88 => 2, 0x04 => 3, 0x87 => 1 + (w >>> 16), _ => 1 }
+}
+fn paint(l: Look, f: FnInfo, first: Int, right: Bool, t: Ui.Theme) {
+  -- every k-th word of a function becomes a dot, on its side of the picture
+  var i = 0
+  while i < f.isize {
+    let a = f.iaddr + 4 * i; let n = size_at(a); let c = colour(Mem.peek32(a) & 255, t)
+    for j in i..min(f.isize, i + n) {
+      let q = first + j
+      if q % l.k == 0 {
+        let d = q / l.k
+        if d < half * rows {
+          @st32(
+            Mem.addr(l.img) + 8 + 4 * (
+              2 * half * (d / half) + (if right then half + d % half else half - 1 - d % half)
+            ),
+            0, c
+          )
+        }
+      }
+    }
+    i += n
+  }
+}
+fn begin(all: Bool, t: Ui.Theme) -> Look {
+  let funs = Vec.new(); let from = Vec.new(); var n = 0
+  for m in mods(all) {
+    for f in latest(Boot.world.fninfo, m) { Vec.push(funs, f); Vec.push(from, n); n += f.isize }
+  }
+  let w = Infer.new_world(); w.data = yard_data; w.nfun = 1; let dots = half * rows
+  let l = Look {
+    w: Some(w), all: all, todo: mods(all), funs: funs, from: from, total: n,
+    k: max(1, (n + dots - 1) / dots), img: Arr.raw(dots + 1, 0), twin: Ints.new(),
+    types: Ints.new(), n: 0, words: 0, code: yard_code, data: yard_data, odd: [], odds: 0,
+    time: 0.0, name: "", err: ""
+  }
+  for i in 0..2 * dots { @st32(Mem.addr(l.img) + 8 + 4 * i, 0, Gfx.word(t.deep)) }
+  for r in Boot.world.roots { Ints.put(l.types, Mem.addr(r), 1) }
+  for i in 0..Vec.size(funs) { paint(l, Vec.get(funs, i), Vec.get(from, i), false, t) }
+  look = Some(l); l
+}
+
+-- ------------------------------------------------------------------ the same?
+fn twins(l: Look, x: Int, y: Int) -> Bool =
+  match Ints.get(l.twin, x) { Some(z) => z == y, None => false }
+fn bytes_same(x: Int, y: Int, n: Int) -> Bool {
+  for i in 0..n { if Mem.peek8(x + i) != Mem.peek8(y + i) { return false } }; true
+}
+-- Whoever has turned a vane in a program may have made a pointer that leads anywhere. So
+-- nothing is followed that is not known to lead to something: to a text or a function that
+-- stays between lo and hi, or to a description of a type that the compiler has made.
+fn stays(a: Int, lo: Int, hi: Int) -> Bool {
+  if a < lo || a + 16 > hi || a & 7 != 0 { return false }
+  let h = Mem.peek(a)
+  if h & 0xFFFF == 0x100 then a + 8 + (h >>> 32) <= hi else h == 250 | (1 << 32)
+}
+fn thing(l: Look, x: Int, y: Int) -> Bool {
+  -- two pointers: to equal texts, to the same function, or to descriptions of the same type?
+  if x < 0x02A00000 {
+    if !stays(x, 0x02800000, Mem.peek(0x68))
+      || !stays(y, yard_data, l.data) || Mem.peek(x) != Mem.peek(y) { return false }
+    if Mem.peek8(x + 1) == 1 then bytes_same(x + 8, y + 8, Mem.peek(x) >>> 32)
+    else twins(l, Mem.peek32(x + 8), Mem.peek32(y + 8))
+  } else {
+    if !Ints.has(l.types, x) || !Ints.has(l.types, y) { return false }
+    let a: Ast.Ty = @cast(@ptr(x)); let b: Ast.Ty = @cast(@ptr(y))
+    Ast.show_ty(a) == Ast.show_ty(b)
+  }
+}
+fn alike(l: Look, f: FnInfo, g: FnInfo) -> Bool {
+  if f.iname != g.iname
+    || f.isize != g.isize || Mem.peek32(f.iaddr - 4) != Mem.peek32(g.iaddr - 4) { return false }
+  var i = 0
+  while i < f.isize {
+    let a = f.iaddr + 4 * i; let b = g.iaddr + 4 * i; let n = size_at(a)
+    if Mem.peek32(a) != Mem.peek32(b) || i + n > f.isize { return false }
+    if n > 1 && !bytes_same(a + 4, b + 4, 4 * (n - 1)) {
+      -- not the same number, but perhaps the same thing in another place
+      let x = Mem.peek32(a + 4); let y = Mem.peek32(b + 4); let op = Mem.peek32(a) & 255
+      let ok =
+        if op == 0x04 {
+          let h = Mem.peek32(a + 8); let k = Mem.peek32(b + 8)
+          if h == 0x7EED0000 && k == h then thing(l, x, y)
+          else twins(l, x, y) && h == Mem.peek32(x - 8) && k == Mem.peek32(y - 8)
+        }
+        else { (op == 0x03 || op == 0x88) && twins(l, x, y) }
+      if !ok { return false }
+    }
+    i += n
+  }
+  true
+}
+
+-- ------------------------------------------------------------------ making it
+fn next(l: Look, t: Ui.Theme) { -- one more module
+  if !free() { l.err = "there is no room any more for a second copy"; l.todo = []; return () }
+  let w = unwrap(l.w, "it is finished"); let name = List.head(l.todo)
+  l.todo = List.tail(l.todo); l.name = name
+  let m = unwrap(Dict.get(Boot.world.mods, name), name)
+  let cells = [0x60, 0x68, 0x70]; let real = List.map(cells, Mem.peek); let known = w.roots
+  -- the running world has noticed nothing
+  Mem.poke(0x60, l.code); Mem.poke(0x68, w.data)
+  let r = attempt(fn() Compiler.compile(w, name, m.msrc)); l.code = Mem.peek(0x60)
+  l.data = w.data
+  for (c, v) in List.zip(cells, real) { Mem.poke(c, v) }
+  match r { Err(e) => { l.err = e; l.todo = []; return () }, Ok(_) => () }
+  var q = w.roots
+  while Mem.addr(q) != Mem.addr(known) && !List.is_empty(q) {
+    Ints.put(l.types, Mem.addr(List.head(q)), 1); q = List.tail(q)
+  }
+  let made = latest(w.fninfo, name); let old = latest(Boot.world.fninfo, name)
+  for (f, g) in List.zip(old, made) { Ints.put(l.twin, f.iaddr, g.iaddr) }
+  let m2 = unwrap(Dict.get(w.mods, name), name)
+  for n in Dict.keys(m.vals) {
+    match (Dict.get(m.vals, n), Dict.get(m2.vals, n)) {
+      (Some(a), Some(b)) if a.gkind == 1 => Ints.put(l.twin, a.gaddr, b.gaddr), _ => ()
+    }
+  }
+  if List.len(old) != List.len(made) { l.odds = l.odds + 1; l.odd = [name, ..l.odd] }
+  for (f, g) in List.zip(old, made) {
+    if !alike(l, f, g) {
+      l.odds = l.odds + 1
+      if List.len(l.odd) < 4 { l.odd = [Str.concat([name, ".", f.iname]), ..l.odd] }
+    }
+    paint(l, g, Vec.get(l.from, l.n), true, t); l.n = l.n + 1; l.words = l.words + g.isize
+  }
+}
+fn sweep_up(l: Look) {
+  if free() {
+    @fill32(yard_code, 0, (l.code - yard_code) >> 2)
+    @fill32(yard_data, 0, (l.data - yard_data) >> 2)
+  }
+  l.w = None
+}
+
+-- ------------------------------------------------------------------ the exhibit
+fn picture_height(w: Float) -> Float = Math.near(w * float(rows) / float(2 * half))
+fn exhibit(_: String) -> Exhibit.Exhibit = Exhibit.Exhibit {
+  height: fn(w) picture_height(w) + (if w < 520.0 then 122.0 else 78.0), view: view
+}
+fn at_dot(l: Look, dx: Float, dy: Float) -> String {
+  -- the function to which the dot belongs, dx from the middle outwards and dy from above, both
+  -- 0 to 1
+  let q = (trunc(dy * float(rows)) * half + min(half - 1, trunc(dx * float(half)))) * l.k
+  if q >= l.total { return "" }
+  var a = 0; var b = Vec.size(l.from) - 1
+  while a < b {
+    let c = (a + b + 1) / 2; if Vec.get(l.from, c) <= q { a = c } else { b = c - 1 }
+  }
+  let f = Vec.get(l.funs, a); Str.concat([f.imodn, ".", f.iname])
+}
+fn view(u: Ui, x: Float, y: Float, w: Float, h: Float) {
+  let l = match look { Some(l) => l, None => begin(false, u.t) }; let ph = picture_height(w)
+  let busy = !List.is_empty(l.todo) && l.name != ""; let first = l.name == ""
+  if busy {
+    u.anim = true
+    if u.kind == 22 {
+      if l.n > 0 { l.time = l.time + u.cost }
+      var room = 16000
+      while room > 0 && !List.is_empty(l.todo) {
+        room -= len((unwrap(module(List.head(l.todo)), "gone")).msrc); next(l, u.t)
+      }
+      if List.is_empty(l.todo) { sweep_up(l) }
+    }
+  }
+  Gfx.stretch(
+    u.s, Mem.addr(l.img) + 8, 2 * half, 2 * half, rows, trunc(x), trunc(y), trunc(w), trunc(ph)
+  )
+  Ui.fill(u, x + w * 0.5 - px(u, 0.5), y, px(u, 1.0), ph, u.t.paper)
+  let under =
+    if Ui.over(u, x, y, w, ph) then
+      at_dot(l, fmin(1.0, fabs((u.mx - x) / w - 0.5) * 2.0), (u.my - y) / ph)
+    else ""
+  if under != "" { u.cursor = 4 }
+  let by = y + ph + px(u, 12.0)
+  let label =
+    if first then
+      (if l.all then "Compile everything once more" else "Compile the compiler once more")
+    else if l.all then "Only the compiler"
+    else "And everything else that runs here?"
+  if !busy {
+    if Ui.button(u, x, by, label, first) {
+      if first { l.name = "·" } else { ignore(begin(!l.all, u.t)) }; u.again = true
+    }
+  }
+  let count = Str.concat([number(Vec.size(l.funs)), " functions, ", number(l.total), " words"])
+  let say = if l.err != "" { "It has failed: " ++ l.err }
+    else if first {
+      Str.concat([
+        "On the left lies what is running, word by word: ", count,
+        ". The colours tell what the instructions do."
+      ])
+    }
+    else if busy {
+      Str.concat([
+        "making ", if l.n == 0 then List.head(l.todo) else l.name, ": ", number(l.n), " of ",
+        number(Vec.size(l.funs)), " functions"
+      ])
+    }
+    else if l.odds == 0 {
+      Str.concat([
+        count, ": every one the same, but for the addresses at which things lie.",
+        if l.time > 0.0 then " It took " ++ Str.fixed(l.time, 1) ++ " seconds." else ""
+      ])
+    }
+    else {
+      Str.concat([
+        "The mirror is cracked: ", number(l.odds), " of ", number(Vec.size(l.funs)),
+        if l.odds == 1 then " functions has" else " functions have", " come out differently, ",
+        Str.join(List.rev(l.odd), ", "),
+        if l.odds > List.len(l.odd) then " and others." else ".",
+        " What is running was made by another compiler, or somebody has touched it."
+      ])
+    }
+  let slim = w < px(u, 520.0)
+  let tx = if slim || busy then x else x + Ui.button_width(u, label) + px(u, 14.0)
+  let ty = if slim && !busy then by + px(u, 34.0) else by + px(u, 3.0)
+  Desk.prose(
+    u, Font.text, 14.5, tx, ty, x + w - tx, if under != "" then under else say,
+    if under != "" then u.t.indigo
+    else if first || busy then u.t.soft
+    else if l.odds == 0 && l.err == "" then u.t.verdigris
+    else u.t.madder
+  )
+  ()
+}
+fn module(n: String) -> Option<Infer.Mod> = Dict.get(Boot.world.mods, n)
+fn number(n: Int) -> String {
+  if n < 1000 { return Str.of_int(n) }
+  Str.concat([number(n / 1000), ",", Str.pad_left(Str.of_int(n % 1000), 3, '0')])
+}
+let started = { Exhibit.register("mirror", exhibit); true }
+
+test "the compiler makes itself again, and a crack would be seen" {
+  let cells = [0x60, 0x68, 0x70]; let before = List.map(cells, Mem.peek)
+  let l = begin(false, Ui.day)
+  while !List.is_empty(l.todo) { next(l, Ui.day) }
+  assert(l.err == "", l.err); assert(l.odds == 0, "they differ: " ++ Str.join(l.odd, ", "))
+  assert(l.n > 600 && l.n == Vec.size(l.funs) && l.words == l.total, "not all")
+  assert(List.map(cells, Mem.peek) == before, "it has left traces")
+  -- one bit anywhere, in what has been made or in what is running: does the mirror show it?
+  let r = Math.rng(7); var seen = 0; let w = unwrap(l.w, "w")
+  for k in 0..400 {
+    let i = Math.below(r, Vec.size(l.funs)); let f = Vec.get(l.funs, i)
+    let g = Vec.get(w.fninfo, i)
+    let a = (if k % 2 == 0 then g.iaddr else f.iaddr) + 4 * Math.below(r, g.isize)
+    let old = Mem.peek32(a)
+    Mem.poke32(a, old ^ (1 << Math.below(r, 32))); let still = alike(l, f, g)
+    Mem.poke32(a, old)
+    if !still { seen += 1 }
+    assert(alike(l, f, g), "put back, it is still wrong")
+  }
+  assert(seen == 400, "only ${seen} of 400 cracks were seen"); sweep_up(l); look = None
+}

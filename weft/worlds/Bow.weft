@@ -1,0 +1,958 @@
+-- The trial of the bow. Whoever strings the bow of Odysseus and shoots through twelve axes
+-- shall have Penelope. An arrow is not a stiff thing: pushed from behind it bends, and on its
+-- way past the grip it has to swim round the wood. Here it does.
+import Ui (Ui, px)
+
+-- ------------------------------------------------ the arrow, a beam in its own ways of bending
+-- so many places along the shaft are looked at
+let nn = 21
+-- so many ways of moving are followed; the first two do not bend it
+let nk = 7
+let long = 0.76                                    -- metres
+let brace = 0.18                                   -- from the grip to the string at rest
+let full = 0.70                                    -- and when it is drawn all the way
+-- frames: time, place of the nock, and how far to the left every place of the shaft is; push:
+-- what the grip gave it to the side
+type Shot = {
+  n: Int, t: Array<Float>, x: Array<Float>, y: Array<Float>, speed: Float, freed: Float,
+  touch: Float, push: Float, rad: Float, mass: Float, bend: Float, thick: Float
+}
+fn turn_axes(a: Array<Float>, v: Array<Float>, n: Int) {
+  -- a symmetric table is made diagonal by turning two axes at a time (Jacobi)
+  for i in 0..n { for j in 0..n { v[i * n + j] = if i == j then 1.0 else 0.0 } }
+  for _ in 0..14 {
+    var off = 0.0; var all_ = 0.0
+    for p in 0..n {
+      for q in 0..n {
+        let s = Math.sq(a[p * n + q]); all_ = all_ + s; if p != q { off = off + s }
+      }
+    }
+    if off < 1.0e-22 * all_ { return () }
+    for p in 0..n - 1 { for q in p + 1..n { let g = a[p * n + q]; if g != 0.0 {
+      let th = (a[q * n + q] - a[p * n + p]) / (2.0 * g)
+      let t = (if th < 0.0 then -1.0 else 1.0) / (fabs(th) + sqrt(th * th + 1.0))
+      let c = 1.0 / sqrt(t * t + 1.0); let s = t * c
+      for k in 0..n {
+        let x = a[k * n + p]; let y = a[k * n + q]; a[k * n + p] = c * x - s * y
+        a[k * n + q] = s * x + c * y
+      }
+      for k in 0..n {
+        let x = a[p * n + k]; let y = a[q * n + k]; a[p * n + k] = c * x - s * y
+        a[q * n + k] = s * x + c * y
+      }
+      for k in 0..n {
+        let x = v[k * n + p]; let y = v[k * n + q]; v[k * n + p] = c * x - s * y
+        v[k * n + q] = s * x + c * y
+      }
+    } } }
+  }
+}
+-- thick: the shaft in millimetres; head: the bronze in grams; draw: how far of all the way
+fn shoot(thick: Float, head: Float, draw: Float) -> Shot {
+  let r = thick * 0.0005; let ei = 12.5e9 * Math.pi * 0.25 * r * r * r * r
+  let rho = 680.0 * Math.pi * r * r; let grip = 0.013 + r; let h = long / float(nn - 1)
+  let d = brace + (full - brace) * draw
+  -- what every place weighs, and what lies before it
+  let m = Arr.make(nn, rho * h); m[0] = 0.5 * rho * h + 0.0012
+  m[nn - 1] = 0.5 * rho * h + head * 0.001
+  for i in 1..4 { m[i] = m[i] + 0.0005 }
+  let ahead = Arr.make(nn, 0.0); var mass = 0.0; var i = nn - 1
+  while i >= 0 { ahead[i] = mass; mass = mass + m[i]; i -= 1 }
+  -- its ways of bending
+  let a = Arr.make(nn * nn, 0.0); let v = Arr.make(nn * nn, 0.0); let ds = #[1.0, -2.0, 1.0]
+  let st = ei / (h * h * h)
+  for e in 0..nn - 2 {
+    for p in 0..3 {
+      for q in 0..3 {
+        let k = (e + p) * nn + e + q
+        a[k] = a[k] + st * ds[p] * ds[q] / sqrt(m[e + p] * m[e + q])
+      }
+    }
+  }
+  turn_axes(a, v, nn)
+  let order =
+    List.take(List.sort(List.range(0, nn), fn(p, q) a[p * nn + p] <= a[q * nn + q]), nk)
+  let phi = Arr.make(nn * nk, 0.0); let w = Arr.make(nk, 0.0)
+  List.eachi(order, fn(k, e) {
+    w[k] = if k < 2 then 0.0 else sqrt(fmax(0.0, a[e * nn + e]))
+    for p in 0..nn { phi[p * nk + k] = v[p * nn + e] / sqrt(m[p]) }
+  })
+  -- it lies on the left of the grip, its nock on the string
+  let q = Arr.make(nk, 0.0); let p = Arr.make(nk, 0.0); let y = Arr.make(nn, 0.0)
+  let u = Arr.make(nn, 0.0); let f = Arr.make(nn, 0.0)
+  for k in 0..nk {
+    var s = 0.0
+    for j in 0..nn { s = s + phi[j * nk + k] * m[j] * grip * float(j) * h / d }
+    q[k] = s
+  }
+  let ft = Vec.new(); let fx = Vec.new(); let fy = Vec.new(); var x = -d; var vel = 0.0
+  var t = 0.0; var held = true; var freed = 0.0; var touch = 0.0; var push = 0.0; var bend = 0.0
+  var step = 0; let zeta = 0.02; var dt = 2.0e-5
+  let turns = Arr.make(nk * 3, 0.0)
+  fn pace(s: Float) {
+    dt = s
+    for k in 0..nk {
+      let g = zeta * w[k]; let wd = w[k] * sqrt(1.0 - zeta * zeta); let e = Math.exp(-g * dt)
+      turns[k * 3] = e * Math.cos(wd * dt); turns[k * 3 + 1] = e * Math.sin(wd * dt)
+      turns[k * 3 + 2] = wd
+    }
+  }
+  pace(2.0e-5)
+  while t < 0.5 && x < 13.2 {
+    if !held && x > 0.02 && dt < 5.0e-5 { pace(1.0e-4) }
+    for j in 0..nn {
+      var s = 0.0; var z = 0.0
+      for k in 0..nk { let c = phi[j * nk + k]; s = s + c * q[k]; z = z + c * p[k] }
+      y[j] = s; u[j] = z; f[j] = 0.0
+    }
+    if step % (if dt < 5.0e-5 then 12 else 10) == 0 {
+      Vec.push(ft, t); Vec.push(fx, x)
+      for j in 0..nn { Vec.push(fy, y[j]) }
+      if x < 0.0 {
+        let mid = fabs(y[nn / 2] - 0.5 * (y[0] + y[nn - 1])); bend = fmax(bend, mid)
+      }
+    }
+    var acc = 0.0
+    if held {
+      -- it pulls the nock to the middle; at first the fingers push it aside
+      let z = (-x - brace) / (full - brace)
+      if z <= 0.0 { held = false; freed = t } else {
+        -- the string gives this to the arrow and to its own ends
+        acc = 300.0 * (1.7 * z - 0.7 * z * z) / (mass + 0.018)
+        -- pushed from behind, whatever is bent wants to bend more
+        for j in 0..nn - 1 {
+          let e = acc * ahead[j] * (y[j + 1] - y[j]) / h; f[j] = f[j] - e
+          f[j + 1] = f[j + 1] + e
+        }
+        -- in the string itself: most at the end, when it is nearly straight
+        let pull = 300.0 * (1.7 - 0.7 * z) * 0.66 / (
+          2.0 * (0.52 - 0.114 * z)
+        ) * (1.0 + 2.0 * (1.0 - z) * (1.0 - z))
+        f[0] = f[0] - 2.0 * pull / 0.66 * y[0]; if t < 0.0015 { f[0] = f[0] + 30.0 * draw }
+      }
+    }
+    let c0 = -x / h
+    if c0 >= 0.0 && c0 < float(nn - 1) { -- the grip is in the way
+      let j = trunc(c0); let c = c0 - float(j)
+      let pen = grip - (y[j] * (1.0 - c) + y[j + 1] * c)
+      if pen > 0.0 {
+        let g = fmax(0.0, 4.0e4 * pen - 6.0 * (
+          u[j] * (1.0 - c) + u[j + 1] * c + vel * (y[j + 1] - y[j]) / h
+        ))
+        f[j] = f[j] + g * (1.0 - c); f[j + 1] = f[j + 1] + g * c; touch = t
+        push = push + g * dt
+      }
+    }
+    -- the feathers: a tail that goes sideways is blown back
+    for j in 1..4 {
+      f[j] = f[j]
+        - 0.0035 / 3.0 * fmax(1.0, vel) * (u[j] - vel * (y[j + 1] - y[j - 1]) / (2.0 * h))
+    }
+    for k in 0..nk {
+      var s = 0.0; for j in 0..nn { s = s + phi[j * nk + k] * f[j] }
+      if w[k] == 0.0 { q[k] = q[k] + p[k] * dt + 0.5 * s * dt * dt; p[k] = p[k] + s * dt }
+      else {
+        let c = turns[k * 3]; let e = turns[k * 3 + 1]; let wd = turns[k * 3 + 2]
+        let g = zeta * w[k]; let rest = s / (w[k] * w[k]); let x0 = q[k] - rest
+        let b = (p[k] + g * x0) / wd; q[k] = x0 * c + b * e + rest
+        p[k] = (b * wd - g * x0) * c - (x0 * wd + g * b) * e
+      }
+    }
+    vel = vel + acc * dt; x = x + vel * dt; t = t + dt; step += 1
+  }
+  Shot {
+    n: Vec.size(ft), t: Vec.to_array(ft), x: Vec.to_array(fx), y: Vec.to_array(fy), speed: vel,
+    freed: freed, touch: touch, push: push, rad: r, mass: mass, bend: bend, thick: thick
+  }
+}
+
+-- ------------------------------------------------------------------ the course
+let axes = 12
+fn axe(i: Int) -> Float = 3.0 + 0.6 * float(i)
+-- half as wide as the ring at the end of each haft
+let hole = 0.055
+-- the height of the arrow at the bow; the rings are one metre high
+let low_ = 0.92
+let door_at = 12.6
+fn frame_at(s: Shot, t: Float) -> (Int, Float) {
+  var a = 0; var b = s.n - 1
+  while b - a > 1 { let m = (a + b) / 2; if s.t[m] <= t { a = m } else { b = m } }
+  (a, fclamp((t - s.t[a]) / (s.t[b] - s.t[a]), 0.0, 1.0))
+}
+fn place_(s: Shot, t: Float, j: Int) -> (Float, Float) {
+  let (k, f) = frame_at(s, t)
+  (
+    s.x[k] * (1.0 - f) + s.x[k + 1] * f + long * float(j) / float(nn - 1),
+    s.y[k * nn + j] * (1.0 - f) + s.y[(k + 1) * nn + j] * f
+  )
+}
+fn height(s: Shot, up: Float, x: Float) -> Float =
+  if x < 0.0 then low_ + up * x else low_ + up * x - 9.81 * x * x / (2.0 * s.speed * s.speed)
+-- where the shaft is when it is in the plane of an axe at frame k: how far left, how far up
+-- from the middle of the ring
+fn in_ring(s: Shot, side: Float, up: Float, i: Int, k: Int) -> Option<(Float, Float)> {
+  let c = (axe(i) - s.x[k]) / long * float(nn - 1)
+  if c < 0.0 || c >= float(nn - 1) { return None }
+  let j = trunc(c); let f = c - float(j); let mid = s.x[k] + 0.5 * long
+  let slope = up - 9.81 * mid / (s.speed * s.speed)
+  Some((
+    s.y[k * nn + j] * (1.0 - f) + s.y[k * nn + j + 1] * f + side * axe(i),
+    height(s, up, mid) + slope * (axe(i) - mid) - 1.0
+  ))
+}
+-- ring: which one it struck, or -1; spare: how much room there was where there was least
+type End = { ring: Int, time: Float, left: Float, above: Float, spare: Float }
+fn judge(s: Shot, side: Float, up: Float) -> End {
+  var spare = 1.0
+  for k in 0..s.n {
+    if s.x[k] + long > axe(0) {
+      for i in 0..axes {
+        match in_ring(s, side, up, i, k) {
+          Some((a, b)) => {
+            let room = hole - s.rad - sqrt(a * a + b * b)
+            if room < 0.0 {
+              return End { ring: i, time: s.t[k], left: a, above: b, spare: room }
+            }
+            spare = fmin(spare, room)
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  var k = 0
+  while k < s.n - 1 && s.x[k] < door_at { k += 1 }
+  End { ring: -1, time: s.t[k], left: 0.0, above: 0.0, spare: spare }
+}
+-- the aim that brings an arrow through as many axes as can be: sideways and upwards one after
+-- the other
+fn best(s: Shot) -> (Float, Float) {
+  fn worst(f: fn(Int, Int) -> Float) -> Float {
+    var lo = 1.0e9; var hi = -1.0e9
+    for k in 0..s.n {
+      if s.x[k] + long > axe(0) {
+        for i in 0..axes {
+          if s.x[k] < axe(i) && s.x[k] + long > axe(i) {
+            let v = f(i, k); lo = fmin(lo, v); hi = fmax(hi, v)
+          }
+        }
+      }
+    }
+    fmax(fabs(lo), fabs(hi))
+  }
+  fn seek(a0: Float, b0: Float, f: fn(Float) -> Float) -> Float {
+    var a = a0; var b = b0
+    for _ in 0..22 {
+      let p = a + (b - a) * 0.382; let q = a + (b - a) * 0.618
+      if f(p) < f(q) { b = q } else { a = p }
+    }
+    0.5 * (a + b)
+  }
+  let side = seek(-0.14, 0.06, fn(v) worst(fn(i, k) match in_ring(s, v, 0.0, i, k) {
+    Some((a, _)) => a, None => 0.0
+  }))
+  let up = seek(0.0, 0.09, fn(v) worst(fn(i, k) match in_ring(s, 0.0, v, i, k) {
+    Some((_, b)) => b, None => 0.0
+  }))
+  (side, up)
+}
+
+-- ------------------------------------------------------------------ the trial
+type Trial = {
+  -- what is being thought of
+  mut thick: Float, mut head: Float, mut draw: Float, mut side: Float, mut up: Float,
+  mut show: Bool, mut shot: Shot, mut key: Float,
+  -- what has been let go; phase: 0 waiting 1 drawing 2 under way 3 over
+  mut fly: Shot, mut fside: Float, mut fup: Float, mut fdraw: Float, mut end_: End,
+  mut phase: Int, mut clock: Float, mut now: Float, mut pace: Float,
+  mut past: List<Array<Float>>, mut said: String, mut good: Bool, mut rung: Int,
+  mut bird: Float, mut quick: Bool, sc: Ui.Scroll
+}
+let first_ = shoot(9.0, 10.0, 1.0)
+let trial = Trial {
+  thick: 9.0, head: 10.0, draw: 1.0, side: 0.0, up: 0.026, show: false, shot: first_, key: 0.0,
+  fly: first_, fside: 0.0, fup: 0.026, fdraw: 1.0,
+  end_: End { ring: -1, time: 0.0, left: 0.0, above: 0.0, spare: 0.0 }, phase: 0, clock: 0.0,
+  now: 0.0, pace: 0.5, past: [], said: "", good: false, rung: 0, bird: -1.0, quick: false,
+  sc: Ui.new_scroll()
+}
+fn think(t: Trial) {
+  let k = t.thick * 1.0e6 + t.head * 1.0e3 + t.draw
+  if k != t.key { t.key = k; t.shot = shoot(t.thick, t.head, t.draw) }
+}
+fn course(s: Shot, side: Float, up: Float, upto: Float) -> Array<Float> {
+  let v = Vec.new()
+  for k in 0..s.n {
+    let x = s.x[k] + 0.5 * long
+    if s.t[k] <= upto && (k % 4 == 0 || k == s.n - 1) {
+      Vec.push(v, x); Vec.push(v, s.y[k * nn + nn / 2] + side * x)
+      Vec.push(v, height(s, up, x) - 1.0)
+    }
+  }
+  Vec.to_array(v)
+}
+fn loose_(t: Trial) { -- the string is drawn, and let go
+  think(t); t.fly = t.shot; t.fside = t.side; t.fup = t.up; t.fdraw = t.draw
+  t.end_ = judge(t.fly, t.side, t.up); t.phase = 1; t.clock = 0.0; t.now = 0.0; t.said = ""
+  t.good = false; t.rung = 0; t.bird = -1.0
+}
+fn far(x: Float) -> String {
+  let c = fabs(x) * 100.0
+  if c < 9.0 then Str.concat([Str.fixed(c, 1), " cm"]) else Str.of_int(round(c)) ++ " cm"
+}
+let nth_ = [
+  "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
+  "eleventh", "last"
+]
+fn verdict(t: Trial) {
+  let s = t.fly; let e = t.end_
+  let grip =
+    if s.push > 0.135 && s.thick < 11.2 {
+      "The shaft was too weak for this bow: it buckled and leaned on the grip as it passed. "
+    }
+    else if s.push > 0.17 {
+      "The shaft was too stiff to get round the grip and scraped along it. "
+    }
+    else { "It swam past the grip, almost without touching it. " }
+  if e.ring < 0 {
+    t.good = true; t.said = grip ++ "And then through all twelve, and out at the door."
+  }
+  else {
+    let k = List.nth(nth_, e.ring)
+    let w =
+      if fabs(e.left) > fabs(e.above) then
+        Str.concat([far(e.left), if e.left > 0.0 then " to the left" else " to the right"])
+      else Str.concat([far(e.above), if e.above > 0.0 then " too high" else " too low"])
+    let (a, b) = best(s); let hope = (judge(s, a, b)).ring < 0
+    t.said = Str.concat([
+      grip, if fabs(e.left) > 0.3 then "It went by the " else "It struck the ", k, " axe, ", w,
+      ". ",
+      if hope then "With this arrow it can be done: aim off."
+      else "Its way is too crooked for twelve axes, wherever you aim."
+    ])
+  }
+  t.past = List.take([course(s, t.fside, t.fup, e.time), ..t.past], 5)
+}
+fn by_heart(t: Trial) { -- the man whose bow it is does not have to try
+  var d = 11.0; var found = false; t.head = 10.0; t.draw = 1.0
+  while !found && d < 13.5 {
+    let s = shoot(d, t.head, t.draw); let (a, b) = best(s)
+    if (judge(s, a, b)).spare > 0.009 { found = true; t.thick = d; t.side = a; t.up = b }
+    else { d = d + 0.25 }
+  }
+}
+fn pass_time(u: Ui, t: Trial) {
+  if u.kind != 22 { return () }; Sound.flow(u.dt)
+  if t.bird >= 0.0 { t.bird = t.bird + u.dt * 0.22; if t.bird > 1.3 { t.bird = -1.0 } }
+  if t.phase == 1 {
+    t.clock = t.clock + u.dt * 0.8
+    if t.clock >= 1.0 {
+      t.phase = 2; t.bird = 0.0; Sound.pluck(293.66, 0.5, 0.3, 1.6, false)
+      Sound.pluck(587.33, 0.25, 0.35, 0.9, false)
+    }
+  }
+  else if t.phase == 2 {
+    let s = t.fly; let (x, _) = place_(s, t.now, 0)
+    let slow = Math.pow(10.0, t.pace * 2.0 - 1.0)
+    let by = if x < 0.1 then 0.0038 else fmin(0.024, 0.0038 + (x - 0.1) * 0.02)
+    t.now = t.now + u.dt * (if t.quick then 0.25 else by * slow)
+    while t.rung < axes && (
+      if t.end_.ring >= 0 then t.rung < t.end_.ring else true
+    ) && fst(place_(s, t.now, nn - 1)) > axe(t.rung) {
+      Sound.pluck(
+        Sound.note(220.0, Web.mode, t.rung), 0.34, 0.3 + 0.05 * float(t.rung), 0.8, false
+      )
+      t.rung = t.rung + 1
+    }
+    if t.now >= t.end_.time {
+      t.now = t.end_.time; t.phase = 3
+      if t.end_.ring < 0 {
+        Sound.pluck(146.83, 0.6, 0.6, 1.8, false); Sound.pluck(880.0, 0.3, 0.8, 1.4, false)
+      }
+      else {
+        Sound.pluck(98.0, 0.9, 0.7, 0.25, false); Sound.pluck(110.0, 0.5, 0.7, 0.12, false)
+      }
+      verdict(t)
+    }
+  }
+}
+
+-- ------------------------------------------------------------------ as on a vase
+let clay = 0xC87242
+let glaze = 0x1D1512
+let white_ = 0xEFE2C6
+let wine = 0x7C2F2B
+-- where the ground under the grip is, and how many pixels to a centimetre
+type Pot = { u: Ui, ox: Float, gy: Float, s: Float }
+fn axe_(p: Pot, a: Float, k: Int, c: Int) { -- its haft and its two blades, without the ring
+  cut(p, #[a, 0.0, a, 91.0], 2.6, k)
+  soft(
+    p,
+    #[
+      a - 1.5, 24.0, a - 7.0, 27.0, a - 11.0, 34.0, a - 13.5, 22.0, a - 11.0, 9.0, a - 7.0,
+      16.0, a, 18.5, a + 7.0, 16.0, a + 11.0, 9.0, a + 13.5, 22.0, a + 11.0, 34.0, a + 7.0,
+      27.0, a + 1.5, 24.0
+    ],
+    k
+  )
+  cut(p, #[a - 9.6, 30.0, a - 11.4, 21.5, a - 9.6, 13.0], 0.8, c)
+  cut(p, #[a + 9.6, 30.0, a + 11.4, 21.5, a + 9.6, 13.0], 0.8, c)
+}
+fn door_(p: Pot, dx: Float) { -- it stands open
+  for a in [0.0, 34.0] {
+    poly(p, #[dx + a, 0.0, dx + a, 128.0, dx + a + 6.0, 128.0, dx + a + 6.0, 0.0], glaze)
+  }
+  poly(p, #[dx - 5.0, 128.0, dx + 45.0, 128.0, dx + 45.0, 136.0, dx - 5.0, 136.0], glaze)
+  poly(p, #[dx - 5.0, 0.0, dx + 45.0, 0.0, dx + 45.0, 4.0, dx - 5.0, 4.0], glaze)
+}
+-- the clay, with a band above and one below; gives back the ground line and the scale
+fn ground(u: Ui, x: Float, y: Float, w: Float, h: Float) -> (Float, Float) {
+  let band = Math.near(h * 0.085); let q = fmax(1.0, px(u, 1.5))
+  Ui.fill(u, x, y, w, h, if u.t.night then Gfx.mix(clay, 0, 70) else clay)
+  meander(u, x, y + q * 2.0, w, band, glaze); Ui.fill(u, x, y, w, q, glaze)
+  Ui.fill(u, x, y + band + q * 2.0, w, q, glaze); let gy = y + h - band - q * 4.0
+  meander(u, x, gy + q * 2.0, w, band, glaze); Ui.fill(u, x, gy, w, q * 1.5, glaze)
+  Ui.fill(u, x, y + h - q, w, q, glaze); (gy, (gy - y - band - q * 3.0) / 166.0)
+}
+fn poly(p: Pot, ps: Array<Float>, c: Int) {
+  Gfx.poly(
+    p.u.s,
+    Arr.init(len(ps), fn(i) if i & 1 == 0 then p.ox + ps[i] * p.s else p.gy - ps[i] * p.s), c,
+    256
+  )
+}
+fn soft(p: Pot, ps: Array<Float>, c: Int) { poly(p, Singer.smooth(ps, true), c) }
+fn limb(p: Pot, x0: Float, y0: Float, w0: Float, x1: Float, y1: Float, w1: Float, c: Int) {
+  -- thick at one end, thin at the other, round at both
+  let l = fmax(0.001, Math.hypot(x1 - x0, y1 - y0)); let nx = -(y1 - y0) / l * 0.5
+  let ny = (x1 - x0) / l * 0.5
+  poly(
+    p,
+    #[
+      x0 + nx * w0, y0 + ny * w0, x1 + nx * w1, y1 + ny * w1, x1 - nx * w1, y1 - ny * w1,
+      x0 - nx * w0, y0 - ny * w0
+    ],
+    c
+  )
+  Gfx.disc(p.u.s, p.ox + x0 * p.s, p.gy - y0 * p.s, w0 * 0.5 * p.s, c, 256)
+  Gfx.disc(p.u.s, p.ox + x1 * p.s, p.gy - y1 * p.s, w1 * 0.5 * p.s, c, 256)
+}
+fn cut(p: Pot, ps: Array<Float>, w: Float, c: Int) {
+  Gfx.polyline(
+    p.u.s,
+    Arr.init(len(ps), fn(i) if i & 1 == 0 then p.ox + ps[i] * p.s else p.gy - ps[i] * p.s),
+    fmax(1.0, w * p.s), c, 256
+  )
+}
+fn between(a: Array<Float>, b: Array<Float>, t: Float) -> Array<Float> =
+  Arr.init(len(a), fn(i) a[i] * (1.0 - t) + b[i] * t)
+let key_ = #[0b1111111, 0b0000001, 0b0011101, 0b0010001, 0b0011111]
+fn meander(u: Ui, x: Float, y: Float, w: Float, h: Float, c: Int) {
+  let q = max(1, trunc(h / 6.0)); let n = trunc(w / float(q * 7)) + 1; let x1 = trunc(x + w)
+  for i in 0..n {
+    for j in 0..5 {
+      for k in 0..7 {
+        if (key_[j] >> (6 - k)) & 1 == 1 {
+          let a = trunc(x) + (i * 7 + k) * q
+          if a < x1 { Gfx.rect(u.s, a, trunc(y) + j * q, min(q, x1 - a), q, c) }
+        }
+      }
+    }
+  }
+}
+fn swallow(p: Pot, x: Float, y: Float, beat: Float, tilt: Float) {
+  let c = Math.cos(tilt); let s = Math.sin(tilt)
+  fn at(ps: Array<Float>) -> Array<Float> = Arr.init(len(ps), fn(i) {
+    let a = ps[i & -2]; let b = ps[i | 1]
+    if i & 1 == 0 then x + a * c - b * s else y + a * s + b * c
+  })
+  let w = 13.0 * beat
+  soft(
+    p, at(#[9.0, 0.6, 6.0, 2.4, 0.0, 2.6, -8.0, 0.8, -8.0, -0.4, 0.0, -1.6, 6.0, -1.0]), glaze
+  )
+  poly(p, at(#[-6.0, 0.8, -17.0, 3.4, -10.0, 0.2, -18.0, -2.6, -6.0, -0.6]), glaze)
+  poly(
+    p, at(#[4.0, 1.4, -2.0, 1.0 + w * 0.7, -10.0, 1.4 + w, -5.0, 1.0 + w * 0.45, -2.0, 0.8]),
+    glaze
+  )
+  poly(
+    p, at(#[3.0, 0.6, -1.0, -1.0 + w * 0.5, -7.0, -2.0 + w * 0.75, -4.0, w * 0.2, -3.0, 0.2]),
+    glaze
+  )
+  Gfx.disc(
+    p.u.s, p.ox + (x + 6.6 * c) * p.s, p.gy - (y + 6.6 * s + 0.9) * p.s, 0.5 * p.s, clay, 256
+  )
+}
+let ease_ = fn(x: Float) Math.smooth(x)
+fn archer(p: Pot, z: Float, off: Bool) { -- z: how far the bow is drawn; off: the arrow has gone
+  let nx = -18.0 - 52.0 * z; let hx = if off then -76.0 else nx - 2.0
+  let hy = if off then 95.0 else 92.0
+  -- the stool, the leg behind, the arm behind
+  poly(p, #[-112.0, 45.0, -72.0, 45.0, -72.0, 40.0, -112.0, 40.0], glaze)
+  poly(p, #[-108.0, 41.0, -103.0, 41.0, -110.0, 0.0, -114.0, 0.0], glaze)
+  poly(p, #[-82.0, 41.0, -77.0, 41.0, -71.0, 0.0, -75.0, 0.0], glaze)
+  cut(p, #[-108.0, 20.0, -75.0, 20.0], 1.6, glaze)
+  limb(p, -90.0, 52.0, 15.0, -57.0, 47.0, 10.5, glaze)
+  limb(p, -57.0, 47.0, 10.0, -70.0, 9.0, 5.0, glaze)
+  soft(p, #[-74.0, 8.0, -66.0, 9.0, -56.0, 4.0, -50.0, 2.5, -50.0, 0.0, -74.0, 0.0], glaze)
+  limb(p, -90.0, 52.0, 16.0, -48.0, 53.0, 11.0, glaze)
+  limb(p, -48.0, 53.0, 10.5, -47.0, 10.0, 5.4, glaze)
+  soft(p, #[-51.0, 9.0, -43.0, 10.0, -33.0, 4.5, -26.0, 3.0, -26.0, 0.0, -51.0, 0.0], glaze)
+  -- the body, with a beggar's cloak
+  soft(
+    p,
+    #[
+      -100.0, 47.0, -101.0, 66.0, -95.0, 88.0, -91.0, 104.0, -82.0, 109.0, -70.0, 107.0, -66.0,
+      98.0, -72.0, 80.0, -78.0, 62.0, -76.0, 48.0
+    ],
+    glaze
+  )
+  poly(
+    p,
+    #[
+      -103.0, 44.0, -103.0, 68.0, -92.0, 74.0, -74.0, 69.0, -52.0, 61.0, -46.0, 57.0, -49.0,
+      41.0, -55.0, 34.0, -59.0, 42.0, -66.0, 33.0, -71.0, 41.0, -80.0, 31.0, -86.0, 40.0, -95.0,
+      33.0, -99.0, 41.0
+    ],
+    wine
+  )
+  cut(p, #[-99.0, 66.0, -84.0, 56.0, -54.0, 52.0], 0.8, clay)
+  cut(p, #[-101.0, 56.0, -86.0, 47.0, -56.0, 44.0], 0.8, clay)
+  cut(p, #[-92.0, 73.0, -80.0, 62.0, -60.0, 57.0], 0.8, clay)
+  -- the head: beard, cap
+  limb(p, -78.0, 105.0, 9.0, -74.0, 114.0, 8.5, glaze)
+  soft(
+    p,
+    #[
+      -83.0, 118.0, -82.0, 128.0, -74.0, 133.0, -66.0, 131.0, -62.5, 126.0, -62.0, 122.5, -58.0,
+      119.0, -61.5, 117.5, -61.0, 113.0, -66.0, 110.0, -76.0, 112.0
+    ],
+    glaze
+  )
+  poly(
+    p,
+    #[
+      -79.0, 117.0, -62.0, 116.0, -58.0, 112.0, -58.5, 106.0, -63.0, 102.0, -69.0, 106.0, -76.0,
+      112.0
+    ],
+    glaze
+  )
+  soft(
+    p,
+    #[
+      -85.0, 126.0, -80.0, 137.0, -72.0, 145.0, -70.0, 144.0, -65.0, 135.0, -61.5, 127.5, -72.0,
+      127.0
+    ],
+    wine
+  )
+  cut(p, #[-85.0, 125.5, -61.0, 126.5], 1.0, clay)
+  cut(p, #[-68.5, 122.0, -66.5, 123.2, -64.0, 122.2, -66.4, 121.0, -68.5, 122.0], 0.7, clay)
+  cut(p, #[-77.0, 121.0, -75.0, 117.0, -70.0, 113.5, -64.0, 115.5], 0.7, clay)
+  for i in 0..4 {
+    let a = -70.0 + 3.0 * float(i)
+    cut(p, #[a, 111.0, a + 1.6, 106.5 - float(i) * 0.6], 0.6, clay)
+  }
+  -- the arm that draws, then the bow, then the arm that holds it
+  let ex = -60.0 - 47.0 * z; let ey = 84.0 + 13.0 * z
+  limb(p, -82.0, 101.0, 10.0, ex, ey, 7.5, glaze)
+  limb(p, ex, ey, 7.5, hx - 3.0, hy, 5.0, glaze)
+  soft(
+    p,
+    #[
+      hx - 5.0, hy + 3.0, hx + 3.0, hy + 3.4, hx + 4.0, hy - 1.0, hx + 1.0, hy - 4.0, hx - 5.0,
+      hy - 3.0
+    ],
+    glaze
+  )
+  cut(p, #[-87.0, 104.0, -79.0, 98.0, -74.0, 101.0], 0.7, clay)
+  let b = Singer.smooth(
+    between(
+      #[
+        0.0, 0.0, 5.0, 9.0, 7.0, 21.0, 2.0, 38.0, -9.0, 52.0, -15.0, 60.0, -13.0, 67.0, -8.0,
+        69.0
+      ],
+      #[
+        0.0, 0.0, 3.0, 9.0, 1.0, 21.0, -11.0, 35.0, -26.0, 44.0, -33.0, 49.0, -34.0, 56.0,
+        -30.0, 60.0
+      ],
+      z
+    ),
+    false
+  )
+  let n = len(b) / 2
+  for e in 0..2 {
+    let q = Arr.init(len(b), fn(i)
+      if i & 1 == 0 then b[i] else if e == 0 then 92.0 + b[i] else 92.0 - b[i]
+    )
+    cut(p, q, 3.0, glaze); let tx = (-15.0) * (1.0 - z) - 33.0 * z
+    let ty = 60.0 * (1.0 - z) + 49.0 * z
+    cut(
+      p, #[tx, if e == 0 then 92.0 + ty else 92.0 - ty, if off then -17.5 else nx, 92.0], 0.7,
+      glaze
+    )
+  }
+  ignore(n)
+  limb(p, -73.0, 100.0, 10.5, -38.0, 94.5, 7.5, glaze)
+  limb(p, -38.0, 94.5, 7.5, -4.0, 92.0, 5.2, glaze)
+  soft(p, #[-5.0, 95.6, 2.0, 96.4, 4.0, 93.0, 3.0, 88.0, -3.0, 87.4, -6.0, 90.0], glaze)
+  cut(p, #[-1.0, 94.6, 3.0, 94.2], 0.6, clay); cut(p, #[-1.0, 92.2, 3.6, 91.8], 0.6, clay)
+  cut(p, #[-1.0, 89.8, 3.0, 89.4], 0.6, clay)
+}
+fn dart(p: Pot, x: Float, y: Float, slope: Float, c: Int) { -- from the side: x, y the nock
+  let l = 76.0
+  fn at(a: Float, b: Float) -> Array<Float> = #[x + a - b * slope, y + a * slope + b]
+  fn line(a: Array<Float>, b: Array<Float>, w: Float) {
+    cut(p, #[a[0], a[1], b[0], b[1]], w, c)
+  }
+  line(at(0.0, 0.0), at(l, 0.0), 1.3)
+  for i in 0..5 {
+    let a = 2.0 + 2.2 * float(i); line(at(a + 2.0, 0.0), at(a, 2.8), 0.9)
+    line(at(a + 2.0, 0.0), at(a, -2.8), 0.9)
+  }
+  let e = at(l + 8.0, 0.0); let f = at(l - 1.0, 2.4); let g = at(l - 1.0, -2.4)
+  let o = at(l + 1.5, 0.0); poly(p, #[e[0], e[1], f[0], f[1], o[0], o[1], g[0], g[1]], c)
+}
+-- a metre of the way is so many centimetres on the vase
+let squeeze = 58.0
+fn frieze(u: Ui, t: Trial, x: Float, y: Float, w: Float, h: Float) {
+  let night = u.t.night; let c = if night then Gfx.mix(clay, 0, 70) else clay
+  let (gy, s) = ground(u, x, y, w, h)
+  let p = Pot { u: u, ox: x + 128.0 * s, gy: gy, s: s }
+  let gap = fmin(squeeze, ((x + w - p.ox) / s - 62.0) / 12.6)
+  fn at_x(m: Float) -> Float = if m < 0.0 then m * 100.0 else m * gap
+  -- the door
+  door_(p, at_x(door_at) + 4.0)
+  -- half of every ring, the arrow, the other half
+  let z = if t.phase == 0 then 0.0
+    else if t.phase == 1 then Math.smooth(t.clock) * t.fdraw
+    else fmax(0.0, t.fdraw * (1.0 - t.now / t.fly.freed))
+  let gone = t.phase >= 2 && t.now > t.fly.freed
+  for i in 0..axes {
+    let a = at_x(axe(i)); let struck = t.phase == 3 && t.end_.ring == i
+    let k = if struck then wine else glaze; axe_(p, a, k, c); ring_(p, a, 100.0, k, true)
+  }
+  if !gone { archer(p, z, false) } else { archer(p, 0.0, true) }
+  if t.phase < 2 {
+    dart(p, -18.0 - 52.0 * z, 92.0, if t.phase == 0 then t.up else t.fup, glaze)
+  }
+  else {
+    let (nx, _) = place_(t.fly, t.now, 0); let m = nx + 0.38
+    let slope = t.fup - 9.81 * fmax(0.0, m) / (t.fly.speed * t.fly.speed)
+    let tip = at_x(nx + long)
+    let tail = if nx < 0.0 then nx * 100.0 else fmin(at_x(nx), tip - 76.0)
+    let hx = if nx < 0.0 then fmin(nx * 100.0, at_x(nx + long) - 40.0) else tail; ignore(tip)
+    dart(
+      p, if nx < 0.0 then nx * 100.0 else at_x(nx),
+      height(t.fly, t.fup, m) * 100.0 - 38.0 * slope, slope, glaze
+    )
+    ignore(hx)
+  }
+  for i in 0..axes {
+    ring_(
+      p, at_x(axe(i)), 100.0, if t.phase == 3 && t.end_.ring == i then wine else glaze, false
+    )
+  }
+  if t.bird >= 0.0 && t.bird < 1.25 {
+    let b = t.bird
+    swallow(
+      p, -40.0 + 900.0 * b, 150.0 - 22.0 * Math.sin(b * 3.1) + 5.0 * Math.sin(b * 11.0),
+      Math.cos(b * 60.0) * 0.8 + 0.2, -0.12 * Math.cos(b * 3.1)
+    )
+  }
+  Font.draw(
+    u.s, Font.text, 12.0 * s, p.ox + 13.0 * s, gy - 147.0 * s, "ΟΔΥΣΣΕΥΣ", glaze
+  )
+  ()
+}
+fn ring_(p: Pot, x: Float, y: Float, c: Int, back: Bool) {
+  let v = Vec.new()
+  for i in 0..13 {
+    let a = Math.pi * (float(i) / 12.0) + (if back then 0.5 * Math.pi else -0.5 * Math.pi)
+    Vec.push(v, x + 3.6 * Math.cos(a)); Vec.push(v, y + 8.6 * Math.sin(a))
+  }
+  cut(p, Vec.to_array(v), 2.0, c)
+}
+
+-- --------------------------------------- from above, true to scale, going along with the arrow
+fn above(u: Ui, t: Trial, x: Float, y: Float, w: Float, h: Float) {
+  Ui.fill(u, x, y, w, h, u.t.panel); let s = w / 1.9; let going = t.phase >= 2
+  let sh = if going then t.fly else t.shot
+  let side = if going || t.phase == 1 then t.fside else t.side
+  let z = if t.phase == 1 then Math.smooth(t.clock) * t.fdraw else 0.0
+  let (nx, ny) = if going then place_(sh, t.now, 0) else (-(brace + (full - brace) * z), 0.0)
+  let cx = fmax(0.05, nx + 0.52)
+  let mid = if going then { let (a, b) = place_(sh, t.now, nn / 2); b + side * a } else 0.0
+  let half = h * 0.5 / s
+  let cy = if fabs(mid) > half * 0.55 then mid - Math.sign(mid) * half * 0.55 else 0.0
+  fn sx(a: Float) -> Float = x + w * 0.5 + (a - cx) * s
+  fn sy(b: Float) -> Float = y + h * 0.5 - (b - cy) * s
+  Ui.clip(u, x, y, w, h, fn() {
+    -- half metres on the ground
+    for i in trunc((cx - 1.0) * 2.0) - 1..trunc((cx + 1.0) * 2.0) + 2 {
+      let a = 0.5 * float(i); Ui.vline(u, sx(a), y, h, u.t.line)
+      if i % 2 == 0 && i > 0 {
+        Ui.label(
+          u, Font.text, 11.0, sx(a) + px(u, 4.0), y + h - px(u, 28.0),
+          Str.of_int(i / 2) ++ " m", u.t.faint
+        )
+        ()
+      }
+    }
+    -- where it was pointed
+    let l0 = sh.rad + 0.013; let sl = l0 / full + side; let a0 = cx - 1.0; let a1 = cx + 1.0
+    var a = a0
+    while a < a1 {
+      Gfx.line(
+        u.s, sx(a), sy(l0 + sl * a), sx(a + 0.02), sy(l0 + sl * (a + 0.02)), px(u, 1.0),
+        u.t.indigo, 170
+      )
+      a = a + 0.04
+    }
+    for i in 0..axes {
+      let a = axe(i)
+      if fabs(a - cx) < 1.0 {
+        let hit = t.phase == 3 && t.end_.ring == i
+        let c = if hit then u.t.madder else Gfx.mix(u.t.weld, u.t.ink, 60)
+        Gfx.disc(u.s, sx(a), sy(0.0), 0.017 * s, u.t.deep, 256)
+        for e in [-1.0, 1.0] {
+          Gfx.disc(u.s, sx(a), sy(e * (hole + 0.006)), 0.0075 * s, c, 256)
+        }
+      }
+    }
+    -- the threshold
+    if fabs(door_at - cx) < 1.2 {
+      Ui.fill(u, sx(door_at - 0.1), y, 0.24 * s, h, Gfx.mix(u.t.deep, u.t.ink, 30))
+      Ui.label(u, Font.italic, 13.0, sx(door_at + 0.17), y + px(u, 40.0), "outside", u.t.faint)
+      ()
+    }
+    -- the bow: its grip, its ends, the string
+    if cx < 1.2 {
+      let g = 0.013; let tip = -0.15 - 0.18 * fclamp((-nx - brace) / (full - brace), 0.0, 1.0)
+      fn at(a: Float, b: Float) -> Array<Float> = #[sx(a - b * side), sy(b + a * side)]
+      let e = at(tip, 0.0)
+      let n0 =
+        if going && t.now > sh.freed then at(
+          -brace
+            + 0.012
+              * Math.sin((t.now - sh.freed) * 1500.0) * Math.exp((sh.freed - t.now) * 90.0),
+          0.0
+        )
+        else #[sx(nx), sy(ny + side * nx)]
+      Gfx.line(u.s, e[0], e[1], n0[0], n0[1], px(u, 1.4), u.t.ink, 256)
+      let p1 = at(-0.02, g); let p2 = at(0.02, g); let p3 = at(0.02, -g); let p4 = at(-0.02, -g)
+      Gfx.poly(
+        u.s, #[p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], p4[0], p4[1]],
+        Gfx.mix(0x8A5A34, u.t.ink, 40), 256
+      )
+      Gfx.line(
+        u.s, e[0], e[1], sx(-0.02), sy(-0.02 * side), 0.012 * s,
+        Gfx.mix(0x8A5A34, u.t.panel, 90), 256
+      )
+    }
+    -- the arrow, as it is bent
+    let ps = Vec.new()
+    for j in 0..nn {
+      let (a, b) = if going { place_(sh, t.now, j) }
+        else { let a = nx + long * float(j) / float(nn - 1); (a, l0 * (a - nx) / -nx) }
+      Vec.push(ps, sx(a)); Vec.push(ps, sy(b + side * a))
+    }
+    let v = Vec.to_array(ps); let wood = Gfx.mix(0xB98A4E, u.t.ink, 40)
+    let dx = v[2] - v[0]; let dy = v[3] - v[1]; let l = Math.hypot(dx, dy); let nx_ = -dy / l
+    let ny_ = dx / l
+    for e in [-1.0, 1.0] {
+      Gfx.poly(
+        u.s,
+        #[
+          v[2], v[3], v[8], v[9], v[6] + nx_ * e * 0.017 * s, v[7] + ny_ * e * 0.017 * s,
+          v[2] + nx_ * e * 0.017 * s - dx * 0.4, v[3] + ny_ * e * 0.017 * s - dy * 0.4
+        ],
+        Gfx.mix(u.t.indigo, u.t.panel, 60), 256
+      )
+    }
+    Gfx.polyline(u.s, v, fmax(px(u, 2.0), 2.0 * sh.rad * s), wood, 256); let ex = v[2 * nn - 2]
+    let ey = v[2 * nn - 1]; let fx = (ex - v[2 * nn - 4]) / l; let fy = (ey - v[2 * nn - 3]) / l
+    let b = 0.05 * s; let c = (sh.rad + 0.004) * s
+    Gfx.poly(
+      u.s, #[ex + fx * b, ey + fy * b, ex - fy * c, ey + fx * c, ex + fy * c, ey - fx * c],
+      Gfx.mix(0x6B6A3A, u.t.ink, 60), 256
+    )
+  })
+  Ui.label(
+    u, Font.italic, 13.0, x + px(u, 10.0), y + px(u, 18.0), "from above, true to scale",
+    u.t.faint
+  )
+  if going {
+    Font.right(
+      u.s, Font.text, 13.0 * u.k, x + w - px(u, 10.0), y + px(u, 18.0),
+      Str.concat([Str.fixed(t.now * 1000.0, 1), " thousandths of a second"]), u.t.soft
+    )
+    -- time can be pulled here, too
+    let ex = x + px(u, 14.0); let ew = w - px(u, 28.0)
+    let v = Ui.slider(u, 7010, ex, y + h - px(u, 22.0), ew, t.now, 0.0, t.end_.time)
+    if u.active == 7010 && u.down { t.now = v; t.phase = 3; if t.said == "" { verdict(t) } }
+  }
+}
+
+-- ------------------------------------------------- the whole way: to the side, and up and down
+fn plan(u: Ui, t: Trial, x: Float, y: Float, w: Float, h: Float, up: Bool) {
+  Ui.fill(u, x, y, w, h, u.t.panel); let lab = px(u, 74.0); let x0 = x + lab
+  let sx = (w - lab - px(u, 8.0)) / (door_at + 0.3); let sy = h * 0.5 / 0.36
+  let cy = y + h * 0.5
+  Ui.label(
+    u, Font.italic, 13.0, x + px(u, 10.0), cy + px(u, 4.0),
+    if up then "up, down" else "left, right", u.t.faint
+  )
+  Ui.clip(u, x0, y, w - lab, h, fn() {
+    Ui.hline(u, x0, cy, w - lab, u.t.line)
+    for i in 0..axes {
+      let a = x0 + axe(i) * sx
+      for e in [-1.0, 1.0] {
+        let q = cy + e * hole * sy
+        Ui.fill(
+          u, a - px(u, 1.0), if e < 0.0 then q - px(u, 13.0) else q, px(u, 2.0), px(u, 13.0),
+          if t.phase == 3 && t.end_.ring == i then u.t.madder else u.t.soft
+        )
+      }
+    }
+    fn way(c: Array<Float>, col: Int, a: Int, th: Float) {
+      let v = Vec.new()
+      for i in 0..len(c) / 3 {
+        if c[3 * i] > 0.0 {
+          Vec.push(v, x0 + c[3 * i] * sx)
+          Vec.push(v, cy - fclamp(c[3 * i + (if up then 2 else 1)], -0.5, 0.5) * sy)
+        }
+      }
+      if Vec.size(v) >= 4 { Gfx.polyline(u.s, Vec.to_array(v), px(u, th), col, a) }
+    }
+    let l0 = t.shot.rad + 0.013
+    let v =
+      if up then
+        #[x0, cy - (low_ - 1.0) * sy, x0 + 13.0 * sx, cy - (low_ - 1.0 + t.up * 13.0) * sy]
+      else #[x0, cy - l0 * sy, x0 + 13.0 * sx, cy - (l0 + (l0 / full + t.side) * 13.0) * sy]
+    for i in 0..60 {
+      let a = float(i) / 60.0; let b = a + 0.008
+      Gfx.line(
+        u.s, v[0] + (v[2] - v[0]) * a, v[1] + (v[3] - v[1]) * a, v[0] + (v[2] - v[0]) * b,
+        v[1] + (v[3] - v[1]) * b, px(u, 1.0), u.t.indigo, 200
+      )
+    }
+    List.eachi(t.past, fn(i, c) way(c, u.t.faint, 200 - 34 * i, 1.2))
+    if t.show { way(course(t.shot, t.side, t.up, 9.0), u.t.verdigris, 256, 1.6) }
+    if t.phase >= 2 {
+      way(course(t.fly, t.fside, t.fup, t.now), u.t.madder, 256, 1.8)
+      let (a, b) = place_(t.fly, t.now, nn / 2)
+      let e = if up then height(t.fly, t.fup, a) - 1.0 else b + t.fside * a
+      Gfx.disc(u.s, x0 + a * sx, cy - fclamp(e, -0.5, 0.5) * sy, px(u, 3.5), u.t.madder, 256)
+    }
+  })
+}
+
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let t = trial; let room = Desk.share(u, x0, y0, w0, h0, 252.0); let sw = room.side
+  let h = room.h; pass_time(u, t); think(t)
+  if t.phase == 1 || t.phase == 2 || t.bird >= 0.0 || Sound.quiet < 2.0 { u.anim = true }
+  let x = x0 + sw + px(u, 14.0); let w = w0 - sw - px(u, 28.0)
+  Ui.fill(u, x0 + sw, y0, w0 - sw, h, u.t.paper); let gap = px(u, 10.0)
+  let fh = fmin(h * 0.4, w * 0.3); let rest = h - fh - gap * 5.0
+  let ah = fmin(rest * 0.48, w * 0.24); let ph = fmin(px(u, 130.0), (rest - ah) * 0.5)
+  var y = y0 + gap
+  Ui.clip(u, x, y, w, fh, fn() frieze(u, t, x, y, w, fh)); y = y + fh + gap
+  above(u, t, x, y, w, ah); y = y + ah + gap; plan(u, t, x, y, w, ph, false); y = y + ph + gap
+  plan(u, t, x, y, w, ph, true); panel(u, t, room.ax, room.ay, room.aw, room.ah)
+}
+fn panel(u: Ui, t: Trial, x: Float, y: Float, sw: Float, h: Float) {
+  Ui.fill(u, x, y, sw, h, u.t.panel); Ui.vline(u, x + sw - 1.0, y, h, u.t.line)
+  let pad = px(u, 16.0); let w = sw - 2.0 * pad
+  Ui.scrolled(u, t.sc, 7001, x, y, sw, h, fn(top) {
+    var cy = top + px(u, 14.0)
+    if Ui.button(u, x + pad, cy, "Let it fly", t.phase == 0 || t.phase == 3)
+      || (u.kind == 17 && !u.used && u.text == " ") { u.used = true; loose_(t) }
+    if t.phase == 3 {
+      if Ui.button(u, x + pad + px(u, 92.0), cy, "Once more, slowly", false) {
+        t.phase = 2; t.now = 0.0; t.rung = 0; t.pace = fmin(t.pace, 0.35)
+      }
+    }
+    cy = cy + px(u, 40.0)
+    fn row(id: Int, n: String, v: Float, lo: Float, hi: Float, s: String) -> Float {
+      Ui.label(u, Font.text, 13.0, x + pad, cy + px(u, 13.0), n, u.t.soft)
+      Font.right(u.s, Font.text, 13.0 * u.k, x + sw - pad, cy + px(u, 13.0), s, u.t.faint)
+      let r = Ui.slider(u, id, x + pad, cy + px(u, 15.0), w, v, lo, hi); cy = cy + px(u, 40.0)
+      r
+    }
+    t.thick = Math.near(
+      row(7002, "the shaft", t.thick, 7.0, 15.0, Str.fixed(t.thick, 1) ++ " mm thick") * 10.0
+    ) / 10.0
+    t.head = Math.near(
+      row(7003, "its head", t.head, 4.0, 30.0, Str.of_int(round(t.head)) ++ " g of bronze")
+    )
+    t.draw = Math.near(
+      row(7004, "the string", t.draw, 0.6, 1.0, Str.concat(
+        ["drawn with ", Str.of_int(round(300.0 * t.draw)), " N"]
+      )) * 100.0
+    ) / 100.0
+    let lean = 0.0; ignore(lean)
+    t.side = row(7005, "aim", t.side, 0.06, -0.14, Str.concat([
+      Str.fixed(fabs(t.side) * 57.296, 1),
+      if t.side <= 0.0 then "° to the right" else "° to the left"
+    ]))
+    t.up = row(7006, "and raise it", t.up, 0.0, 0.08, Str.fixed(t.up * 57.296, 1) ++ "°")
+    if u.kind == 17 && !u.used && u.focus == 0 && u.mods & Ui.mAlt == 0 {
+      let s = 0.0005
+      if u.key == Ui.kLeft { t.side = t.side + s; u.used = true }
+      else if u.key == Ui.kRight { t.side = t.side - s; u.used = true }
+      else if u.key == Ui.kUp { t.up = t.up + s; u.used = true }
+      else if u.key == Ui.kDown { t.up = t.up - s; u.used = true }
+    }
+    Ui.label(u, Font.text, 13.0, x + pad, cy + px(u, 13.0), "time", u.t.soft)
+    t.pace = Ui.slider(u, 7007, x + pad + px(u, 42.0), cy, w - px(u, 42.0), t.pace, 0.0, 1.0)
+    cy = cy + px(u, 30.0)
+    t.show = Ui.toggle(u, x + pad, cy, "show its way beforehand", t.show); cy = cy + px(u, 30.0)
+    if t.said != "" {
+      cy = Desk.prose(
+        u, Font.text, 15.0, x + pad, cy, w, t.said, if t.good then u.t.verdigris else u.t.madder
+      ) + px(u, 8.0)
+    }
+    if Ui.link(u, Font.text, 15.0, x + pad, cy + px(u, 15.0), "Give him the bow", u.t.indigo) {
+      by_heart(t); loose_(t)
+    }
+    cy = cy + px(u, 32.0)
+    cy = Desk.prose(
+      u, Font.text, 14.0, x + pad, cy, w,
+      "Penelope will marry the man who strings this bow and shoots through twelve axes. The arrow lies to the left of the wood, so it does not point where the string will push it. If it were stiff, the grip would throw it aside. But it bends, twice, on the way, and one that bends at the right pace swims round the wood. The dotted line is where it was pointed.",
+      u.t.soft
+    ) + px(u, 6.0)
+    if Ui.link(
+      u, Font.text, 14.0, x + pad, cy + px(u, 14.0), "Hear the lines sung", u.t.indigo
+    ) { Shell.go("world:Singer#6") }
+    cy = cy + px(u, 24.0)
+    if Ui.link(
+      u, Font.text, 14.0, x + pad, cy + px(u, 14.0), "How an arrow is reckoned", u.t.indigo
+    ) { Shell.go("src:Bow") }
+    cy = cy + px(u, 24.0)
+    cy - top + px(u, 14.0)
+  })
+}
+-- for the photograph: his arrow half way through the axes
+fn posed() -> fn() -> () {
+  let t = trial
+  if t.phase != 0 { return fn() () }
+  let a = t.thick; let b = t.head; let c = t.draw; let d = t.side; let e = t.up; by_heart(t)
+  t.fly = shoot(t.thick, t.head, t.draw); t.fside = t.side; t.fup = t.up
+  t.end_ = judge(t.fly, t.side, t.up); t.phase = 2; t.now = 0.118; t.bird = 0.42
+  fn() {
+    t.thick = a; t.head = b; t.draw = c; t.side = d; t.up = e; t.phase = 0; t.now = 0.0
+    t.bird = -1.0; t.end_ = End { ..t.end_, ring: -1 }
+  }
+}
+let started = { Shell.register("Bow", fn() Shell.Place { title: "The bow", view: view }); true }
+
+test "arrows bend as beams do" {
+  -- the first way of bending of a bare rod: f = 3.5608 / L^2 * sqrt(EI / rho)
+  let s = shoot(11.5, 8.0, 1.0); assert(fabs(s.speed - 48.0) < 1.0, "the speed is ${s.speed}")
+  assert(fabs(s.mass - 0.0643) < 0.001, "it weighs ${s.mass}"); let t = shoot(8.5, 8.0, 1.0)
+  let (a, b) = best(s); let e = judge(s, a, b)
+  assert(e.ring < 0, "the right arrow struck axe ${e.ring}")
+  let (c, d) = best(shoot(8.0, 8.0, 1.0))
+  assert((judge(shoot(8.0, 8.0, 1.0), c, d)).ring >= 0, "a weak shaft must go astray")
+  assert(t.push > 1.5 * s.push, "a weak shaft must lean on the grip")
+}

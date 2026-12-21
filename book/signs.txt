@@ -1,0 +1,43 @@
+# Signs
+
+> ἔστι γὰρ ἡμῖν
+> σήμαθ᾽, ἃ δὴ καὶ νῶϊ κεκρυμμένα ἴδμεν ἀπ᾽ ἄλλων.
+>
+> For we have signs that we two know, and that are hidden from others. — *Odyssey* 23.109
+
+After twenty years a stranger stands before Penelope and says that he is her husband. She wants a sign. She tells a maid to move the bed out of the room, and he flares up: nobody can move that bed, he built it himself, round an olive tree that has its roots in the ground. Then she [knows him](world:Singer#9).
+
+It is a good sign. But it can be used only once. Whoever stood there and listened knows the secret now, and could come tomorrow and say the same.
+
+Can one show that one knows a secret, and not give it away? That sounds like a contradiction. In 1985 Shafi Goldwasser, Silvio Micali and Charles Rackoff found that it is none, and said exactly what it means. A year later Oded Goldreich, Micali and Avi Wigderson gave an example that might have been made for a weaver.
+
+## Two webs
+
+Two webs hang on the wall. They are the same threads, only in another order, taken in the warp and in the weft alike. Everybody can see both. Which order makes the one out of the other is the secret.
+
+He who knows it weaves a third web in an order that he has thrown with dice. Then she asks him *one* of two things: how does the left web become this one? Or: how does the right one? He who knows the secret can answer either. He who does not can be ready for one of them, but not for both; after ten such webs he has got through once in a thousand times.
+
+[In the hall](world:Signs) you can be Penelope and ask. But you can also do two things there that nobody in that hall ever could.
+
+**Take your question back.** He has hung up his web, and you ask for the left one. Now pull the thread of time back to the flag, and ask for the right one. He answers that too; for he is the same man at the same moment, and knows nothing of having been asked before. You alone know both answers, and together they are the secret.
+
+**Be the stranger.** You know nothing, and she asks for the wrong web. Pull the thread back and weave the other one. Again and again you get through.
+
+## What a record is worth
+
+What does it mean that nobody has learned anything? They had an answer to that which one does not forget: it means that everything which was seen and heard could have been made up by somebody who knows nothing. And how would he do that? Just as you did it: by going back when the question was the wrong one. In their papers time is turned back on every other page. They call it *rewinding*. For them it is a thought; nobody can do it.
+
+So a record of what was said proves nothing to those who were not there. And that is the very reason why it betrays nothing.
+
+Both things are proved in the [library](warp:signs#two_answers_give_the_secret):
+
+```warp run
+#print two_answers_give_the_secret
+#print nobody_can_tell
+```
+
+## What nobody knows
+
+It has not been proved that the order cannot be found by looking. With eight threads you will find it, if you are patient. With eight hundred nobody knows a quick way that always works, and nobody can say that there is none.
+
+It is a strange question to ask in this universe. Its law can be run backwards as easily as forwards; every step in it can be undone. Are there still things here that are easy to do and hard to undo? There are, as far as anybody knows. He who holds the [Cloth](cloth) in his hands finds the way back to every beginning. But he who has only been shown the end of the thread may search for it for ever.

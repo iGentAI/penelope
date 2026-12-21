@@ -1,0 +1,130 @@
+-- What all places for reading and writing programs have in common: a column of names, a panel
+-- of words beside the text.
+import Ui (Ui, px)
+
+type Item = { label: String, target: String, note: String, role: Int }
+type Group = { title: String, items: List<Item> }
+
+-- How a place shares its room between a panel with words and hands, and the picture beside it.
+-- In a narrow window the panel lies below. x y w h: the picture; ax ay aw ah: the panel; side:
+-- what the panel takes away on the left, or nothing
+type Share = {
+  x: Float, y: Float, w: Float, h: Float, ax: Float, ay: Float, aw: Float, ah: Float,
+  side: Float
+}
+-- the part of the height that is left to the picture
+let upper = 0.56
+fn narrow(u: Ui, w: Float) -> Bool = w < px(u, 600.0)
+fn share(u: Ui, x: Float, y: Float, w: Float, h: Float, want: Float) -> Share {
+  if narrow(u, w) {
+    let k = Math.near(h * upper); Ui.hline(u, x, y + k, w, u.t.line); let l = fmax(1.0, u.k)
+    Share { x: x, y: y, w: w, h: k, ax: x, ay: y + k + l, aw: w, ah: h - k - l, side: 0.0 }
+  }
+  else {
+    let s = fmin(px(u, want), w * 0.38)
+    Share { x: x + s, y: y, w: w - s, h: h, ax: x, ay: y, aw: s, ah: h, side: s }
+  }
+}
+
+-- names to choose from; returns nothing, but calls `go` with the target of the one that was
+-- clicked
+fn column(
+  u: Ui, sc: Ui.Scroll, id: Int, x: Float, y: Float, w: Float, h: Float, gs: List<Group>,
+  here: String, go: fn(String) -> ()
+) {
+  Ui.fill(u, x, y, w, h, u.t.panel)
+  Ui.scrolled(u, sc, id, x, y, w, h, fn(top) {
+    var cy = top + px(u, 10.0)
+    for g in gs {
+      if g.title != "" {
+        cy = cy + px(u, 20.0)
+        Ui.label(u, Font.italic, 14.0, x + px(u, 16.0), cy, g.title, u.t.faint)
+        cy = cy + px(u, 7.0)
+      }
+      for i in g.items {
+        let lh = px(u, 23.0); let on = i.target == here; let o = Ui.over(u, x, cy, w, lh)
+        if on {
+          Ui.fill(u, x, cy, w, lh, u.t.deep); Ui.fill(u, x, cy, px(u, 3.0), lh, u.t.madder)
+        }
+        else if o { Ui.fill_a(u, x, cy, w, lh, u.t.deep, 140) }
+        Ui.label(
+          u, Font.text, 14.5, x + px(u, 16.0), cy + px(u, 16.0), i.label,
+          if on then u.t.ink else if o then u.t.madder else u.t.soft
+        )
+        if i.note != "" {
+          Font.right(
+            u.s, Font.text, 12.0 * u.k, x + w - px(u, 14.0), cy + px(u, 16.0), i.note,
+            Code.colour(u.t, i.role)
+          )
+        }
+        if Ui.click(u, Ui.ident(i.target) + 5, x, cy, w, lh) { go(i.target) }
+        cy = cy + lh
+      }
+    }
+    cy - top + px(u, 20.0)
+  })
+  Ui.vline(u, x + w - 1.0, y, h, u.t.line)
+}
+
+-- program text broken to a width; returns the y below it
+fn text(u: Ui, x: Float, y0: Float, w: Float, size: Float, s: String, warp: Bool) -> Float {
+  let cw = Font.mono_adv * size * u.k * 0.001; let cols = max(16, trunc(w / cw))
+  let lh = Math.near(size * u.k * 1.5); var y = y0
+  for l in Str.lines(s) {
+    var rest = l; var ind = 0; var more = true
+    while more {
+      if Code.columns(rest, len(rest)) + ind <= cols {
+        Code.draw_line(u, size, x + cw * float(ind), y + lh * 0.72, rest, warp); more = false
+      }
+      else {
+        let most = Edit.byte_at(rest, cols - ind); var cut = most
+        while cut > 12 && rest[cut - 1] != ' ' { cut -= 1 }
+        if cut <= 12 { cut = most }
+        Code.draw_line(u, size, x + cw * float(ind), y + lh * 0.72, Str.sub(rest, 0, cut), warp)
+        rest = Str.from(rest, cut); ind = 4
+      }
+      y = y + lh
+    }
+  }
+  y
+}
+-- words in lines; returns the y below them
+fn prose(
+  u: Ui, f: Font.Face, size: Float, x: Float, y0: Float, w: Float, s: String, c: Int
+) -> Float {
+  let lh = Math.near(size * u.k * 1.42); var y = y0; let sp = size * u.k * 0.26
+  for l in Str.lines(s) {
+    var cx = x
+    for wd in Str.words(l) {
+      let ww = Ui.measure(u, f, size, wd)
+      if cx > x && cx + ww > x + w { cx = x; y = y + lh }
+      Ui.label(u, f, size, cx, y + lh * 0.74, wd, c); cx = cx + ww + sp
+    }
+    y = y + lh
+  }
+  y
+}
+fn title(u: Ui, x: Float, y: Float, s: String, c: Int) -> Float {
+  Ui.label(u, Font.italic, 15.0, x, y + px(u, 16.0), s, c); y + px(u, 25.0)
+}
+
+-- the word around a place in a line of Weft or Warp, dots included
+fn word_at(l: String, col: Int) -> String {
+  fn part(i) -> Bool {
+    if i < 0 || i >= len(l) { return false }
+    if l[i] < 128 {
+      return Lexer.is_ident(l[i])
+        || (l[i] == '.' && i > 0 && i + 1 < len(l) && Lexer.is_ident(l[i - 1]))
+    }
+    var j = i
+    while j > 0 && l[j] & 0xC0 == 0x80 { j -= 1 }
+    let (c, _) = Str.decode(l, j); (c >= 0x370 && c < 0x400) || (c >= 0x2080 && c <= 0x209C)
+  }
+  var a = col; var b = col
+  if !part(b) && part(a - 1) { b = a - 1; a = a - 1 }
+  if !part(b) {
+    let (c, k) = if b < len(l) then Str.decode(l, b) else (0, 1)
+    return if c > 127 then Str.sub(l, b, k) else ""
+  }
+  while part(a - 1) { a -= 1 }; while part(b) { b += 1 }; Str.sub(l, a, b - a)
+}

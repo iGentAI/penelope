@@ -1,0 +1,773 @@
+-- Twenty-three laws. The law of this universe was not thought up but looked for. Here are all
+-- the others it could have been, and the search itself: every board of three by three cells
+-- with a few pieces on it is tried, for each of them.
+import Ui (Ui, px)
+
+-- ------------------------------------------------------------------ what a switch can be
+-- A switch has two positions and four sides, which makes eight ways in: 4 * position + side (0
+-- north 1 east 2 south 3 west). If what it does can be undone by sending the light back, every
+-- way in has a partner where light comes out, and the partner of the partner is itself. (No way
+-- is its own partner: that would be a wall, which sends light back as if nothing had happened.)
+-- A law is such a pairing, written as one number: three bits for the partner of each way, the
+-- first way in the highest place.
+fn partner(l: Int, w: Int) -> Int = (l >> (21 - 3 * w)) & 7
+fn pairings() -> List<Int> {
+  var out = []
+  fn go(l: Int, free: Int) { -- free: the ways that have no partner yet, as bits
+    if free == 0 { out = [l, ..out]; return () }
+    let a = @ctz(free); let rest = free & (free - 1)
+    for b in a + 1..8 {
+      if (rest >> b) & 1 == 1 {
+        go(l | (b << (21 - 3 * a)) | (a << (21 - 3 * b)), rest & ~(1 << b))
+      }
+    }
+  }
+  go(0, 255); List.rev(out)
+}
+-- the same law seen in a mirror (if t > 3), turned by t quarters, and with the names of the
+-- positions exchanged (if swap is 1)
+fn seen(l: Int, t: Int, swap: Int) -> Int {
+  fn f(w: Int) -> Int {
+    let s = w & 3; let s = if t > 3 then (4 - s) & 3 else s
+    ((w & 4) ^ (swap * 4)) | ((s + t) & 3)
+  }
+  var r = 0; for w in 0..8 { r = r | (f(partner(l, w)) << (21 - 3 * f(w))) }; r
+}
+-- one for all that look alike
+fn plainest(l: Int) -> Int {
+  var m = l; for t in 0..8 { for s in 0..2 { m = min(m, seen(l, t, s)) } }; m
+}
+let every = pairings()
+let laws = Arr.of_list(List.dedup(List.sort(List.map(every, plainest), fn(a, b) a <= b)))
+let ours = 7                                       -- the one that this universe is made of
+-- the ways in which a law can stand on a board, those that only differ in the names of the
+-- positions taken once
+fn stands(l: Int) -> List<Int> {
+  var r = []; var known = []
+  for t in 0..8 {
+    let a = seen(l, t, 0); let k = min(a, seen(l, t, 1))
+    if !List.contains(known, k) { known = [k, ..known]; r = [a, ..r] }
+  }
+  List.rev(r)
+}
+-- What light does with everything there is: 0 the void, 1 and 2 the mirrors / and \, 3 + 2 *
+-- stand + position the switches. For every kind of cell and direction of the light: 4 * kind
+-- afterwards + direction afterwards
+fn table(l: Int) -> Array<Int> {
+  let os = Arr.of_list(stands(l)); let k = 3 + 2 * len(os); let a = Arr.raw(4 * k, 0)
+  for d in 0..4 {
+    a[d] = d; a[4 + d] = 4 + (d ^ 1); a[8 + d] = 8 + 3 - d
+    for o in 0..len(os) {
+      for p in 0..2 {
+        let q = partner(os[o], 4 * p + ((d + 2) & 3))
+        a[4 * (3 + 2 * o + p) + d] = 4 * (3 + 2 * o + (q >> 2)) + (q & 3)
+      }
+    }
+  }
+  a
+}
+
+-- ------------------------------------------------------------------ what one wishes for
+-- Things with two states, and doors at which light goes in and out. A wish is a list of what
+-- shall happen: state before, state after, door in, door out. Where on the edge the doors are
+-- does not matter.
+-- show: state before, door in, door out, what one sees
+type Wish = {
+  name: String, words: String, doors: Int, what: Array<Int>, show: List<(Int, Int, Int, String)>
+}
+let wishes = #[
+  Wish {
+    name: "To remember",
+    words: "Light passes, and turns it over. A thing with two states that can be changed.",
+    doors: 2, what: #[0, 1, 0, 1, 1, 0, 0, 1],
+    show: [(0, 0, 1, "passing, it turns it over"), (1, 0, 1, "passing again, it turns it back")]
+  },
+  Wish {
+    name: "To be asked",
+    words: "Light that asks comes out at one of two doors, and leaves it as it was. Other light can set it.",
+    doors: 5, what: #[0, 1, 3, 4, 0, 0, 0, 1, 1, 1, 0, 2],
+    show: [
+      (0, 0, 1, "asked: it says no"), (0, 3, 4, "now it is set"),
+      (1, 0, 2, "asked: it says yes"), (1, 4, 3, "and cleared, by the way back")
+    ]
+  },
+  Wish {
+    name: "To be called",
+    words: "A call leaves a mark. What comes next goes back to where the call came from; without a mark it only passes by.",
+    doors: 4, what: #[0, 1, 0, 1, 1, 0, 2, 3, 0, 0, 2, 1],
+    show: [
+      (0, 2, 1, "nobody has called: it passes by"), (0, 0, 1, "a call, and a mark is left"),
+      (1, 2, 3, "the return, to where the call came from")
+    ]
+  }
+]
+-- the twelve doors around a board of 3 x 3: the cell behind each, and the direction of light
+-- that comes in
+let door_cell = #[0, 1, 2, 2, 5, 8, 6, 7, 8, 0, 3, 6]
+let door_dir = #[2, 2, 2, 3, 3, 3, 0, 0, 0, 1, 1, 1]
+-- where light goes from a cell: to another one, or out at a door (-1 - door)
+let next_ = Arr.init(36, fn(q) {
+  let i = q >> 2; let d = q & 3; let x = i % 3 + Light.dx(d); let y = i / 3 + Light.dy(d)
+  if x >= 0 && y >= 0 && x < 3 && y < 3 { 3 * y + x }
+  else {
+    var e = 0
+    for k in 0..12 { if door_cell[k] == i && door_dir[k] == ((d + 2) & 3) { e = k } }
+    -1 - e
+  }
+})
+
+-- ------------------------------------------------------------------ the search
+-- A board is one word, five bits to a cell; 31 stands for a cell of which nothing is known yet.
+-- What lies in a cell is only decided when light enters it: then all possibilities are laid on
+-- the stack, each as a complete state of the search, and the next one is taken from there. So
+-- the search can stop anywhere and go on later. A state: the board in both of its states (a,
+-- b), the board as it is while light runs through it (c), and in one word where the light is
+-- and what has been decided about the doors. Nobody has to look out for light that runs in a
+-- circle for ever: every step has only one past, so light that has come in from outside cannot
+-- get into a circle.
+type Hunt = {
+  law: Int, wish: Int, go: Array<Int>, kinds: Int, most: Int, sa: Array<Int>, sb: Array<Int>,
+  sc: Array<Int>, sp: Array<Int>, mut n: Int,
+  -- limit: pieces allowed at present; last: some board that was just tried
+  mut limit: Int, mut steps: Int, mut found: Bool, mut over: Bool, mut a: Int, mut b: Int,
+  mut doors: Int, mut last: Int
+}
+let blank = (1 << 45) - 1
+fn hunt(law: Int, wish: Int, most: Int) -> Hunt {
+  let g = table(laws[law])
+  let h = Hunt {
+    law: law, wish: wish, go: g, kinds: len(g) / 4, most: most, sa: Arr.raw(400, 0),
+    sb: Arr.raw(400, 0), sc: Arr.raw(400, 0), sp: Arr.raw(400, 0), n: 0, limit: 1, steps: 0,
+    found: false, over: false, a: 0, b: 0, doors: 0, last: blank
+  }
+  start(h); h
+}
+-- cell 4 bits, direction 2, how many of the wishes have come true 2, pieces 3, is state b
+-- known? 1, doors 5 x 4 bits (15: not decided)
+-- a first door in a corner or in the middle: all others are the same, turned or mirrored
+fn start(h: Hunt) {
+  let w = wishes[h.wish]; let q = w.what[2]; h.n = 0
+  for e in [1, 0] {
+    h.sa[h.n] = blank; h.sb[h.n] = blank; h.sc[h.n] = blank
+    h.sp[h.n] = door_cell[e]
+      | (door_dir[e] << 4) | ((0xFFFFF & ~(15 << (4 * q)) | (e << (4 * q))) << 12)
+    h.n = h.n + 1
+  }
+}
+-- is one of the five doors at e?
+fn taken(doors: Int, e: Int) -> Bool {
+  let x = doors ^ (0x11111 * e); let y = (x - 0x11111) & ~x & 0x88888; y != 0
+}
+fn work(h: Hunt, budget: Int) {
+  let go = h.go; let sa = h.sa; let sb = h.sb; let sc = h.sc; let sp = h.sp
+  let what = (wishes[h.wish]).what; let phases = len(what) / 4; var left = budget
+  while left > 0 && !h.over {
+    if h.n == 0 {
+      if h.limit >= h.most { h.over = true } else { h.limit = h.limit + 1; start(h) }; continue
+    }
+    var n = h.n; let limit = h.limit
+    while left > 0 && n > 0 && !h.found {
+      n -= 1; var a = sa[n]; var b = sb[n]; var c = sc[n]; let p = sp[n]; var i = p & 15
+      var d = (p >> 4) & 3; var ph = (p >> 6) & 3; let cost = (p >> 8) & 7
+      var known = (p >> 11) & 1; var doors = p >> 12
+      loop {
+        left -= 1; let sh = 5 * i; var k = (c >>> sh) & 31
+        if k == 31 {
+          -- the light comes to a cell of which nothing is known: anything may be in it
+          if cost < limit {
+            let q = i | (d << 4) | (ph << 6) | ((cost + 1) << 8) | (known << 11) | (doors << 12)
+            var m = h.kinds - 1
+            while m > 0 {
+              let x = (31 ^ m) << sh; sa[n] = a ^ x; sb[n] = b ^ x; sc[n] = c ^ x; sp[n] = q
+              n += 1; m -= 1
+            }
+          }
+          let x = 31 << sh; a = a ^ x; b = b ^ x; c = c ^ x; k = 0 -- go on with the void
+        }
+        let z = go[4 * k + d]; d = z & 3; if z >> 2 != k { c = c ^ ((k ^ (z >> 2)) << sh) }
+        let to = next_[4 * i + d]; if to >= 0 { i = to; continue }
+        -- it leaves the board: through the right door, and is everything as it should be?
+        let e = -1 - to; let o = 4 * what[4 * ph + 3]; let was = (doors >> o) & 15
+        if was == 15 { if taken(doors, e) { break }; doors = doors ^ ((15 ^ e) << o) }
+        else if was != e { break }
+        if what[4 * ph + 1] == 0 { if c != a { break } }
+        else if known == 1 { if c != b { break } }
+        else { if c == a { break }; b = c; known = 1 }
+        ph += 1
+        if ph == phases {
+          h.found = true; h.over = true; h.a = a; h.b = b; h.doors = doors; break
+        }
+        c = if what[4 * ph] == 0 then a else b; let q = 4 * what[4 * ph + 2]
+        let e = (doors >> q) & 15
+        if e != 15 { i = door_cell[e]; d = door_dir[e]; continue }
+        for e in 0..12 {
+          if !taken(doors, e) {
+            sa[n] = a; sb[n] = b; sc[n] = c
+            sp[n] = door_cell[e]
+              | (door_dir[e] << 4) | (ph << 6) | (cost << 8) | (known << 11)
+              | ((doors ^ ((15 ^ e) << q)) << 12)
+            n += 1
+          }
+        }
+        break
+      }
+      h.last = a
+    }
+    h.n = n
+  }
+  h.steps = h.steps + budget - left
+}
+fn pieces(b: Int) -> Int {
+  var n = 0; for i in 0..9 { let k = (b >>> (5 * i)) & 31; if k != 0 && k != 31 { n += 1 } }; n
+}
+fn door_of(h: Hunt, q: Int) -> Int = (h.doors >> (4 * q)) & 15
+-- Written once more, as plainly as possible: light goes in at a door; where does it come out,
+-- and what has become of the board?
+fn through(go: Array<Int>, board: Int, e: Int) -> (Int, Int) {
+  var c = board; var i = door_cell[e]; var d = door_dir[e]
+  loop {
+    let k = (c >>> (5 * i)) & 31; let z = go[4 * (if k == 31 then 0 else k) + d]
+    if k != 31 { c = c & ~(31 << (5 * i)) | ((z >> 2) << (5 * i)) }
+    d = z & 3; let t = next_[4 * i + d]
+    if t < 0 { return (-1 - t, c) }
+    i = t
+  }
+}
+-- forwards, and backwards
+fn holds(h: Hunt) -> Bool {
+  let w = (wishes[h.wish]).what
+  for p in 0..len(w) / 4 {
+    let x = if w[4 * p] == 0 then h.a else h.b; let y = if w[4 * p + 1] == 0 then h.a else h.b
+    let (e, r) = through(h.go, x, door_of(h, w[4 * p + 2]))
+    let (f, s) = through(h.go, y, door_of(h, w[4 * p + 3]))
+    if e != door_of(h, w[4 * p + 3])
+      || r != y || f != door_of(h, w[4 * p + 2]) || s != x { return false }
+  }
+  true
+}
+
+-- ------------------------------------------------------------------ how a law is drawn
+-- By its ways: from the side where light comes in to the side where it goes out. Blue: the
+-- switch stays as it is. Red, with an arrow: it turns over, and then other ways are open.
+fn mid(x: Float, y: Float, s: Float, side: Int) -> (Float, Float) =
+  (x + s * (0.5 + 0.5 * float(Light.dx(side))), y + s * (0.5 + 0.5 * float(Light.dy(side))))
+fn way(x: Float, y: Float, s: Float, a: Int, b: Int, k: Float) -> Array<Float> {
+  -- from the middle of side a to that of side b; k: how far of it
+  let (ax, ay) = mid(x, y, s, a); let (bx, by) = mid(x, y, s, b); let cx = x + 0.5 * s
+  let cy = y + 0.5 * s; let v = Vec.new()
+  -- back to where it came from
+  if a == b {
+    let tx = float(Light.dy(a)) * s * 0.13; let ty = float(Light.dx(a)) * s * 0.13
+    for i in 0..13 {
+      let t = Math.pi * float(i) / 12.0 * k; let q = 0.32 * Math.sin(t)
+      Vec.push(v, ax + (cx - ax) * 2.0 * q + tx * Math.cos(t))
+      Vec.push(v, ay + (cy - ay) * 2.0 * q + ty * Math.cos(t))
+    }
+  }
+  else {
+    for i in 0..13 {
+      let t = float(i) / 12.0 * k; let u = 1.0 - t; let m = 0.75
+      Vec.push(
+        v, u * u * ax + 2.0 * u * t * (cx * m + (ax + bx) * 0.5 * (1.0 - m)) + t * t * bx
+      )
+      Vec.push(
+        v, u * u * ay + 2.0 * u * t * (cy * m + (ay + by) * 0.5 * (1.0 - m)) + t * t * by
+      )
+    }
+  }
+  Vec.to_array(v)
+}
+fn switch_(u: Ui, x: Float, y: Float, s: Float, law: Int, p: Int, a: Int) {
+  let th = fmax(1.2, s * 0.06)
+  for i in 0..4 { let q = partner(law, 4 * p + i); if q >> 2 == p {
+    if q & 3 > i { Gfx.polyline(u.s, way(x, y, s, i, q & 3, 1.0), th, u.t.indigo, a) }
+  } else {
+    let w = way(x, y, s, i, q & 3, 0.94); Gfx.polyline(u.s, w, th, u.t.madder, a)
+    let n = len(w); let ex = w[n - 2]; let ey = w[n - 1]; let dx = ex - w[n - 6]
+    let dy = ey - w[n - 5]; let l = fmax(0.001, Math.hypot(dx, dy)); let r = s * 0.12
+    let ux = dx / l; let uy = dy / l
+    Gfx.poly(
+      u.s,
+      #[
+        ex + ux * r * 0.5, ey + uy * r * 0.5, ex - ux * r - uy * r * 0.62,
+        ey - uy * r + ux * r * 0.62, ex - ux * r + uy * r * 0.62, ey - uy * r - ux * r * 0.62
+      ],
+      u.t.madder, a
+    )
+  } }
+  Gfx.disc(u.s, x + s * 0.5, y + s * 0.5, s * 0.085, if p == 0 then u.t.paper else u.t.ink, a)
+  Gfx.ring(u.s, x + s * 0.5, y + s * 0.5, s * 0.085, fmax(1.0, s * 0.025), u.t.ink, a)
+}
+fn piece(u: Ui, x: Float, y: Float, s: Float, os: Array<Int>, k: Int, a: Int) {
+  if k == 1 {
+    Gfx.line(
+      u.s, x + s * 0.12, y + s * 0.88, x + s * 0.88, y + s * 0.12, fmax(1.5, s * 0.1), u.t.soft,
+      a
+    )
+  }
+  else if k == 2 {
+    Gfx.line(
+      u.s, x + s * 0.12, y + s * 0.12, x + s * 0.88, y + s * 0.88, fmax(1.5, s * 0.1), u.t.soft,
+      a
+    )
+  }
+  else if k > 2 && k < 31 {
+    Gfx.round_rect(u.s, x + 1.0, y + 1.0, s - 2.0, s - 2.0, s * 0.12, u.t.deep, a)
+    switch_(u, x, y, s, os[(k - 3) >> 1], (k - 3) & 1, a)
+  }
+}
+
+-- ------------------------------------------------------------------ the place
+-- one of 69 questions: can law l do what is wished for? 0 not asked yet, -1 no (with so many
+-- pieces at most), else the number of pieces
+type Answer = { mut n: Int, mut most: Int, mut steps: Int, mut h: Option<Hunt> }
+-- a thing that was found, at work: light on its way through it
+type Bench = {
+  mut law: Int, mut c: Int, mut turn: Int, mut out: Bool, mut i: Int, mut d: Int, mut k: Float,
+  mut rest: Float, trail: Vec.Vec<(Float, Float)>, mut has: Bool
+}
+type Hall = {
+  answers: Array<Answer>, benches: Array<Bench>, mut law: Int, mut at: Int, mut run: Bool,
+  mut hunt: Option<Hunt>, mut most: Int, mut steps: Int, mut give: Int, sc: Ui.Scroll,
+  mut p: Int, mut side: Int, mut t: Float, mut seen_all: Bool, mut slow: Bool
+}
+let hall = Hall {
+  answers: Arr.init(69, fn(_) Answer { n: 0, most: 0, steps: 0, h: None }),
+  benches: Arr.init(3, fn(_) Bench {
+    law: -1, c: 0, turn: 0, out: true, i: 0, d: 0, k: 0.0, rest: 0.4, trail: Vec.new(),
+    has: false
+  }),
+  law: 7, at: 0, run: false, hunt: None, most: 4, steps: 0, give: 60000, sc: Ui.new_scroll(),
+  p: 0, side: 2, t: 1.0, seen_all: false, slow: true
+}
+fn answer(h: Hall, l: Int, w: Int) -> Answer = h.answers[3 * l + w]
+fn all_three(h: Hall, l: Int) -> Bool = (answer(h, l, 0)).n > 0
+  && (answer(h, l, 1)).n > 0 && (answer(h, l, 2)).n > 0
+fn asked(h: Hall, l: Int) -> Bool {
+  for w in 0..3 {
+    let a = answer(h, l, w); if a.n == 0 || (a.n < 0 && a.most < h.most) { return false }
+  }
+  true
+}
+fn begin(h: Hall, most: Int) {
+  h.most = most; h.at = 0; h.run = true; h.hunt = None; h.steps = 0; h.give = 60000
+  h.seen_all = false
+  if most == 4 { for a in h.answers { a.n = 0; a.h = None; a.steps = 0 } }
+  for b in h.benches { b.law = -1 }
+}
+fn search(u: Ui, h: Hall) { -- as much of it as fits into one moment
+  h.give = clamp(
+    trunc(float(h.give) * (if u.cost <= 0.0 then 1.0 else fclamp(0.011 / u.cost, 0.7, 1.25))),
+    20000, 600000
+  )
+  var left = if h.slow && h.at < 3 * 23 then min(h.give, 90000) else h.give
+  while left > 0 && h.run { match h.hunt {
+    None => {
+      if h.at >= 69 {
+        h.run = false; h.seen_all = true; h.law = if h.most == 4 then ours else h.law; return ()
+      }
+      let a = h.answers[h.at]
+      if a.n > 0 { h.at = h.at + 1 }
+      else { h.hunt = Some(hunt(h.at / 3, h.at % 3, h.most)); h.law = h.at / 3 }
+    }
+    Some(q) => {
+      let b = min(left, 60000); let s = q.steps; work(q, b); let did = q.steps - s; left -= did
+      h.steps = h.steps + did
+      if q.over {
+        let a = h.answers[h.at]; a.steps = q.steps; a.most = h.most
+        if q.found {
+          assert(holds(q), "a thing was found that does not work"); a.n = pieces(q.a)
+          a.h = Some(q)
+        }
+        else { a.n = -1 }
+        h.hunt = None; h.at = h.at + 1
+        if h.slow { left = 0 }
+      }
+    }
+  } }
+}
+-- a found thing at work
+fn at_door(e: Int) -> (Float, Float) {
+  let i = door_cell[e]
+  (float(i % 3) - float(Light.dx(door_dir[e])), float(i / 3) - float(Light.dy(door_dir[e])))
+}
+fn go_on(b: Bench, q: Hunt, dt: Float) {
+  let show = (wishes[q.wish]).show; let (st, din, _, _) = List.nth(show, b.turn)
+  if b.out {
+    b.rest = b.rest - dt
+    if b.rest <= 0.0 {
+      b.out = false; b.c = if st == 0 then q.a else q.b; let e = door_of(q, din); b.i = -1 - e
+      b.d = door_dir[e]; b.k = 0.0; Vec.clear(b.trail); let (x, y) = at_door(e)
+      Vec.push(b.trail, (x - 0.5 * float(Light.dx(b.d)), y - 0.5 * float(Light.dy(b.d))))
+      Vec.push(b.trail, (x, y))
+    }
+  }
+  else { b.k = b.k + dt * 5.0; while b.k >= 1.0 && !b.out { b.k = b.k - 1.0
+    -- it is outside again
+    if b.i <= -100 { b.out = true; b.rest = 0.9; b.turn = (b.turn + 1) % List.len(show) }
+    else {
+      let i = if b.i < 0 then door_cell[-1 - b.i] else b.i; let k0 = (b.c >>> (5 * i)) & 31
+      let k = if k0 == 31 then 0 else k0; let z = q.go[4 * k + b.d]
+      if k0 != 31 { b.c = b.c & ~(31 << (5 * i)) | ((z >> 2) << (5 * i)) }
+      b.d = z & 3; Vec.push(b.trail, (float(i % 3), float(i / 3))); let to = next_[4 * i + b.d]
+      b.i = if to < 0 then -100 + to else to
+      if to < 0 { let (x, y) = at_door(-1 - to); Vec.push(b.trail, (x, y)) }
+      else { Vec.push(b.trail, (float(to % 3), float(to / 3))) }
+      Vec.pop(b.trail); ()
+    }
+  } }
+}
+fn light_at(b: Bench) -> (Float, Float) { -- between the last place and the next one
+  let (x, y) = if b.i <= -100 { at_door(-101 - b.i) }
+    else if b.i < 0 {
+      let (dx, dy) = (door_cell[-1 - b.i] % 3, door_cell[-1 - b.i] / 3); (float(dx), float(dy))
+    }
+    else { (float(b.i % 3), float(b.i / 3)) }
+  let q = 1.0 - b.k; (x - q * float(Light.dx(b.d)), y - q * float(Light.dy(b.d)))
+}
+fn bench(u: Ui, h: Hall, w: Int, x: Float, y: Float, size: Float) {
+  let a = answer(h, h.law, w); let wi = wishes[w]; let b = h.benches[w]
+  let s = Math.near(size / 5.0); let ox = Math.near(x + (size - 5.0 * s) * 0.5) + s
+  let oy = y + px(u, 28.0) + s
+  let mine = match h.hunt { Some(q) => q.law == h.law && q.wish == w, None => false }
+  Ui.label(
+    u, Font.text, if size < px(u, 170.0) then 14.5 else 18.0, x, y + px(u, 16.0), wi.name,
+    u.t.ink
+  )
+  let os = Arr.of_list(stands(laws[h.law]))
+  Ui.fill(u, ox - s, oy - s, 5.0 * s, 5.0 * s, u.t.panel)
+  for i in 0..4 {
+    Ui.fill(u, ox + float(i) * s, oy, 1.0, 3.0 * s, u.t.line)
+    Ui.fill(u, ox, oy + float(i) * s, 3.0 * s, 1.0, u.t.line)
+  }
+  fn board(c: Int, al: Int) {
+    for i in 0..9 {
+      let k = (c >>> (5 * i)) & 31
+      if k != 0 && k != 31 {
+        piece(u, ox + float(i % 3) * s, oy + float(i / 3) * s, s, os, k, al)
+      }
+    }
+  }
+  match (if mine then h.hunt else a.h) {
+    Some(q) => { if mine { board(q.last, 150) } else {
+      if b.law != h.law {
+        b.law = h.law; b.turn = 0; b.out = true; b.rest = 0.3 + 0.4 * float(w); b.c = q.a
+        Vec.clear(b.trail)
+      }
+      if u.kind == 22 { go_on(b, q, u.dt) }
+      u.anim = true
+      board(b.c, 256); let gold = if u.t.night then 0xFFD98A else 0xD9982B
+      let n = Vec.size(b.trail)
+      for d in 0..wi.doors {
+        let e = door_of(q, d)
+        if e < 12 {
+          let (ex, ey) = at_door(e)
+          let cx = ox + (ex + 0.5 + 0.28 * float(Light.dx(door_dir[e]))) * s
+          let cy = oy + (ey + 0.5 + 0.28 * float(Light.dy(door_dir[e]))) * s
+          Gfx.disc(u.s, cx, cy, s * 0.07, u.t.faint, 200)
+        }
+      }
+      let (lx, ly) = if b.out then (0.0, 0.0) else light_at(b)
+      fn p(q: (Float, Float)) -> (Float, Float) =
+        (ox + (fst(q) + 0.5) * s, oy + (snd(q) + 0.5) * s)
+      if n > 0 {
+        for i in 1..n {
+          let (x0, y0) = p(Vec.get(b.trail, i - 1)); let (x1, y1) = p(Vec.get(b.trail, i))
+          Gfx.line(u.s, x0, y0, x1, y1, s * 0.12, gold, if b.out then 90 else 150)
+        }
+        if !b.out {
+          let (x0, y0) = p(Vec.top(b.trail)); let (x1, y1) = p((lx, ly))
+          Gfx.line(u.s, x0, y0, x1, y1, s * 0.12, gold, 150)
+          Gfx.disc(u.s, x1, y1, s * 0.3, gold, 90)
+          Gfx.disc(u.s, x1, y1, s * 0.16, 0xFFFBEE, 256)
+        }
+      }
+    } }
+    None => ()
+  }
+  let cy = oy + 4.0 * s + px(u, 6.0)
+  let say = if mine then "trying …"
+    else match a.n {
+      0 => ""
+      -1 => Str.concat(["not with up to ", if a.most == 5 then "five" else "four", " pieces"])
+      1 => "with a single piece"
+      n => Str.concat(["with ", Str.of_int(n), " pieces"])
+    }
+  let steps_ = Str.concat([many(a.steps), " steps"])
+  Ui.label(
+    u, Font.bold, 14.0, x, cy + px(u, 14.0), say,
+    if a.n > 0 then u.t.verdigris else if a.n < 0 && !mine then u.t.madder else u.t.soft
+  )
+  if a.steps > 0 && !mine && Ui.measure(
+    u, Font.bold, 14.0, say
+  ) + Ui.measure(u, Font.text, 12.5, steps_) + px(u, 12.0) < size {
+    Font.right(u.s, Font.text, 12.5 * u.k, x + size, cy + px(u, 14.0), steps_, u.t.faint)
+  }
+  let now =
+    if a.n > 0 && !mine {
+      let (_, _, _, m) = List.nth(
+        wi.show,
+        if b.out && b.rest < 0.88 && Vec.size(b.trail) > 0 then
+          (b.turn + List.len(wi.show) - 1) % List.len(wi.show)
+        else b.turn
+      )
+      m
+    }
+    else { "" }
+  Desk.prose(
+    u, Font.text, 13.5, x, cy + px(u, 20.0), size, if now != "" then now else wi.words,
+    if now != "" then u.t.ink else u.t.faint
+  )
+  ()
+}
+fn many(n: Int) -> String {
+  if n < 1000 { return Str.of_int(n) }
+  Str.concat([many(n / 1000), ",", Str.pad_left(Str.of_int(n % 1000), 3, '0')])
+}
+-- the switch itself, large; whoever presses a side sends light in there
+fn large(u: Ui, h: Hall, x: Float, y: Float, s: Float) {
+  let l = laws[h.law]
+  if h.t < 1.0 {
+    h.t = h.t + u.dt * 1.6; u.anim = true
+    if h.t >= 1.0 { h.t = 1.0; h.p = partner(l, 4 * h.p + h.side) >> 2 }
+  }
+  let q = partner(l, 4 * h.p + h.side)
+  let turn = if h.t < 1.0 && q >> 2 != h.p && h.t > 0.5 then 1 - h.p else h.p
+  Gfx.round_rect(u.s, x, y, s, s, s * 0.06, u.t.panel, 256); switch_(u, x, y, s, l, turn, 256)
+  let gold = if u.t.night then 0xFFD98A else 0xD9982B
+  if h.t < 1.0 {
+    let w = way(x, y, s, h.side, q & 3, 1.0); let n = len(w) / 2; let f = h.t * float(n - 1)
+    let i = min(n - 2, trunc(f)); let k = f - float(i)
+    let lx = w[2 * i] * (1.0 - k) + w[2 * i + 2] * k
+    let ly = w[2 * i + 1] * (1.0 - k) + w[2 * i + 3] * k
+    Gfx.disc(u.s, lx, ly, s * 0.09, gold, 120); Gfx.disc(u.s, lx, ly, s * 0.045, 0xFFFBEE, 256)
+  }
+  for d in 0..4 {
+    let (mx, my) = mid(x, y, s, d); let bx = mx + float(Light.dx(d)) * px(u, 14.0)
+    let by = my + float(Light.dy(d)) * px(u, 14.0)
+    let o = Ui.over(u, bx - px(u, 13.0), by - px(u, 13.0), px(u, 26.0), px(u, 26.0))
+    Gfx.disc(u.s, bx, by, px(u, 8.0), if o then u.t.madder else gold, 256)
+    Gfx.disc(u.s, bx, by, px(u, 3.6), 0xFFFBEE, 256)
+    if Ui.click(u, 7300 + d, bx - px(u, 13.0), by - px(u, 13.0), px(u, 26.0), px(u, 26.0))
+      && h.t >= 1.0 { h.side = d; h.t = 0.0; u.anim = true }
+  }
+}
+fn card(u: Ui, h: Hall, l: Int, x: Float, y: Float, w: Float, hh: Float) {
+  let on = l == h.law; let o = Ui.over(u, x, y, w, hh)
+  if on || o {
+    Gfx.round_rect(u.s, x, y, w, hh, px(u, 4.0), if on then u.t.deep else u.t.panel, 256)
+  }
+  if all_three(h, l) { Ui.rounded_frame(u, x, y, w, hh, px(u, 4.0), u.t.verdigris) }
+  let s = Math.near(fmin((w - px(u, 14.0)) * 0.5, hh - px(u, 26.0)))
+  let gx = x + (w - 2.0 * s - px(u, 5.0)) * 0.5; let gy = y + px(u, 5.0)
+  for p in 0..2 {
+    let sx = gx + float(p) * (s + px(u, 5.0))
+    Ui.fill(u, sx, gy, s, s, if on then u.t.paper else u.t.panel)
+    switch_(u, sx, gy, s, laws[l], p, 256)
+  }
+  for w2 in 0..3 {
+    let a = answer(h, l, w2)
+    let t = if a.n == 0 then "·" else if a.n < 0 then "–" else Str.of_int(a.n)
+    Font.center(
+      u.s, if a.n > 0 then Font.bold else Font.text, 13.0 * u.k,
+      x + w * (0.25 + 0.25 * float(w2)), y + hh - px(u, 7.0), t,
+      if a.n > 0 then u.t.verdigris else u.t.faint
+    )
+  }
+  if Ui.click(u, 7400 + l, x, y, w, hh) {
+    h.law = l; h.p = 0; h.t = 1.0
+    if !h.run && !asked(h, l) {
+      h.most = max(h.most, 4); h.at = 3 * l; h.hunt = None; h.run = true; h.seen_all = true
+    }
+  }
+}
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let h = hall; let room = Desk.share(u, x0, y0, w0, h0, 262.0)
+  let m = px(u, if room.side > 0.0 then 20.0 else 10.0); let x = room.x + m
+  let w = room.w - 2.0 * m; Ui.fill(u, room.x, room.y, room.w, room.h, u.t.paper)
+  -- one law alone: stop when it is done
+  if u.kind == 22 && h.run {
+    let upto = h.at / 3; search(u, h)
+    if h.seen_all && h.run && h.at / 3 != upto { h.run = false; h.hunt = None }
+  }
+  if h.run { u.anim = true }
+  let cols =
+    if room.side == 0.0 then 6 else if w > px(u, 1250.0) || room.h < px(u, 640.0) then 12 else 8
+  let cw = w / float(cols); let ch = fmin(cw * 0.5 + px(u, 26.0), px(u, 92.0))
+  let rows = (23 + cols - 1) / cols; var cy = room.y + px(u, 12.0)
+  for l in 0..23 {
+    card(u, h, l, x + cw * float(l % cols), cy + ch * float(l / cols), cw - px(u, 4.0), ch - px(
+      u, 4.0
+    ))
+  }
+  cy = cy + ch * float(rows) + px(u, 16.0)
+  let rest = room.y + room.h - cy
+  if room.side > 0.0 && rest > px(u, 200.0) {
+    Ui.hline(u, x, cy - px(u, 8.0), w, u.t.line); let gap = px(u, 26.0)
+    let size = fmin((w - 4.0 * gap) / 3.9, rest - px(u, 130.0)); let big = size * 0.72
+    Ui.label(
+      u, Font.text, 18.0, x, cy + px(u, 16.0),
+      Str.concat(
+        ["Law ", Str.of_int(h.law + 1), if h.law == ours then ", that of this universe" else ""]
+      ),
+      u.t.ink
+    )
+    large(u, h, x + px(u, 24.0), cy + px(u, 58.0), big)
+    Desk.prose(
+      u, Font.text, 13.5, x, cy + px(u, 58.0) + big + px(u, 34.0), size,
+      "Press a light to send it in. Blue ways leave the switch as it is. Red ones turn it over, and then other ways are open.",
+      u.t.faint
+    )
+    for i in 0..3 {
+      bench(
+        u, h, i, x + size * 1.02 + gap * 1.3 + float(i) * (size * 0.96 + gap), cy, size * 0.96
+      )
+    }
+  } else if rest > px(u, 90.0) {
+    let s = fmin(rest - px(u, 40.0), w * 0.3); large(u, h, x + px(u, 24.0), cy + px(u, 22.0), s)
+  }
+  panel(u, h, room.ax, room.ay, room.aw, room.ah, room.side == 0.0)
+}
+fn panel(u: Ui, h: Hall, x: Float, y: Float, sw: Float, hh: Float, below: Bool) {
+  Ui.fill(u, x, y, sw, hh, u.t.panel); Ui.vline(u, x + sw - 1.0, y, hh, u.t.line)
+  let pad = px(u, 16.0); let w = sw - 2.0 * pad; let l = x + pad
+  Ui.scrolled(u, h.sc, 7390, x, y, sw, hh, fn(top) {
+    var cy = top + px(u, 12.0)
+    fn say(s: String, c: Int) {
+      cy = Desk.prose(u, Font.text, 14.5, l, cy, w, s, c) + px(u, 9.0)
+    }
+    let all_ = List.all(List.range(0, 23), fn(l) asked(h, l))
+    let good = List.filter(List.range(0, 23), fn(l) all_three(h, l))
+    -- where they have no room above
+    if below {
+      let gap = px(u, 14.0); let size = (w - 2.0 * gap) / 3.0
+      for i in 0..3 { bench(u, h, i, l + float(i) * (size + gap), cy, size) }
+      cy = cy + size + px(u, 152.0)
+    }
+    if h.run && !h.seen_all {
+      if Ui.button(u, l, cy, "Hold", false) { h.run = false }
+      cy = cy + px(u, 38.0)
+      Ui.label(
+        u, Font.text, 14.0, l, cy + px(u, 14.0),
+        Str.concat(["law ", Str.of_int(h.at / 3 + 1), " of 23, ", many(h.steps), " steps"]),
+        u.t.verdigris
+      )
+      cy = cy + px(u, 24.0); h.slow = !Ui.toggle(u, l, cy, "as fast as it goes", !h.slow)
+      cy = cy + px(u, 30.0)
+    }
+    else {
+      let held = h.at > 0 && h.at < 69 && !h.seen_all
+      if Ui.button(
+        u, l, cy, if held then "Go on" else if all_ then "Search once more" else "Search", !all_
+      ) { if held { h.run = true } else { begin(h, 4) }; u.again = true }
+      cy = cy + px(u, 40.0)
+    }
+    if all_ && !h.run {
+      say(
+        Str.concat([
+          if List.len(good) == 2 then "Two of the twenty-three"
+          else Str.of_int(List.len(good)) ++ " of the twenty-three",
+          " can do all three: ",
+          Str.join(List.map(good, fn(g) "law " ++ Str.of_int(g + 1)), " and "), "."
+        ]),
+        u.t.verdigris
+      )
+      if h.most == 4 {
+        say(
+          "Every board of three by three cells with up to four pieces has been tried, or ruled out because light had already gone wrong. A computer can be built from both of the two. Law 5 needs nineteen kinds of cell, law 8 only eleven, and its rule can be said in one sentence. So this universe was made of law 8.",
+          u.t.soft
+        )
+        if Ui.link(
+          u, Font.text, 14.5, l, cy + px(u, 14.0), "Try five pieces, too", u.t.indigo
+        ) { begin(h, 5) }
+        cy = cy + px(u, 24.0); say("That is some thirty times the work.", u.t.faint)
+      }
+    }
+    say(
+      "A switch has two positions and four sides. Light comes in at one side and goes out at another, and perhaps the switch turns over. If all that shall work the same backwards, the eight ways in must be joined in pairs. (A way in that is its own way out would be nothing but a wall.) There are 105 ways to do that. If one turns them, mirrors them and exchanges the names of the positions, 23 are left. Here they all are, each in both of its positions.",
+      u.t.soft
+    )
+    say(
+      "What can be built from such a switch and mirrors? For a computer one needs three things at least: one that remembers, one that can be asked, and one that can be called and returned from.",
+      u.t.soft
+    )
+    say(
+      "This is the search in which the law of this universe was found. Then it ran outside, on the first afternoon. Here it runs once more, on a machine made of what it found.",
+      u.t.soft
+    )
+    if Ui.link(
+      u, Font.text, 14.5, l, cy + px(u, 14.0), "The law", u.t.indigo
+    ) { Shell.go("law") }
+    cy = cy + px(u, 24.0)
+    if Ui.link(u, Font.text, 14.5, l, cy + px(u, 14.0), "How one searches", u.t.indigo) {
+      Shell.go("src:Laws#work")
+    }
+    cy = cy + px(u, 24.0)
+    cy - top + px(u, 14.0)
+  })
+}
+-- for the photograph: the law of this universe with what can be built from it
+fn posed() -> fn() -> () {
+  let h = hall
+  if h.run || h.seen_all { return fn() () }
+  for w in 0..3 {
+    let q = hunt(ours, w, 4); work(q, 100000000); let a = answer(h, ours, w); a.n = pieces(q.a)
+    a.h = Some(q); a.most = 4; a.steps = q.steps; let b = h.benches[w]; b.law = ours; b.c = q.a
+    b.out = true; b.turn = 0; b.rest = 0.0
+    for _ in 0..9 + 3 * w { go_on(b, q, 0.09) }
+  }
+  fn() {
+    for w in 0..3 {
+      let a = answer(h, ours, w); a.n = 0; a.h = None; a.steps = 0; let b = h.benches[w]
+      b.law = -1; Vec.clear(b.trail)
+    }
+  }
+}
+let started = {
+  Shell.register("Laws", fn() Shell.Place { title: "Twenty-three laws", view: view }); true
+}
+
+test "the search finds the law" {
+  assert(List.len(every) == 105, "there are ${List.len(every)} pairings")
+  assert(len(laws) == 23, "there are ${len(laws)} kinds")
+  for m in 0..11 {
+    if m > 2 { for d in 0..4 { let (a, e) = Light.meet(m, d); ignore((a, e)) } }
+  }
+  fn ask(l: Int, w: Int) -> Int {
+    let q = hunt(l, w, 4); work(q, 1 << 40)
+    if q.found {
+      assert(holds(q), "law ${l} wish ${w}: it does not work")
+      assert(pieces(q.a) == q.limit, "not the fewest"); pieces(q.a)
+    }
+    else { -1 }
+  }
+  for (l, a, b, c) in [
+    (7, 4, 4, 4), (3, -1, -1, 1), (6, 4, -1, 1), (12, 4, -1, 1), (22, 1, -1, -1),
+    (20, 4, -1, -1), (0, -1, -1, -1), (15, -1, -1, -1)
+  ] { let r = (ask(l, 0), ask(l, 1), ask(l, 2)); assert(r == (a, b, c), "law ${l}: ${r}") }
+}
+test "law 8 is the law" {
+  -- the vane of this universe is one of the ways in which law 8 can stand on a board
+  let go = table(laws[ours]); let os = List.len(stands(laws[ours])); assert(os == 4, "stands")
+  let names = Arr.make(11, -1); names[0] = 0; names[1] = 1; names[2] = 2
+  for h in 0..4 {
+    for s in 0..2 {
+      let m = 3 + 2 * h + s; var hit = -1
+      for k in 3..11 {
+        var ok = true
+        for d in 0..4 {
+          let (n, e) = Light.meet(m, d); let z = go[4 * k + d]
+          if z & 3 != e || (z >> 2 == k) != (n == m) { ok = false }
+        }
+        if ok { hit = k }
+      }
+      assert(hit >= 0, "a vane that is none of them"); names[m] = hit
+    }
+  }
+  for m in 0..11 {
+    for d in 0..4 {
+      let (n, e) = Light.meet(m, d)
+      assert(go[4 * names[m] + d] == 4 * names[n] + e, "they differ")
+    }
+  }
+}

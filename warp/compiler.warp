@@ -1,0 +1,207 @@
+-- A small compiler, and why it is right. It turns sums and products into instructions of
+-- the Loom, in the manner of the large one: values lie in slots, a name is used where it
+-- is, and what is needed only on the way is stacked above.
+
+-- A name is the number of the slot in which its value lies.
+inductive Term
+| num (n : Nat)
+| name (x : Nat)
+| plus (a b : Term)
+| times (a b : Term)
+
+-- What a term means, if `f` says what stands in every slot of the frame.
+def Term.value (f : Nat → Nat) : Term → Nat
+| num n => n
+| name x => f x
+| plus a b => Term.value f a + Term.value f b
+| times a b => Term.value f a * Term.value f b
+
+-- Three instructions: put a number into a slot; add, or multiply, what stands in two slots,
+-- and put it into a third.
+inductive Op
+| ldi (d n : Nat)
+| add (d a b : Nat)
+| mul (d a b : Nat)
+
+def Op.run (f : Nat → Nat) : Op → (Nat → Nat)
+| ldi d n => poke f d n
+| add d a b => poke f d (f a + f b)
+| mul d a b => poke f d (f a * f b)
+def run : List Op → (Nat → Nat) → (Nat → Nat)
+| [], f => f
+| o :: os, f => run os (Op.run f o)
+
+-- ------------------------------------------------------------------ the compiler
+-- Where the value will be found: that of a name where it always was, everything else in
+-- slot d.
+def Term.place : Term → Nat → Nat
+| name x, _ => x
+| num _, d => d
+| plus _ _, d => d
+| times _ _, d => d
+
+-- The slots from d on are free.
+def compile : Term → Nat → List Op
+| num n, d => [ldi d n]
+| name _, _ => []
+| plus a b, d => compile a d ++ (compile b (d + 1) ++ [add d (a.place d) (b.place (d + 1))])
+| times a b, d => compile a d ++ (compile b (d + 1) ++ [mul d (a.place d) (b.place (d + 1))])
+
+-- (s2 * s3 + 7) * s2, with the free slots beginning at 4
+#eval compile (times (plus (times (name 2) (name 3)) (num 7)) (name 2)) 4
+
+-- ---------------------------------------------------------------- small things about slots
+theorem Nat.lt_ne {x d : Nat} (h : x < d) : ¬(x = d) := by
+  intro e
+  obtain ⟨k, hk⟩ := h
+  rw [← e, Nat.succ_add, ← Nat.add_succ] at hk
+  have z : x + succ k = x + 0 := hk
+  have w := Nat.add_left_cancel z
+  contradiction
+theorem Nat.lt_step {x d : Nat} (h : x < d) : x < d + 1 := Nat.le_trans h (Nat.le_succ d)
+theorem Nat.lt_next (d : Nat) : d < d + 1 := Nat.le_refl (d + 1)
+theorem Nat.same_not {a b : Nat} (h : ¬(a = b)) : a.same b = false := by
+  cases k : a.same b with
+  | false => rfl
+  | true => exact absurd (Nat.eq_of_same k) h
+-- writing into one slot leaves the others as they are
+theorem poke_there (f : Nat → V) {a b : Nat} (v : V) (h : ¬(b = a)) :
+    poke f a v b = f b := by
+  simp [poke, Nat.same_not h]
+
+theorem run_append (p q : List Op) (f : Nat → Nat) : run (p ++ q) f = run q (run p f) := by
+  induction p generalizing f with
+  | nil => rfl
+  | cons o p ih => exact ih (Op.run f o)
+
+-- All names of a term lie below d.
+def Term.below (d : Nat) : Term → Prop
+| num _ => True
+| name x => x < d
+| plus a b => Term.below d a ∧ Term.below d b
+| times a b => Term.below d a ∧ Term.below d b
+theorem Term.below_step (t : Term) {d : Nat} (h : Term.below d t) :
+    Term.below (d + 1) t := by
+  induction t with
+  | num n => exact True.intro
+  | name x => exact Nat.lt_step h
+  | plus a b iha ihb =>
+    obtain ⟨ha, hb⟩ := h
+    exact ⟨iha ha, ihb hb⟩
+  | times a b iha ihb =>
+    obtain ⟨ha, hb⟩ := h
+    exact ⟨iha ha, ihb hb⟩
+theorem Term.place_below (t : Term) {d : Nat} (h : Term.below d t) : t.place d < d + 1 := by
+  cases t with
+  | num n => exact Nat.lt_next d
+  | name x => exact Nat.lt_step h
+  | plus a b => exact Nat.lt_next d
+  | times a b => exact Nat.lt_next d
+-- the meaning of a term depends on nothing but its names
+theorem Term.value_same (t : Term) {f g : Nat → Nat} (d : Nat) (h : Term.below d t) (e : ∀ x, x < d → g x = f x) :
+    Term.value g t = Term.value f t := by
+  induction t with
+  | num n => rfl
+  | name x => exact e x h
+  | plus a b iha ihb =>
+    obtain ⟨ha, hb⟩ := h
+    show Term.value g a + Term.value g b = Term.value f a + Term.value f b
+    rw [iha ha, ihb hb]
+  | times a b iha ihb =>
+    obtain ⟨ha, hb⟩ := h
+    show Term.value g a * Term.value g b = Term.value f a * Term.value f b
+    rw [iha ha, ihb hb]
+
+-- ------------------------------------------------------------------ why it is right
+-- What lies below the free slots is left alone.
+theorem compile_keeps (t : Term) (d x : Nat) (f : Nat → Nat) (h : x < d) :
+    run (compile t d) f x = f x := by
+  induction t generalizing d f with
+  | num n => exact poke_there f n (Nat.lt_ne h)
+  | name y => rfl
+  | plus a b iha ihb =>
+    simp only [compile]
+    rw [run_append, run_append]
+    calc run [add d (a.place d) (b.place (d + 1))] (run (compile b (d + 1)) (run (compile a d) f)) x
+        = run (compile b (d + 1)) (run (compile a d) f) x := poke_there _ _ (Nat.lt_ne h)
+      _ = run (compile a d) f x := ihb (d + 1) (run (compile a d) f) (Nat.lt_step h)
+      _ = f x := iha d f h
+  | times a b iha ihb =>
+    simp only [compile]
+    rw [run_append, run_append]
+    calc run [mul d (a.place d) (b.place (d + 1))] (run (compile b (d + 1)) (run (compile a d) f)) x
+        = run (compile b (d + 1)) (run (compile a d) f) x := poke_there _ _ (Nat.lt_ne h)
+      _ = run (compile a d) f x := ihb (d + 1) (run (compile a d) f) (Nat.lt_step h)
+      _ = f x := iha d f h
+
+-- When both parts of a sum or product have been worked out, both values are there: the
+-- second has not trodden on the first.
+theorem both_there {a b : Term} (d : Nat) (f : Nat → Nat) (ha : Term.below d a) (hb : Term.below d b)
+    (iha : ∀ d f, Term.below d a → run (compile a d) f (a.place d) = Term.value f a)
+    (ihb : ∀ d f, Term.below d b → run (compile b d) f (b.place d) = Term.value f b) :
+    run (compile b (d + 1)) (run (compile a d) f) (a.place d) = Term.value f a
+    ∧ run (compile b (d + 1)) (run (compile a d) f) (b.place (d + 1)) = Term.value f b := by
+  constructor
+  · rw [compile_keeps b (d + 1) (a.place d) (run (compile a d) f) (Term.place_below a ha)]
+    exact iha d f ha
+  · rw [ihb (d + 1) (run (compile a d) f) (Term.below_step b hb)]
+    exact Term.value_same b d hb (fun x hx => compile_keeps a d x f hx)
+
+-- Whatever sum or product it is, however deep: what the instructions compute is what was
+-- written.
+theorem compile_right (t : Term) (d : Nat) (f : Nat → Nat) (h : Term.below d t) :
+    run (compile t d) f (t.place d) = Term.value f t := by
+  induction t generalizing d f with
+  | num n => exact poke_here f d n
+  | name x => rfl
+  | plus a b iha ihb =>
+    obtain ⟨ha, hb⟩ := h
+    obtain ⟨x, y⟩ := both_there d f ha hb iha ihb
+    simp only [compile]
+    rw [run_append, run_append]
+    calc run [add d (a.place d) (b.place (d + 1))] (run (compile b (d + 1)) (run (compile a d) f)) d
+        = run (compile b (d + 1)) (run (compile a d) f) (a.place d) + run (compile b (d + 1)) (run (compile a d) f) (b.place (d + 1)) := poke_here _ _ _
+      _ = Term.value f a + Term.value f b := by rw [x, y]
+  | times a b iha ihb =>
+    obtain ⟨ha, hb⟩ := h
+    obtain ⟨x, y⟩ := both_there d f ha hb iha ihb
+    simp only [compile]
+    rw [run_append, run_append]
+    calc run [mul d (a.place d) (b.place (d + 1))] (run (compile b (d + 1)) (run (compile a d) f)) d
+        = run (compile b (d + 1)) (run (compile a d) f) (a.place d) * run (compile b (d + 1)) (run (compile a d) f) (b.place (d + 1)) := poke_here _ _ _
+      _ = Term.value f a * Term.value f b := by rw [x, y]
+
+-- ------------------------------------------------------------------ being clever
+-- What can be reckoned beforehand need not be reckoned every time. The large compiler does
+-- the same.
+def plus' : Term → Term → Term
+| num n, num m => num (n + m)
+| a, b => plus a b
+def times' : Term → Term → Term
+| num n, num m => num (n * m)
+| a, b => times a b
+def Term.fold : Term → Term
+| num n => num n
+| name x => name x
+| plus a b => plus' (Term.fold a) (Term.fold b)
+| times a b => times' (Term.fold a) (Term.fold b)
+
+theorem plus'_right (a b : Term) (f : Nat → Nat) :
+    Term.value f (plus' a b) = Term.value f a + Term.value f b := by
+  cases a <;> cases b <;> rfl
+theorem times'_right (a b : Term) (f : Nat → Nat) :
+    Term.value f (times' a b) = Term.value f a * Term.value f b := by
+  cases a <;> cases b <;> rfl
+-- Cleverness changes nothing about the result.
+theorem fold_right (t : Term) (f : Nat → Nat) : Term.value f t.fold = Term.value f t := by
+  induction t with
+  | num n => rfl
+  | name x => rfl
+  | plus a b iha ihb =>
+    simp only [Term.fold, Term.value]
+    rw [plus'_right, iha, ihb]
+  | times a b iha ihb =>
+    simp only [Term.fold, Term.value]
+    rw [times'_right, iha, ihb]
+
+#eval compile (Term.fold (plus (name 2) (times (num 2) (num 3)))) 3

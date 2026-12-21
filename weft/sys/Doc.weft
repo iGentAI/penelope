@@ -1,0 +1,708 @@
+-- Documents: a small markup language, set in lines that are as even as they can be.
+import Ui (Ui, px)
+import Font (Face)
+
+-- colours are roles, resolved when drawing: 0 ink 1 soft 2 link 3 code 4 faint 5 accent
+type Atom = AText(Face, Float, Int, String, String) | AMath(String, Float) | ANote(Int)
+type Chunk = List<Atom>   -- pieces that must stay together; chunks are separated by spaces
+-- src: the text it began with; pic: a cell may answer with a picture that lives
+type Cell = {
+  ed: Edit.Edit, src: String, mut out: String, mut bad: Bool, live: Bool, mut runs: Int,
+  mut pic: Option<Exhibit.Exhibit>
+}
+type Block =
+  | BHead(Int, List<Chunk>, String)
+  | BPara(List<Chunk>, Float, Face, Int) | BCode(Cell) | BMath(String) | BQuote(List<Block>)
+  | BList(Bool, List<List<Block>>)
+  | BExhibit(Exhibit.Exhibit, List<Chunk>) | BRule | BTable(List<List<List<Chunk>>>)
+type Doc = { title: String, blocks: List<Block>, notes: Vec.Vec<List<Chunk>>, src: String }
+
+-- ------------------------------------------------------------------ inline markup
+type In = {
+  s: String, size: Float, mut i: Int, mut bold: Bool, mut ital: Bool, mut link: String,
+  notes: Vec.Vec<List<Chunk>>, base: Face, role: Int
+}
+fn smart(s: String) -> String { -- straight quotes to curly ones
+  if Str.index(s, '"', 0) < 0 && Str.index(s, '\'', 0) < 0 { return s }
+  let b = Buf.new()
+  for i in 0..len(s) {
+    let c = s[i]
+    let open = i == 0 || Str.is_space(s[i - 1]) || s[i - 1] == '(' || s[i - 1] == '['
+    if c == '"' { Buf.str(b, if open then "“" else "”") }
+    else if c == '\'' { Buf.str(b, if open then "‘" else "’") }
+    else { Buf.byte(b, c) }
+  }
+  Buf.to_str(b)
+}
+fn inline(
+  src: String, size: Float, base: Face, role: Int, notes: Vec.Vec<List<Chunk>>
+) -> List<Chunk> {
+  let p = In {
+    s: smart_outside(src), size: size, i: 0, bold: false, ital: false, link: "", notes: notes,
+    base: base, role: role
+  }
+  let out = Vec.new(); var chunk = []; let cur = Buf.new(); var link_end = []
+  fn flush() {
+    if Buf.size(cur) > 0 {
+      let f = if p.bold then Font.bold
+        else if p.ital then (if p.base.fid == Font.italic.fid then Font.text else Font.italic)
+        else p.base
+      chunk =
+        [AText(f, p.size, if p.link != "" then 2 else p.role, Buf.to_str(cur), p.link), ..chunk]
+      Buf.clear(cur)
+    }
+  }
+  fn stop() { flush(); if !List.is_empty(chunk) { Vec.push(out, List.rev(chunk)); chunk = [] } }
+  let n = len(p.s)
+  while p.i < n {
+    let c = p.s[p.i]; let d = if p.i + 1 < n then p.s[p.i + 1] else 0
+    if c == '\\' && d != 0 && (
+      d == '*' || d == '$' || d == '`' || d == '[' || d == '\\' || d == '^'
+    ) { Buf.byte(cur, d); p.i = p.i + 2 }
+    else if c == '*' && d == '*' { flush(); p.bold = !p.bold; p.i = p.i + 2 }
+    else if c == '*' { flush(); p.ital = !p.ital; p.i = p.i + 1 }
+    else if c == '`' {
+      flush(); let e = Str.index(p.s, '`', p.i + 1); let z = if e < 0 then n else e
+      let t = Str.sub(p.s, p.i + 1, z - p.i - 1)
+      List.eachi(Str.split(t, ' '), fn(k, w) {
+        if k > 0 { stop() }; chunk = [AText(Font.mono, p.size * 0.88, 3, w, p.link), ..chunk]
+      })
+      p.i = z + 1
+    }
+    else if c == '$' {
+      flush(); let e = Str.index(p.s, '$', p.i + 1); let z = if e < 0 then n else e
+      chunk = [AMath(Str.sub(p.s, p.i + 1, z - p.i - 1), p.size), ..chunk]; p.i = z + 1
+    }
+    else if c == '^' && d == '[' {
+      flush(); let e = matching(p.s, p.i + 1); let id = Vec.size(notes); Vec.push(notes, [])
+      let body = inline(Str.sub(p.s, p.i + 2, e - p.i - 2), 13.5, Font.text, 1, notes)
+      Vec.set(notes, id, body); chunk = [ANote(id), ..chunk]; p.i = e + 1
+    }
+    else if c == '[' && has_target(p.s, p.i) {
+      flush(); let e = matching(p.s, p.i); let z = Str.index(p.s, ')', e)
+      p.link = Str.sub(p.s, e + 2, z - e - 2); let save = p.i; p.i = p.i + 1
+      link_end = [(e, z), ..link_end]; ignore(save)
+    }
+    else if c == ']' && !List.is_empty(link_end) && fst(List.head(link_end)) == p.i {
+      flush(); let (_, z) = List.head(link_end); link_end = List.tail(link_end); p.link = ""
+      p.i = z + 1
+    }
+    else if c == ' ' || c == '\n' { stop(); p.i = p.i + 1 }
+    else { Buf.byte(cur, c); p.i = p.i + 1 }
+  }
+  stop()
+  Vec.to_list(out)
+}
+fn matching(s: String, i: Int) -> Int {
+  var d = 0; var j = i
+  while j < len(s) {
+    if s[j] == '[' { d += 1 } else if s[j] == ']' { d -= 1; if d == 0 { return j } }; j += 1
+  }
+  len(s) - 1
+}
+fn has_target(s: String, i: Int) -> Bool {
+  let e = matching(s, i); e + 1 < len(s) && s[e] == ']' && s[e + 1] == '('
+}
+fn smart_outside(s: String) -> String { -- quotes inside code and mathematics stay as they are
+  let parts = Str.split(s, '`')
+  let r = List.mapi(parts, fn(i, x) if i % 2 == 1 then x else Str.join(
+    List.mapi(Str.split(x, '$'), fn(j, y)
+      if j % 2 == 1 then y else smart_edge(y, i > 0 || j > 0)
+    ),
+    "$"
+  ))
+  Str.join(r, "`")
+}
+fn smart_edge(s: String, inner: Bool) -> String =
+  if inner && len(s) > 0 && (s[0] == '"' || s[0] == '\'') then
+    (if s[0] == '"' then "”" else "’") ++ smart(Str.from(s, 1))
+  else smart(s)
+
+-- ------------------------------------------------------------------ blocks
+fn new_cell(text: String, live: Bool, warp: Bool) -> Cell {
+  if Exhibit.keeping {
+    match List.find(cells_before, fn(c) c.src == text && c.live == live && c.ed.warp == warp) {
+      Some(c) => {
+        cells_before = List.filter(cells_before, fn(d) d.ed.id != c.ed.id)
+        cells_made = [c, ..cells_made]
+        return c
+      }
+      None => ()
+    }
+  }
+  let e = Edit.new(text); e.gutter = false; e.size = 13.5; e.warp = warp
+  let c = Cell { ed: e, src: text, out: "", bad: false, live: live, runs: 0, pic: None }
+  if Exhibit.keeping { cells_made = [c, ..cells_made] }
+  c
+}
+-- cells are kept in the same way as exhibits are
+var cells_before: List<Cell> = []
+var cells_made: List<Cell> = []
+fn slug(s: String) -> String {
+  let b = Buf.new()
+  for c in Str.lower(s) {
+    if Lexer.is_ident(c) && c != '\'' { Buf.byte(b, c) }
+    else if c == ' ' && Buf.size(b) > 0 { Buf.byte(b, '-') }
+  }
+  Buf.to_str(b)
+}
+fn parse(src: String) -> Doc {
+  let notes = Vec.new(); let bs = blocks(Str.lines(src), notes)
+  let title = match List.find(Str.lines(src), fn(l) Str.starts(l, "# ")) {
+    Some(l) => Str.trim(Str.from(l, 2)), None => ""
+  }
+  Doc { title: title, blocks: bs, notes: notes, src: src }
+}
+fn is_item(l: String) -> Bool = Str.starts(l, "- ") || ordered(l) > 0
+fn ordered(l: String) -> Int {
+  var i = 0
+  while i < len(l) && Lexer.is_digit(l[i]) { i += 1 }
+  if i > 0 && i + 1 < len(l) && l[i] == '.' && l[i + 1] == ' ' then i + 2 else 0
+}
+fn starts_block(l: String) -> Bool = Str.trim(l) == ""
+  || Str.starts(l, "#") || Str.starts(l, "```") || Str.starts(l, "$$") || Str.starts(l, "> ")
+  || Str.starts(l, "!") || Str.starts(l, "|") || Str.starts(l, "---") || is_item(l)
+fn blocks(ls0: List<String>, notes: Vec.Vec<List<Chunk>>) -> List<Block> {
+  var ls = ls0; var out = []
+  fn text(s) = BPara(inline(s, 18.0, Font.text, 0, notes), 18.0, Font.text, 0)
+  loop {
+    match ls {
+      [] => break
+      [l, ..rest] => {
+        if Str.trim(l) == "" { ls = rest }
+        else if Str.starts(l, "### ") {
+          let t = Str.from(l, 4)
+          out = [BHead(3, inline(t, 19.0, Font.italic, 0, notes), slug(t)), ..out]; ls = rest
+        }
+        else if Str.starts(l, "## ") {
+          let t = Str.from(l, 3)
+          out = [BHead(2, inline(t, 26.0, Font.text, 0, notes), slug(t)), ..out]; ls = rest
+        }
+        else if Str.starts(l, "# ") {
+          let t = Str.from(l, 2)
+          out = [BHead(1, inline(t, 46.0, Font.display, 0, notes), slug(t)), ..out]; ls = rest
+        }
+        else if Str.starts(l, "---") { out = [BRule, ..out]; ls = rest }
+        else if Str.starts(l, "```") {
+          let lang = Str.trim(Str.from(l, 3)); var body = []; ls = rest
+          loop {
+            match ls {
+              [] => break
+              [x, ..r] => { ls = r; if Str.starts(x, "```") { break }; body = [x, ..body] }
+            }
+          }
+          let c = new_cell(
+            Str.join(List.rev(body), "\n"), Str.contains(lang, "run"), Str.starts(lang, "warp")
+          )
+          -- in another language our colours would mean nothing
+          if lang != "" && !Str.contains(lang, "run") && !Str.starts(lang, "w") {
+            c.ed.paint = Some(fn(u, x, y, s) {
+              Font.draw(u.s, Font.mono, c.ed.size * u.k, x, y, s, u.t.ink); ()
+            })
+          }
+          out = [BCode(c), ..out]
+        }
+        else if Str.starts(l, "$$") {
+          var body = [Str.from(l, 2)]; ls = rest
+          if len(l) < 5 || !Str.ends(l, "$$") {
+            loop {
+              match ls {
+                [] => break
+                [x, ..r] => {
+                  ls = r; body = [x, ..body]; if Str.ends(Str.trim(x), "$$") { break }
+                }
+              }
+            }
+          }
+          out = [BMath(Str.replace(Str.join(List.rev(body), " "), "$$", "")), ..out]
+        }
+        else if Str.starts(l, "> ") {
+          var body = []
+          loop {
+            match ls {
+              [x, ..r] if Str.starts(x, ">") => {
+                body = [Str.from(x, min(2, len(x))), ..body]; ls = r
+              }
+              _ => break
+            }
+          }
+          out = [BQuote(blocks(List.rev(body), notes)), ..out]
+        }
+        else if Str.starts(l, "!") {
+          let (spec, cap) = {
+            let k = Str.index(l, '|', 0)
+            if k < 0 then (Str.from(l, 1), "")
+            else (Str.sub(l, 1, k - 1), Str.trim(Str.from(l, k + 1)))
+          }
+          let sp = Str.trim(spec); let k = Str.index(sp, ' ', 0)
+          let (nm, ar) =
+            if k < 0 then (sp, "") else (Str.sub(sp, 0, k), Str.trim(Str.from(sp, k + 1)))
+          out = [BExhibit(Exhibit.build(nm, ar), inline(cap, 14.5, Font.text, 1, notes)), ..out]
+          ls = rest
+        }
+        else if Str.starts(l, "|") {
+          var rows = []
+          loop {
+            match ls {
+              [x, ..r] if Str.starts(x, "|") => {
+                ls = r
+                if !Str.contains(x, "|--") && !Str.contains(x, "| --") {
+                  let cs = Str.split(Str.sub(Str.trim(x), 1, len(Str.trim(x)) - 2), '|')
+                  rows =
+                    [List.map(cs, fn(c) inline(Str.trim(c), 15.5, Font.text, 0, notes)), ..rows]
+                }
+              }
+              _ => break
+            }
+          }
+          out = [BTable(List.rev(rows)), ..out]
+        }
+        else if is_item(l) {
+          let ord = ordered(l) > 0; var items = []
+          loop {
+            match ls {
+              [x, ..r] if is_item(x) => {
+                var body = [Str.from(x, if Str.starts(x, "- ") then 2 else ordered(x))]; ls = r
+                loop {
+                  match ls {
+                    [y, ..q] if Str.starts(y, "  ") => {
+                      body = [Str.from(y, 2), ..body]; ls = q
+                    }
+                    _ => break
+                  }
+                }
+                items = [blocks(List.rev(body), notes), ..items]
+              }
+              ["", x, .._] if is_item(x) => { ls = List.tail(ls) }
+              _ => break
+            }
+          }
+          out = [BList(ord, List.rev(items)), ..out]
+        }
+        else {
+          var body = [l]; ls = rest
+          loop {
+            match ls {
+              [x, ..r] if !starts_block(x) => { body = [x, ..body]; ls = r }, _ => break
+            }
+          }
+          out = [text(Str.join(List.rev(body), " ")), ..out]
+        }
+      }
+    }
+  }
+  List.rev(out)
+}
+
+-- ------------------------------------------------------------------ layout
+type What =
+  | WText(Face, Float, Int, String, String) | WBox(Tex.Box, Int) | WRule(Float, Int)
+  | WVRule(Float, Int) | WCode(Cell) | WLive(Exhibit.Exhibit) | WFill(Int)
+type Piece = { x: Float, y: Float, w: Float, top: Float, bot: Float, what: What }
+-- links: to which link every piece belongs, counted from 1
+type Laid = {
+  pieces: Array<Piece>, links: Array<Int>, height: Float,
+  heads: List<(Int, String, String, Float)>, width: Float, k: Float
+}
+type L = {
+  u: Ui, out: Vec.Vec<Piece>, mut y: Float, notes: Vec.Vec<List<Chunk>>, note_x: Float,
+  note_w: Float, mut note_y: Float, mut heads: List<(Int, String, String, Float)>,
+  mut pending: List<Int>
+}
+
+fn atom_size(l: L, a: Atom) -> (Float, Option<Tex.Box>) = match a {
+  AText(f, s, _, t, _) => (Font.width(f, s * l.u.k, t), None)
+  AMath(t, s) => { let b = Tex.layout(t, s * l.u.k, false); (b.w, Some(b)) }
+  ANote(_) => (px(l.u, 7.0), None)
+}
+-- Break chunks into lines minimising the squared slack of all lines but the last.
+fn break_lines(ws: Array<Float>, sp: Float, width: Float) -> List<(Int, Int)> {
+  let n = len(ws); let cost = Arr.raw(n + 1, 1.0e30); let from = Arr.raw(n + 1, 0)
+  cost[0] = 0.0
+  for i in 0..n {
+    if cost[i] < 1.0e29 {
+      var w = 0.0; var j = i
+      while j < n {
+        w = w + ws[j] + (if j > i then sp else 0.0)
+        if w > width && j > i { break }
+        let slack = fmax(0.0, width - w) / width
+        let c = cost[i] + (
+          if j == n - 1 then (if j == i && i > 0 then 0.06 else 0.0) else slack * slack + 0.002
+        )
+        if c < cost[j + 1] { cost[j + 1] = c; from[j + 1] = i }
+        j += 1
+      }
+    }
+  }
+  var r = []; var e = n
+  while e > 0 { r = [(from[e], e), ..r]; e = from[e] }
+  r
+}
+fn para(l: L, cs: List<Chunk>, size: Float, lead: Float, x: Float, width: Float, center: Bool) {
+  let k = l.u.k; let sp = size * k * 0.27; let lh = size * k * lead
+  let arr = Arr.of_list(cs)
+  let sized = Arr.map(arr, fn(c) List.map(c, fn(a) (a, atom_size(l, a))))
+  let ws = Arr.map(sized, fn(c) List.fold(c, 0.0, fn(m, p) m + fst(snd(p))))
+  for (a, b) in break_lines(ws, sp, width) {
+    var asc = 0.0; var desc = 0.0; var tot = 0.0
+    for i in a..b {
+      tot = tot + ws[i] + (if i > a then sp else 0.0)
+      for (_, (_, bx)) in sized[i] {
+        match bx { Some(m) => { asc = fmax(asc, m.h); desc = fmax(desc, m.d) }, None => () }
+      }
+    }
+    let up = fmax(lh * 0.72, asc + size * k * 0.2); let base = l.y + up
+    var cx = if center then x + (width - tot) * 0.5 else x
+    for i in a..b {
+      for (at_, (w, bx)) in sized[i] {
+        match (at_, bx) {
+          (AText(f, s, role, t, target), _) => Vec.push(l.out, Piece {
+            x: cx, y: base, w: w, top: base - s * k, bot: base + s * k * 0.4,
+            what: WText(f, s * k, role, t, target)
+          })
+          (AMath(_, _), Some(m)) => Vec.push(l.out, Piece {
+            x: cx, y: base, w: w, top: base - m.h, bot: base + m.d, what: WBox(m, 0)
+          })
+          (ANote(id), _) => {
+            Vec.push(l.out, Piece {
+              x: cx + px(l.u, 1.0), y: base - size * k * 0.35, w: w, top: base - size * k,
+              bot: base, what: WText(Font.text, 11.0 * k, 5, Str.of_int(id + 1), "")
+            })
+            note(l, id, base)
+          }
+          _ => ()
+        }
+        cx = cx + w
+      }
+      cx = cx + sp
+    }
+    l.y = base + fmax(lh * 0.28, desc + size * k * 0.15)
+  }
+}
+-- a note goes into the margin beside its line, or below the paragraph when there is no margin
+fn note(l: L, id: Int, base: Float) {
+  if l.note_w <= 0.0 { l.pending = [id, ..l.pending]; return () }
+  let save = l.y; l.y = fmax(l.note_y, base - px(l.u, 13.0))
+  set_note(l, id, l.note_x, l.note_w); l.note_y = l.y + px(l.u, 10.0); l.y = save
+}
+fn set_note(l: L, id: Int, x: Float, w: Float) {
+  para(
+    l, [[AText(Font.text, 11.0, 5, Str.of_int(id + 1), "")], ..Vec.get(l.notes, id)], 13.5,
+    1.45, x, w, false
+  )
+}
+fn pic_height(u: Ui, c: Cell, w: Float) -> Float =
+  match c.pic { Some(e) => { let f = e.height; f(w / u.k) * u.k + px(u, 10.0) }, None => 0.0 }
+fn code_height(u: Ui, c: Cell, w: Float) -> Float {
+  let o =
+    if c.out == "" then 0.0 else px(u, 12.0) + px(u, 19.0) * float(List.len(Str.lines(c.out)))
+  Edit.height(u, c.ed) + o + pic_height(u, c, w) + (if c.live then px(u, 6.0) else 0.0)
+}
+fn block(l: L, b: Block, x: Float, w: Float) {
+  let k = l.u.k
+  match b {
+    BHead(n, cs, id) => {
+      if n == 2 { l.y = l.y + 30.0 * k } else if n == 3 { l.y = l.y + 14.0 * k }
+      l.heads = [(n, id, plain(cs), l.y), ..l.heads]
+      let size = match n { 1 => 46.0, 2 => 26.0, _ => 19.0 }
+      para(l, cs, size, 1.25, x, w, false)
+      l.y = l.y + (match n { 1 => 18.0, 2 => 8.0, _ => 4.0 }) * k
+    }
+    BPara(cs, size, _, _) => {
+      para(l, cs, size, 1.56, x, w, false); l.y = l.y + 13.0 * k
+      for id in List.rev(l.pending) {
+        set_note(l, id, x + 18.0 * k, w - 36.0 * k); l.y = l.y + 8.0 * k
+      }
+      l.pending = []
+    }
+    BCode(c) => {
+      let h = code_height(l.u, c, w)
+      Vec.push(l.out, Piece { x: x, y: l.y, w: w, top: l.y, bot: l.y + h, what: WCode(c) })
+      l.y = l.y + h + 18.0 * k
+    }
+    BMath(t) => {
+      let m = Tex.layout(t, 19.0 * k, true); l.y = l.y + 6.0 * k + m.h
+      let mx = x + fmax(0.0, (w - m.w) * 0.5)
+      Vec.push(l.out, Piece {
+        x: mx, y: l.y, w: m.w, top: l.y - m.h, bot: l.y + m.d, what: WBox(m, 0)
+      })
+      l.y = l.y + m.d + 20.0 * k
+    }
+    BQuote(bs) => {
+      let y0 = l.y; let i = 22.0 * k
+      for q in bs {
+        block(
+          l,
+          match q {
+            BPara(cs, _, _, _) => BPara(
+              List.map(cs, fn(c) List.map(c, fn(a) match a {
+                AText(f, s, r, t, tg) =>
+                  AText(if f.fid == Font.text.fid then Font.italic else f, s, r, t, tg)
+                _ => a
+              })),
+              18.0, Font.italic, 0
+            )
+            _ => q
+          },
+          x + i, w - 2.0 * i
+        )
+      }
+      Vec.push(l.out, Piece {
+        x: x + 2.0 * k, y: y0 + 4.0 * k, w: 2.0 * k, top: y0, bot: l.y,
+        what: WVRule(l.y - y0 - 14.0 * k, 5)
+      })
+    }
+    BList(ord, items) => {
+      let ind = 26.0 * k
+      List.eachi(items, fn(i, bs) {
+        let base = l.y + 18.0 * k * 1.56 * 0.72
+        Vec.push(l.out, Piece {
+          x: x + 4.0 * k, y: base, w: ind, top: l.y, bot: base,
+          what: WText(
+            Font.text, 18.0 * k, 5, if ord then Str.of_int(i + 1) ++ "." else "–", ""
+          )
+        })
+        for q in bs {
+          block(l, q, x + ind, w - ind)
+          l.y = l.y - (match q { BPara(_, _, _, _) => 7.0 * k, _ => 0.0 })
+        }
+      })
+      l.y = l.y + 9.0 * k
+    }
+    BExhibit(e, cap) => {
+      let hf = e.height; let h = hf(w / k) * k; l.y = l.y + 8.0 * k
+      Vec.push(l.out, Piece { x: x, y: l.y, w: w, top: l.y, bot: l.y + h, what: WLive(e) })
+      l.y = l.y + h + 9.0 * k
+      if !List.is_empty(cap) { para(l, cap, 14.5, 1.45, x, w, false) }; l.y = l.y + 20.0 * k
+    }
+    BRule => {
+      l.y = l.y + 14.0 * k
+      Vec.push(l.out, Piece {
+        x: x + w * 0.5 - 40.0 * k, y: l.y, w: 80.0 * k, top: l.y, bot: l.y + 2.0,
+        what: WRule(80.0 * k, 5)
+      })
+      l.y = l.y + 26.0 * k
+    }
+    BTable(rows) => {
+      let nc = List.fold(rows, 1, fn(m, r) max(m, List.len(r))); let want = Arr.make(nc, 0.0)
+      -- need: the longest word in every column
+      let need = Arr.make(nc, 0.0)
+      fn long_(c) = List.fold(c, 0.0, fn(a, t) a + fst(atom_size(l, t)))
+      fn wide(cs) = List.fold(cs, 0.0, fn(m, c) m + 15.5 * k * 0.27 + long_(c))
+      fn all_(a: Array<Float>) -> Float = List.fold(Arr.to_list(a), 0.0, fn(x, y) x + y)
+      for r in rows {
+        List.eachi(r, fn(i, c) {
+          want[i] = fmax(want[i], wide(c) + 4.0 * k)
+          need[i] = List.fold(c, need[i], fn(m, q) fmax(m, long_(q) + 1.0))
+        })
+      }
+      let g = 18.0 * k; let avail = w - g * float(nc - 1); let half = nc / 2
+      if all_(need) > avail && nc >= 4 && nc % 2 == 0 && twice(List.head(rows), half) {
+        -- it is two tables side by side; where there is no room for that, their rows take turns
+        block(
+          l,
+          BTable([List.take(List.head(rows), half), ..List.flat_map(List.tail(rows), fn(r)
+            [List.take(r, half), List.drop(r, half)]
+          )]),
+          x, w
+        )
+        return ()
+      }
+      let sum = all_(want)
+      -- narrow columns keep their width; wide ones share the rest
+      let lim = avail / float(nc); var fixed = 0.0; var big = 0.0
+      for v in want { if v <= lim { fixed = fixed + v } else { big = big + v } }
+      let cw = Arr.map(want, fn(v)
+        if sum <= avail then v else if v <= lim then v else v * (avail - fixed) / big
+      )
+      -- no column gets less than its longest word; the others have to give it that
+      var lack = 0.0; var spare = 0.0
+      for i in 0..nc {
+        if cw[i] < need[i] { lack = lack + need[i] - cw[i] }
+        else { spare = spare + cw[i] - need[i] }
+      }
+      if lack > 0.0 {
+        let t = fmin(1.0, lack / fmax(1.0, spare))
+        for i in 0..nc { cw[i] = fmax(need[i], cw[i] - (cw[i] - need[i]) * t) }
+      }
+      List.eachi(rows, fn(ri, r) {
+        let y0 = l.y; var y1 = l.y; var cx = x
+        List.eachi(r, fn(i, c) {
+          l.y = y0
+          para(
+            l,
+            if ri == 0 then List.map(c, fn(ch) List.map(ch, fn(a) match a {
+              AText(_, s, _, t, tg) => AText(Font.bold, s * 0.92, 1, t, tg), _ => a
+            }))
+            else c,
+            15.5, 1.42, cx, cw[i], false
+          )
+          y1 = fmax(y1, l.y); cx = cx + cw[i] + g
+        })
+        l.y = y1 + 3.0 * k
+        Vec.push(l.out, Piece {
+          x: x, y: l.y, w: w, top: l.y, bot: l.y + 2.0, what: WRule(w, if ri == 0 then 1 else 4)
+        })
+        l.y = l.y + 4.0 * k
+      })
+      l.y = l.y + 16.0 * k
+    }
+  }
+}
+-- does a row say the same in both its halves?
+fn twice(r: List<List<Chunk>>, half: Int) -> Bool = List.len(r) == 2 * half
+  && List.all(List.zip(List.take(r, half), List.drop(r, half)), fn(p)
+    plain(fst(p)) == plain(snd(p))
+  )
+fn plain(cs: List<Chunk>) -> String = Str.join(
+  List.map(cs, fn(c) Str.concat(List.map(c, fn(a) match a {
+    AText(_, _, _, t, _) => t, AMath(t, _) => t, _ => ""
+  }))),
+  " "
+)
+fn layout(u: Ui, d: Doc, width: Float, note_x: Float, note_w: Float) -> Laid {
+  let l = L {
+    u: u, out: Vec.new(), y: 0.0, notes: d.notes, note_x: note_x, note_w: note_w, note_y: 0.0,
+    heads: [], pending: []
+  }
+  for b in d.blocks { block(l, b, 0.0, width) }
+  let ps = Vec.to_array(l.out); var last = ""; var n = 0
+  let links = Arr.map(ps, fn(p) {
+    let tg = match p.what { WText(_, _, _, _, tg) => tg, _ => "" }
+    if tg != "" && tg != last { n += 1 }
+    last = tg
+    if tg == "" then 0 else n
+  })
+  Laid {
+    pieces: ps, links: links, height: fmax(l.y, l.note_y), heads: List.rev(l.heads),
+    width: width, k: u.k
+  }
+}
+-- The words of a document for somebody who cannot see it: a line for every block, its kind in
+-- front (1 2 3 a heading, p, q, -, c a program, m a formula, e a live picture, t a row of a
+-- table). A link stands between the signs 1 and 3, first its target, then the sign 2 and its
+-- words; in programs the sign 2 ends a line.
+fn spoken(d: Doc) -> String {
+  let b = Buf.new(); let one = Str.of_byte(1); let two = Str.of_byte(2)
+  let three = Str.of_byte(3)
+  fn words(cs: List<Chunk>) -> String = Str.join(
+    List.map(cs, fn(c) Str.concat(List.map(c, fn(a) match a {
+      AText(_, _, _, t, "") => t
+      AText(_, _, _, t, g) => Str.concat([one, g, two, t, three])
+      AMath(t, _) => t
+      ANote(i) => Str.concat([" (", words(Vec.get(d.notes, i)), ")"])
+    }))),
+    " "
+  )
+  fn say(kind: String, s: String) { Buf.str(b, kind); Buf.str(b, s); Buf.byte(b, '\n') }
+  fn go(x: Block, kind: String) { match x {
+    BHead(n, cs, _) => say(Str.of_int(n), words(cs))
+    BPara(cs, _, _, _) => say(kind, words(cs))
+    BCode(c) => say("c", Str.replace(Edit.text(c.ed), "\n", two))
+    BMath(t) => say("m", Str.trim(t))
+    BRule => ()
+    BQuote(bs) => List.each(bs, fn(y) go(y, "q"))
+    BList(_, xs) => List.each(xs, fn(ys) List.each(ys, fn(y) go(y, "-")))
+    BExhibit(_, cs) => say("e", words(cs))
+    BTable(rs) => List.each(rs, fn(r) say("t", Str.join(List.map(r, words), " | ")))
+  } }
+  List.each(d.blocks, fn(x) go(x, "p")); Buf.to_str(b)
+}
+fn role(t: Ui.Theme, r: Int) -> Int = match r {
+  1 => t.soft, 2 => t.indigo, 3 => t.verdigris, 4 => t.line, 5 => t.madder, _ => t.ink
+}
+
+-- ------------------------------------------------------------------ drawing
+-- `go` is called with the target of a clicked link; returns true when the layout must be redone
+fn draw(u: Ui, l: Laid, x: Float, y: Float, go: fn(String) -> (), run: fn(Cell) -> ()) -> Bool {
+  let lo = float(u.s.cy0) - y; let hi = float(u.s.cy1) - y; var redo = false
+  var hot = 0
+  for i in 0..len(l.pieces) {
+    if l.links[i] > 0 {
+      let p = l.pieces[i]
+      if Ui.over(u, x + p.x, y + p.top, p.w + px(u, 5.0), p.bot - p.top) { hot = l.links[i] }
+    }
+  }
+  for i in 0..len(l.pieces) {
+    let p = l.pieces[i]
+    if p.bot >= lo && p.top <= hi {
+      let px_ = x + p.x; let py = y + p.y
+      match p.what {
+        WText(f, s, r, t, tg) => {
+          let on = tg != "" && l.links[i] == hot
+          Font.draw(u.s, f, s, px_, py, t, if on then u.t.madder else role(u.t, r))
+          if tg != "" {
+            Ui.fill_a(
+              u, px_, py + s * 0.14, p.w, fmax(1.0, u.k), if on then u.t.madder else u.t.indigo,
+              if on then 256 else 90
+            )
+            u.name = t
+            if Ui.click(
+              u, (Ui.ident(tg) ^ (l.links[i] * 7919)) | 1, px_, y + p.top, p.w + px(u, 5.0),
+              p.bot - p.top
+            ) { go(tg) }
+          }
+        }
+        WBox(b, r) => { let f = b.draw; f(u.s, px_, py, role(u.t, r)) }
+        WRule(w, r) => Ui.hline(u, px_, py, w, role(u.t, r))
+        WVRule(h, r) => Ui.fill(u, px_, py, p.w, h, role(u.t, r))
+        WCode(c) => { if code(u, c, px_, py, p.w, p.bot - p.top, run) { redo = true } }
+        WLive(e) => {
+          let f = e.view
+          Ui.clip(u, px_, py, p.w, p.bot - p.top, fn() f(u, px_, py, p.w, p.bot - p.top))
+        }
+        WFill(r) => Ui.fill(u, px_, py, p.w, p.bot - p.top, role(u.t, r))
+      }
+    }
+  }
+  redo
+}
+fn code(u: Ui, c: Cell, x: Float, y: Float, w: Float, h: Float, run: fn(Cell) -> ()) -> Bool {
+  let before_ = code_height(u, c, w); let eh = Edit.height(u, c.ed)
+  Ui.fill(u, x, y, w, h, u.t.panel)
+  Ui.fill(u, x, y, px(u, 2.0), h, if c.live then u.t.madder else u.t.line)
+  let bx = x + w - Ui.button_width(u, "Run") - px(u, 8.0); let by = y + px(u, 8.0)
+  let hit = c.live && Ui.button_hit(u, bx, by, "Run")
+  if c.live { Edit.view(u, c.ed, x + px(u, 4.0), y, w - px(u, 4.0), eh) }
+  else {
+    let lh = Edit.line_height(u, c.ed)
+    let lo = float(u.s.cy0) - lh; let hi = float(u.s.cy1) + lh
+    for i in 0..Vec.size(c.ed.ls) {
+      let ly = y + px(u, 10.0) + (float(i) + 0.72) * lh; let s = Edit.line(c.ed, i)
+      if ly > lo && ly < hi { -- a long program is mostly out of sight
+        match c.ed.paint {
+          Some(f) => f(u, x + px(u, 18.0), ly, s)
+          None => Code.draw_line(u, c.ed.size, x + px(u, 18.0), ly, s, c.ed.warp)
+        }
+      }
+    }
+  }
+  if c.live {
+    Ui.button_face(u, bx, by, "Run", false)
+    if hit || (
+      u.focus == c.ed.id && u.kind == 17 && u.key == Ui.kEnter && u.mods & Ui.mCtrl != 0
+    ) { run(c); c.runs = c.runs + 1 }
+    if c.out != "" {
+      Ui.hline(u, x + px(u, 18.0), y + eh, w - px(u, 36.0), u.t.line)
+      List.eachi(Str.lines(c.out), fn(i, s) {
+        Font.draw(
+          u.s, Font.mono, 13.0 * u.k, x + px(u, 18.0),
+          y + eh + px(u, 19.0) + px(u, 19.0) * float(i), s,
+          if c.bad then u.t.madder else u.t.verdigris
+        )
+        ()
+      })
+    }
+  }
+  match c.pic {
+    Some(e) => {
+      let ph = pic_height(u, c, w); let py = y + code_height(u, c, w) - ph - px(u, 2.0)
+      let f = e.view
+      match attempt(fn() Ui.clip(u, x + px(u, 2.0), py, w - px(u, 2.0), ph, fn()
+        f(u, x + px(u, 2.0), py, w - px(u, 2.0), ph - px(u, 10.0))
+      )) { Ok(_) => (), Err(m) => { c.pic = None; c.bad = true; c.out = m } }
+    }
+    None => ()
+  }
+  code_height(u, c, w) != before_
+}

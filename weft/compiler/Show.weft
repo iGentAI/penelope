@@ -1,0 +1,78 @@
+-- Printing any value, guided by the compiler's description of its type.
+import Ast (..)
+
+fn show(t: Ty, v: a) -> String { let b = Buf.new(); go(b, t, @cast(v), 0); Buf.to_str(b) }
+
+fn quote(b: Buf.Buf, s: String) {
+  Buf.byte(b, '"')
+  for c in s {
+    if c == '"' || c == '\\' { Buf.byte(b, '\\'); Buf.byte(b, c) }
+    else if c == '\n' { Buf.str(b, "\\n") }
+    else { Buf.byte(b, c) }
+  }
+  Buf.byte(b, '"')
+}
+fn commas(b: Buf.Buf, n: Int, f: fn(Int) -> a) {
+  for i in 0..n { if i > 0 { Buf.str(b, ", ") }; f(i) }
+}
+fn go(b: Buf.Buf, t0: Ty, v: Int, depth: Int) {
+  if depth > 12 || Buf.size(b) > 20000 { Buf.str(b, "..."); return () }
+  match resolve(t0) {
+    TCon(d, args) => {
+      let ts = Arr.of_list(args)
+      match d.tname {
+        "Int" => Buf.int(b, v)
+        "Float" => Buf.str(b, Str.of_float(@unbits(v)))
+        "Bool" => Buf.str(b, Str.of_bool(v != 0))
+        "String" => quote(b, @cast(v))
+        "Bytes" => {
+          Buf.str(b, "<"); Buf.int(b, len((@cast(v): Bytes))); Buf.str(b, " bytes>")
+        }
+        "Array" => {
+          let a: Array<Int> = @cast(v); Buf.str(b, "#[")
+          commas(b, len(a), fn(i) go(b, ts[0], a[i], depth + 1)); Buf.byte(b, ']')
+        }
+        "Prelude.List" => {
+          var p = v; var first = true
+          Buf.byte(b, '[')
+          while @isptr(p) && Buf.size(b) < 20000 {
+            if !first { Buf.str(b, ", ") }
+            first = false; go(b, ts[0], @ld64(p, 1), depth + 1); p = @ld64(p, 2)
+          }
+          Buf.byte(b, ']')
+        }
+        _ => match d.tk {
+          KAdt(cs) => {
+            let c = List.nth(cs, @tag(v)); Buf.str(b, c.cname)
+            if c.carity > 0 {
+              let fs = Arr.of_list(c.cargs); Buf.byte(b, '(')
+              commas(b, c.carity, fn(i)
+                go(b, Infer.subst(ts, fs[i]), @ld64(v, i + 1), depth + 1)
+              )
+              Buf.byte(b, ')')
+            }
+          }
+          KRec(fs) => {
+            let ds = Arr.of_list(fs)
+            Buf.str(b, short_name(d.tname)); Buf.str(b, " { ")
+            commas(b, len(ds), fn(i) {
+              let f = ds[i]; Buf.str(b, f.fname); Buf.str(b, ": ")
+              go(b, Infer.subst(ts, f.fty), @ld64(v, i + 1), depth + 1)
+            })
+            Buf.str(b, " }")
+          }
+          _ => Buf.str(b, d.tname)
+        }
+      }
+    }
+    TTup([]) => Buf.str(b, "()")
+    TTup(us) => {
+      let ts = Arr.of_list(us); Buf.byte(b, '(')
+      commas(b, len(ts), fn(i) go(b, ts[i], @ld64(v, i + 1), depth + 1)); Buf.byte(b, ')')
+    }
+    TFun(_, _) => Buf.str(b, "<fn>")
+    _ => {
+      Buf.str(b, "<"); Buf.str(b, if @isptr(v) then "value" else Str.of_int(v)); Buf.str(b, ">")
+    }
+  }
+}

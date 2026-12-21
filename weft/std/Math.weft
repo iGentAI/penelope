@@ -1,0 +1,142 @@
+-- Elementary functions from nothing but + - * / and sqrt, so that every machine that runs this
+-- universe computes the same bits.
+
+let pi = 3.141592653589793
+let tau = 6.283185307179586
+let e = 2.718281828459045
+let ln2 = 0.6931471805599453
+
+fn frac(x: Float) -> Float = x - @floor(x)
+fn near(x: Float) -> Float = @near(x) -- the nearest whole number
+fn fmod(x: Float, m: Float) -> Float = x - m * @floor(x / m)
+fn lerp(a: Float, b: Float, t: Float) -> Float = a + (b - a) * t
+fn smooth(t: Float) -> Float { let x = fclamp(t, 0.0, 1.0); x * x * (3.0 - 2.0 * x) }
+fn sq(x: Float) -> Float = x * x
+fn hypot(x: Float, y: Float) -> Float = @sqrt(x * x + y * y)
+fn sign(x: Float) -> Float = if x > 0.0 then 1.0 else if x < 0.0 then -1.0 else 0.0
+
+-- sin and cos on [-pi/4, pi/4] (minimax polynomials after fdlibm)
+fn ksin(x: Float) -> Float {
+  let z = x * x
+  x + x * z * (-1.66666666666666324348e-01 + z * (8.33333333332248946124e-03 + z * (
+    -1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (
+      -2.50507602534068634195e-08 + z * 1.58969099521155010221e-10
+    ))
+  )))
+}
+fn kcos(x: Float) -> Float {
+  let z = x * x
+  1.0 - 0.5 * z + z * z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (
+    2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (
+      2.08757232129817482790e-09 + z * -1.13596475577881948265e-11
+    ))
+  )))
+}
+fn sin(x: Float) -> Float {
+  let n = @near(x * 0.6366197723675814)
+  let y = (x - n * 1.57079632673412561417e+00) - n * 6.07710050650619224932e-11
+  match @ftoi(n) & 3 { 0 => ksin(y), 1 => kcos(y), 2 => -ksin(y), _ => -kcos(y) }
+}
+fn cos(x: Float) -> Float {
+  let n = @near(x * 0.6366197723675814)
+  let y = (x - n * 1.57079632673412561417e+00) - n * 6.07710050650619224932e-11
+  match @ftoi(n) & 3 { 0 => kcos(y), 1 => -ksin(y), 2 => -kcos(y), _ => ksin(y) }
+}
+fn tan(x: Float) -> Float = sin(x) / cos(x)
+
+fn atan(x: Float) -> Float {
+  if x < 0.0 { return -atan(-x) }
+  if x > 1.0 { return 1.5707963267948966 - atan(1.0 / x) }
+  if x > 0.41421356237309503 { return 0.7853981633974483 + atan((x - 1.0) / (x + 1.0)) }
+  let z = x * x; let w = z * z
+  let s1 = z * (3.33333333333329318027e-01 + w * (1.42857142725034663711e-01 + w * (
+    9.09088713343650656196e-02 + w * (6.66107313738753120669e-02 + w * (
+      4.97687799461593236017e-02 + w * 1.62858201153657823623e-02
+    ))
+  )))
+  let s2 = w * (-1.99999999998764832476e-01 + w * (-1.11111104054623557880e-01 + w * (
+    -7.69187620504482999495e-02
+      + w * (-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02)
+  )))
+  x - x * (s1 + s2)
+}
+fn atan2(y: Float, x: Float) -> Float =
+  if x > 0.0 then atan(y / x)
+  else if x < 0.0 then (if y >= 0.0 then atan(y / x) + pi else atan(y / x) - pi)
+  else if y > 0.0 then 1.5707963267948966 else if y < 0.0 then -1.5707963267948966 else 0.0
+fn asin(x: Float) -> Float = atan2(x, @sqrt(fmax(0.0, 1.0 - x * x)))
+fn acos(x: Float) -> Float = atan2(@sqrt(fmax(0.0, 1.0 - x * x)), x)
+
+-- 2^k for an integer k by building the exponent field
+fn two_to(k: Int) -> Float =
+  if k < -1022 then 0.0 else if k > 1023 then 1.0e308 * 10.0 else @unbits((k + 1023) << 52)
+fn scale(y: Float, k: Int) -> Float = -- y * 2^k without losing the ends of the range
+  if k > 1023 then y * two_to(1023) * two_to(k - 1023)
+  else if k < -1022 then y * two_to(k + 64) * two_to(-64)
+  else y * two_to(k)
+fn exp(x: Float) -> Float {
+  if x > 709.782712893384 { return 1.0e308 * 10.0 }
+  if x < -745.0 { return 0.0 }
+  let k = @near(x * 1.4426950408889634)
+  let hi = x - k * 6.93147180369123816490e-01; let lo = k * 1.90821492927058770002e-10
+  let r = hi - lo; let t = r * r
+  let c = r - t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (
+    6.61375632143793436117e-05
+      + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08)
+  )))
+  let y = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
+  scale(y, @ftoi(k))
+}
+fn ln(x: Float) -> Float {
+  if x <= 0.0 { return -1.0e308 * 10.0 }
+  var b = @bits(x); var k = 0
+  if b >>> 52 == 0 { b = @bits(x * 18014398509481984.0); k = -54 }
+  k += (b >>> 52) - 1023
+  var m = @unbits((b & 0xFFFFFFFFFFFFF) | (1023 << 52))
+  if m > 1.4142135623730951 { m = m * 0.5; k += 1 }
+  let f = m - 1.0; let s = f / (2.0 + f); let z = s * s; let w = z * z
+  let t1 = w
+    * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+  let t2 = z * (6.666666666666735130e-01 + w * (
+    2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)
+  ))
+  let h = 0.5 * f * f; let dk = @itof(k)
+  dk * 6.93147180369123816490e-01
+    - ((h - (s * (h + t1 + t2) + dk * 1.90821492927058770002e-10)) - f)
+}
+fn log2(x: Float) -> Float = ln(x) * 1.4426950408889634
+fn log10(x: Float) -> Float = ln(x) * 0.4342944819032518
+fn pow(x: Float, y: Float) -> Float =
+  if y == 0.0 then 1.0 else if x == 0.0 then 0.0
+  else if x < 0.0 then { let r = exp(y * ln(-x)); if fmod(y, 2.0) == 0.0 then r else -r }
+  else exp(y * ln(x))
+fn sinh(x: Float) -> Float { let a = exp(x); (a - 1.0 / a) * 0.5 }
+fn cosh(x: Float) -> Float { let a = exp(x); (a + 1.0 / a) * 0.5 }
+fn tanh(x: Float) -> Float = if x > 20.0 then 1.0
+  else if x < -20.0 then -1.0
+  else { let a = exp(2.0 * x); (a - 1.0) / (a + 1.0) }
+
+fn gcd(a: Int, b: Int) -> Int = if b == 0 then abs(a) else gcd(b, a % b)
+
+-- a small, fast, splittable pseudo random generator (splitmix64)
+type Rng = { mut s: Int }
+fn rng(seed: Int) -> Rng = Rng { s: seed }
+fn next(r: Rng) -> Int {
+  r.s = r.s + -7046029254386353131
+  let a = (r.s ^ (r.s >>> 30)) * -4658895280553007687
+  let b = (a ^ (a >>> 27)) * -7723592293110705685
+  b ^ (b >>> 31)
+}
+fn below(r: Rng, n: Int) -> Int = @mulhu(next(r), n)
+fn unit(r: Rng) -> Float = @itof(next(r) >>> 11) * 1.1102230246251565e-16
+fn between(r: Rng, a: Float, b: Float) -> Float = a + (b - a) * unit(r)
+fn normal(r: Rng) -> Float = @sqrt(-2.0 * ln(1.0 - unit(r))) * cos(tau * unit(r))
+
+test "elementary functions" {
+  fn near(a, b) = assert(fabs(a - b) < 1.0e-14, "${a} is not ${b}")
+  near(sin(1.0), 0.8414709848078965); near(cos(2.0), -0.4161468365471424); near(exp(1.0), e)
+  near(ln(10.0), 2.302585092994046)
+  near(atan(1.0) * 4.0, pi); near(atan2(1.0, -1.0), 2.356194490192345)
+  near(pow(2.0, 10.0) / 1024.0, 1.0); near(ln(exp(0.3)), 0.3)
+  near(ln(exp(-710.0)) / 710.0, -1.0); near(ln(exp(709.5)) / 709.5, 1.0)
+}

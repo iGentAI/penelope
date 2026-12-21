@@ -1,0 +1,41 @@
+-- Some old friends.
+
+-- No list of statements about things contains them all, even if there is one for every
+-- thing. (Cantor, 1891)
+theorem cantor (f : A → A → Prop) : ∃ P : A → Prop, ∀ a, ¬(f a = P) := by
+  exists fun a => ¬f a a
+  intro a h
+  have k : f a a = ¬f a a := congrFun h a
+  have n : ¬f a a := by
+    intro y
+    have z := y
+    rw [k] at z
+    exact z y
+  apply n
+  rw [k]
+  exact n
+
+-- There is no barber who shaves exactly those who do not shave themselves. (after Russell)
+theorem no_barber (shaves : A → A → Prop) : ¬∃ b, ∀ x, shaves b x ↔ ¬shaves x x := by
+  intro ⟨b, h⟩
+  have k := h b
+  have n : ¬shaves b b := by
+    intro y
+    exact k.mp y y
+  exact n (k.mpr n)
+
+-- What is said by "there is none" can be said by "all are not".
+theorem not_exists (P : A → Prop) : (¬∃ x, P x) ↔ ∀ x, ¬P x := by
+  constructor
+  · intro h x px
+    exact h ⟨x, px⟩
+  · intro h ⟨x, px⟩
+    exact h x px
+
+-- Not everything can be decided from inside, but nothing refutes that it could be.
+theorem not_not_em (p : Prop) : ¬¬(p ∨ ¬p) := by
+  intro h
+  apply h
+  right
+  intro hp
+  exact h (Or.inl hp)

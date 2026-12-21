@@ -1,0 +1,101 @@
+-- The Cloth: how a machine that forgets is made from a law that cannot. (After Charles
+-- Bennett, 1973)
+
+-- Any machine at all: states and a step, which may forget as much as it likes. What it
+-- forgets is written into a row, and from the row and the new state the old one can be
+-- found again.
+structure Machine (S R : Type) where
+  step : S → S
+  row : S → R
+  back : R → S → S
+  back_step : ∀ s, back (row s) (step s) = s
+
+-- Every machine has such rows. If nothing better comes to mind, let the row be the whole
+-- old state.
+def keep_all (step : S → S) : Machine S S := ⟨step, fun s => s, fun r _ => r, fun _ => rfl⟩
+
+-- Without them it does not go: here is a step that nobody can undo.
+theorem some_steps_forget :
+    ∃ step : Bool → Bool, ¬∃ back : Bool → Bool, ∀ s, back (step s) = s := by
+  exists fun _ => false
+  intro ⟨back, h⟩
+  have t : back false = true := h true
+  have f : back false = false := h false
+  rw [t] at f
+  contradiction
+
+-- ------------------------------------------------------------------ weaving
+-- The machine together with its Cloth: the state, and all the rows woven so far, the last
+-- one on top.
+def weave (m : Machine S R) (w : S × List R) : S × List R := (m.step w.1, m.row w.1 :: w.2)
+def unweave (m : Machine S R) (w : S × List R) : S × List R := match w.2 with
+| [] => w
+| r :: rs => (m.back r w.1, rs)
+
+theorem unweave_weave (m : Machine S R) (w : S × List R) : unweave m (weave m w) = w := by
+  cases w with
+  | mk s rs =>
+    show (m.back (m.row s) (m.step s), rs) = (s, rs)
+    rw [m.back_step]
+
+def runs (m : Machine S R) : Nat → S → S
+| 0, s => s
+| n + 1, s => runs m n (m.step s)
+def weaves (m : Machine S R) : Nat → S × List R → S × List R
+| 0, w => w
+| n + 1, w => weaves m n (weave m w)
+def unweaves (m : Machine S R) : Nat → S × List R → S × List R
+| 0, w => w
+| n + 1, w => unweave m (unweaves m n w)
+
+-- The Cloth does not disturb the machine: it does what it would have done without.
+theorem the_cloth_disturbs_nothing (m : Machine S R) (n : Nat) (w : S × List R) :
+    (weaves m n w).1 = runs m n w.1 := by
+  induction n generalizing w with
+  | zero => rfl
+  | succ n ih => exact ih (weave m w)
+
+-- However long it has been weaving: all of it can be unwoven.
+theorem all_of_it_can_be_unwoven (m : Machine S R) (n : Nat) (w : S × List R) :
+    unweaves m n (weaves m n w) = w := by
+  induction n generalizing w with
+  | zero => rfl
+  | succ n ih =>
+    show unweave m (unweaves m n (weaves m n (weave m w))) = w
+    rw [ih (weave m w), unweave_weave]
+
+-- And so no two pasts lead to the same present, however much the machine forgets.
+theorem no_two_pasts (m : Machine S R) {v w : S × List R} (h : weave m v = weave m w) :
+    v = w := by
+  rw [← unweave_weave m v, h, unweave_weave]
+
+-- ------------------------------------------------------------------ this machine
+-- A memory has a word in every place. To write is to change what stands in one of them.
+def poke (f : Nat → V) (a : Nat) (v : V) : Nat → V := fun b => if b.same a then v else f b
+theorem poke_here (f : Nat → V) (a : Nat) (v : V) :
+    poke f a v a = v := by simp [poke, Nat.same_refl]
+theorem poke_back (f : Nat → V) (a : Nat) (v : V) : poke (poke f a v) a (f a) = f := by
+  funext b
+  cases h : b.same a with
+  | false => simp [poke, h]
+  | true => simp [poke, Nat.eq_of_same h, Nat.same_refl]
+
+-- What one pick does: where the machine goes from here, which place it writes to, and what.
+-- All three may depend on anything.
+structure Pick (P V : Type) where
+  next : P → (Nat → V) → P
+  place : P → (Nat → V) → Nat
+  word : P → (Nat → V) → V
+
+-- Then a row need not hold the whole memory. Where the machine was, the place, and what
+-- stood there before: that is enough. These are the rows of the Cloth to the right of the
+-- memory.
+def loom (k : Pick P V) : Machine (P × (Nat → V)) (P × (Nat × V)) :=
+  ⟨fun s => (k.next s.1 s.2, poke s.2 (k.place s.1 s.2) (k.word s.1 s.2)),
+   fun s => (s.1, (k.place s.1 s.2, s.2 (k.place s.1 s.2))),
+   fun r s => (r.1, poke s.2 r.2.1 r.2.2),
+   fun s => by
+     cases s with
+     | mk p f =>
+       show (p, poke (poke f (k.place p f) (k.word p f)) (k.place p f) (f (k.place p f))) = (p, f)
+       rw [poke_back]⟩

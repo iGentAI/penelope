@@ -1,0 +1,471 @@
+-- Typesetting of mathematics, after the way TeX thinks: atoms with classes, boxes with height
+-- and depth, styles that shrink. The input is a small, familiar subset of TeX.
+import Gfx (Surf)
+
+-- a box draws itself with its reference point (left end of the baseline) at x, y
+type Box = {
+  w: Float, h: Float, d: Float, cls: Int, big: Bool, slant: Float,
+  draw: fn(Surf, Float, Float, Int) -> ()
+}
+-- classes: 0 ordinary 1 operator 2 binary 3 relation 4 open 5 close 6 punctuation
+
+fn empty() -> Box =
+  Box { w: 0.0, h: 0.0, d: 0.0, cls: 0, big: false, slant: 0.0, draw: fn(_, _, _, _) () }
+fn space(w: Float) -> Box = Box { ..empty(), w: w }
+fn text(f: Font.Face, size: Float, s: String, cls: Int) -> Box {
+  let tall = List.any(chars(s), fn(c)
+    c > 127
+      || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == 'b' || c == 'd' || c == 'f'
+      || c == 'h' || c == 'k' || c == 'l' || c == 't' || c == '(' || c == ')'
+  )
+  let deep = List.any(chars(s), fn(c)
+    c == 'g' || c == 'j' || c == 'p' || c == 'q' || c == 'y' || c == '(' || c == ')' || c == ','
+  )
+  Box {
+    w: Font.width(f, size, s), h: size * (if tall then 0.72 else 0.5),
+    d: size * (if deep then 0.21 else 0.0), cls: cls, big: false, slant: f.slant * size * 0.4,
+    draw: fn(sf, x, y, c) { Font.draw(sf, f, size, x, y, s, c); () }
+  }
+}
+fn chars(s: String) -> List<Int> {
+  var r = []; var i = 0
+  while i < len(s) { let (c, n) = Str.decode(s, i); r = [c, ..r]; i += n }
+  List.rev(r)
+}
+
+fn gap(a: Int, b: Int, size: Float, small: Bool) -> Float {
+  -- space between classes, in the manner of the TeXbook
+  let thin = 0.166; let med = 0.222; let thick = 0.277
+  if a < 0 { return 0.0 }
+  let g = match (a, b) {
+    (3, 3) => 0.0
+    (3, 5) => 0.0
+    (3, 6) => 0.0
+    (_, 3) => if a == 4 then 0.0 else thick
+    (3, _) => thick
+    (2, _) => med, (_, 2) => med
+    (1, 0) => thin, (0, 1) => thin, (1, 1) => thin, (1, 4) => 0.0, (5, 1) => thin
+    (6, _) => thin
+    _ => 0.0
+  }
+  if small && g > thin then 0.0 else g * size
+}
+fn row(bs0: List<Box>, size: Float, small: Bool) -> Box {
+  -- a binary operator without a left operand is ordinary
+  var bs = []; var prev = -1
+  for b in bs0 {
+    let c =
+      if b.cls == 2
+        && (prev == -1 || prev == 1 || prev == 2 || prev == 3 || prev == 4 || prev == 6) then 0
+      else b.cls
+    bs = [Box { ..b, cls: c }, ..bs]
+    if b.w > 0.0 { prev = c }
+  }
+  var items = []; var x = 0.0; var h = 0.0; var d = 0.0; var last = -1; var sl = 0.0
+  for b in List.rev(bs) {
+    if b.w > 0.0 && last >= 0 { x = x + gap(last, b.cls, size, small) }
+    items = [(x, b), ..items]; x = x + b.w; h = fmax(h, b.h); d = fmax(d, b.d)
+    if b.w > 0.0 { last = b.cls }
+    sl = b.slant
+  }
+  let cls = match bs { [b] => b.cls, _ => 0 }
+  Box {
+    w: x, h: h, d: d, cls: cls, big: false, slant: sl,
+    draw: fn(sf, px, py, c) { for (dx, b) in items { let f = b.draw; f(sf, px + dx, py, c) } }
+  }
+}
+fn shift(b: Box, dx: Float, dy: Float) -> fn(Surf, Float, Float, Int) -> () {
+  let f = b.draw; fn(sf, x, y, c) f(sf, x + dx, y + dy, c)
+}
+fn frac(a: Box, b: Box, size: Float, rule: Bool) -> Box {
+  let w = fmax(a.w, b.w) + size * 0.2; let axis = size * 0.27; let t = fmax(1.0, size * 0.05)
+  let g = size * 0.14
+  let fa = shift(a, (w - a.w) * 0.5, -(axis + g + a.d))
+  let fb = shift(b, (w - b.w) * 0.5, g + b.h - axis)
+  Box {
+    w: w + size * 0.1, h: axis + g + a.d + a.h, d: g + b.h + b.d - axis, cls: 0, big: false,
+    slant: 0.0,
+    draw: fn(sf, x, y, c) {
+      fa(sf, x + size * 0.05, y, c); fb(sf, x + size * 0.05, y, c)
+      if rule {
+        Gfx.rect(sf, round(x + size * 0.05), round(y - axis), round(w), max(1, round(t)), c)
+      }
+    }
+  }
+}
+fn root(a: Box, size: Float) -> Box {
+  let g = size * 0.12; let h = a.h + g; let lead = size * 0.55; let t = fmax(1.0, size * 0.055)
+  let fa = a.draw
+  Box {
+    w: lead + a.w + size * 0.08, h: h + t, d: a.d, cls: 0, big: false, slant: 0.0,
+    draw: fn(sf, x, y, c) {
+      let top = y - h; let bot = y + a.d
+      Gfx.polyline(
+        sf,
+        #[
+          x, y - size * 0.2, x + size * 0.12, y - size * 0.27, x + size * 0.27, bot,
+          x + lead - size * 0.02, top + t * 0.5, x + lead + a.w + size * 0.05, top + t * 0.5
+        ],
+        t, c, 256
+      )
+      fa(sf, x + lead, y, c)
+    }
+  }
+}
+fn scripts(b: Box, up: Option<Box>, dn: Option<Box>, size: Float, limits: Bool) -> Box {
+  if limits {
+    let u = or_else(up, empty()); let l = or_else(dn, empty())
+    let w = fmax(b.w, fmax(u.w, l.w)); let g = size * 0.12
+    let fb = shift(b, (w - b.w) * 0.5, 0.0)
+    let fu = shift(u, (w - u.w) * 0.5, -(b.h + g + u.d))
+    let fl = shift(l, (w - l.w) * 0.5, b.d + g + l.h)
+    return Box {
+      w: w, h: b.h + (if u.w > 0.0 then g + u.h + u.d else 0.0),
+      d: b.d + (if l.w > 0.0 then g + l.h + l.d else 0.0), cls: b.cls, big: false, slant: 0.0,
+      draw: fn(sf, x, y, c) { fb(sf, x, y, c); fu(sf, x, y, c); fl(sf, x, y, c) }
+    }
+  }
+  let u = or_else(up, empty()); let l = or_else(dn, empty()); let fb = b.draw
+  let su = b.slant * 0.8 + size * 0.05; let sl = size * 0.03
+  let ry = fmax(b.h - size * 0.32, size * 0.36) + u.d * 0.5
+  let ly = fmax(b.d + size * 0.08, size * 0.17)
+    + (if u.w > 0.0 then size * 0.05 else 0.0) + fmax(0.0, l.h - size * 0.45)
+  let fu = u.draw; let fl = l.draw
+  Box {
+    w: b.w
+      + fmax(if u.w > 0.0 then u.w + su else 0.0, if l.w > 0.0 then l.w + sl else 0.0)
+      + size * 0.04,
+    h: fmax(b.h, if u.w > 0.0 then ry + u.h else 0.0),
+    d: fmax(b.d, if l.w > 0.0 then ly + l.d else 0.0), cls: b.cls, big: false, slant: 0.0,
+    draw: fn(sf, x, y, c) {
+      fb(sf, x, y, c); fu(sf, x + b.w + su, y - ry, c); fl(sf, x + b.w + sl, y + ly, c)
+    }
+  }
+}
+fn fence(ch: String, h: Float, d: Float, size: Float, cls: Int) -> Box {
+  -- a delimiter grown to cover h and d
+  let need = 2.0 * fmax(h - size * 0.27, d + size * 0.27) + size * 0.1; let own = size * 0.95
+  if ch == "." { return empty() }
+  if need <= own { return text(Font.text, size, ch, cls) }
+  let hh = need * 0.5; let axis = size * 0.27; let t = fmax(1.0, size * 0.07)
+  let w = size * 0.3
+  Box {
+    w: w + size * 0.08, h: axis + hh, d: hh - axis, cls: cls, big: false, slant: 0.0,
+    draw: fn(sf, x0, y, c) {
+      let x = x0 + size * 0.04; let a = y - axis - hh; let b = y - axis + hh; let m = y - axis
+      match ch {
+        "(" => curve(sf, x + w, a, x - w * 0.35, m, x + w, b, t, c)
+        ")" => curve(sf, x, a, x + w * 1.35, m, x, b, t, c)
+        "[" => Gfx.polyline(
+          sf, #[x + w * 0.9, a, x + w * 0.3, a, x + w * 0.3, b, x + w * 0.9, b], t, c, 256
+        )
+        "]" => Gfx.polyline(
+          sf, #[x + w * 0.1, a, x + w * 0.7, a, x + w * 0.7, b, x + w * 0.1, b], t, c, 256
+        )
+        "⟨" => Gfx.polyline(sf, #[x + w * 0.8, a, x + w * 0.2, m, x + w * 0.8, b], t, c, 256)
+        "⟩" => Gfx.polyline(sf, #[x + w * 0.2, a, x + w * 0.8, m, x + w * 0.2, b], t, c, 256)
+        "{" => {
+          curve(sf, x + w, a, x + w * 0.2, a + hh * 0.1, x + w * 0.45, m - hh * 0.2, t, c)
+          curve(sf, x + w * 0.45, m - hh * 0.2, x + w * 0.45, m, x, m, t, c)
+          curve(sf, x, m, x + w * 0.45, m, x + w * 0.45, m + hh * 0.2, t, c)
+          curve(sf, x + w * 0.45, m + hh * 0.2, x + w * 0.2, b - hh * 0.1, x + w, b, t, c)
+        }
+        _ => Gfx.line(sf, x + w * 0.5, a, x + w * 0.5, b, t, c, 256)
+      }
+    }
+  }
+}
+fn curve(
+  sf: Surf, x0: Float, y0: Float, x1: Float, y1: Float, x2: Float, y2: Float, t: Float, c: Int
+) {
+  let v = Vec.new()
+  for i in 0..17 {
+    let k = float(i) / 16.0; let u = 1.0 - k
+    Vec.push(v, u * u * x0 + 2.0 * u * k * x1 + k * k * x2)
+    Vec.push(v, u * u * y0 + 2.0 * u * k * y1 + k * k * y2)
+  }
+  Gfx.polyline(sf, Vec.to_array(v), t, c, 256)
+}
+fn bar_over(a: Box, size: Float, kind: Int) -> Box {
+  let fa = a.draw; let g = size * 0.12; let t = fmax(1.0, size * 0.05)
+  Box { ..a, h: a.h + g + t * 2.0, draw: fn(sf, x, y, c) {
+    fa(sf, x, y, c); let yy = y - a.h - g; let sl = a.slant
+    match kind {
+      0 => Gfx.rect(sf, round(x), round(yy), round(a.w), max(1, round(t)), c)
+      1 => {
+        Gfx.line(sf, x + sl, yy, x + a.w + sl, yy, t, c, 256)
+        Gfx.polyline(
+          sf,
+          #[
+            x + a.w + sl - size * 0.1, yy - size * 0.07, x + a.w + sl, yy,
+            x + a.w + sl - size * 0.1, yy + size * 0.07
+          ],
+          t, c, 256
+        )
+      }
+      2 => Gfx.polyline(
+        sf,
+        #[
+          x + sl + a.w * 0.5 - size * 0.14, yy + size * 0.03, x + sl + a.w * 0.5,
+          yy - size * 0.08, x + sl + a.w * 0.5 + size * 0.14, yy + size * 0.03
+        ],
+        t, c, 256
+      )
+      _ => Gfx.disc(sf, x + sl + a.w * 0.5, yy, size * 0.05, c, 256)
+    }
+  } }
+}
+
+-- ------------------------------------------------------------------ input
+type P = { src: String, mut i: Int, size: Float, disp: Bool }
+let symbols = [
+  ("alpha", "α", 0), ("beta", "β", 0), ("gamma", "γ", 0), ("delta", "δ", 0),
+  ("epsilon", "ε", 0), ("varepsilon", "ε", 0), ("zeta", "ζ", 0), ("eta", "η", 0),
+  ("theta", "θ", 0), ("iota", "ι", 0), ("kappa", "κ", 0), ("lambda", "λ", 0),
+  ("mu", "μ", 0), ("nu", "ν", 0), ("xi", "ξ", 0), ("pi", "π", 0), ("rho", "ρ", 0),
+  ("sigma", "σ", 0), ("tau", "τ", 0), ("upsilon", "υ", 0), ("phi", "φ", 0),
+  ("varphi", "φ", 0), ("chi", "χ", 0), ("psi", "ψ", 0), ("omega", "ω", 0),
+  ("Gamma", "Γ", 0), ("Delta", "Δ", 0), ("Theta", "Θ", 0), ("Lambda", "Λ", 0),
+  ("Xi", "Ξ", 0), ("Pi", "Π", 0), ("Sigma", "Σ", 0), ("Phi", "Φ", 0), ("Psi", "Ψ", 0),
+  ("Omega", "Ω", 0),
+  ("times", "×", 2), ("cdot", "·", 2), ("div", "÷", 2), ("pm", "±", 2), ("circ", "∘", 2),
+  ("wedge", "∧", 2), ("land", "∧", 2), ("vee", "∨", 2), ("lor", "∨", 2),
+  ("cup", "∪", 2), ("cap", "∩", 2), ("oplus", "⊕", 2), ("setminus", "\\", 2),
+  ("le", "≤", 3), ("leq", "≤", 3), ("ge", "≥", 3), ("geq", "≥", 3), ("ne", "≠", 3),
+  ("neq", "≠", 3), ("equiv", "≡", 3), ("approx", "≈", 3), ("in", "∈", 3),
+  ("notin", "∉", 3), ("subseteq", "⊆", 3), ("subset", "⊂", 3), ("mid", "∣", 3),
+  ("sim", "~", 3),
+  ("to", "→", 3), ("rightarrow", "→", 3), ("leftarrow", "←", 3),
+  ("leftrightarrow", "↔", 3), ("Rightarrow", "⇒", 3), ("implies", "⇒", 3),
+  ("iff", "⇔", 3), ("Leftrightarrow", "⇔", 3), ("mapsto", "↦", 3), ("vdash", "⊢", 3),
+  ("gets", "←", 3),
+  ("forall", "∀", 0), ("exists", "∃", 0), ("neg", "¬", 0), ("lnot", "¬", 0),
+  ("infty", "∞", 0), ("partial", "∂", 0), ("nabla", "∇", 0), ("emptyset", "∅", 0),
+  ("top", "⊤", 0), ("bot", "⊥", 0), ("dots", "…", 0), ("ldots", "…", 0),
+  ("cdots", "…", 0), ("prime", "′", 0), ("degree", "°", 0),
+  ("langle", "⟨", 4), ("rangle", "⟩", 5), ("lbrace", "{", 4), ("rbrace", "}", 5),
+  ("|", "‖", 0), ("N", "ℕ", 0), ("Z", "ℤ", 0), ("Q", "ℚ", 0), ("R", "ℝ", 0),
+  ("C", "ℂ", 0)
+]
+let symtab = { let d = Dict.new(); for (n, s, c) in symbols { Dict.put(d, n, (s, c)) }; d }
+let funs = [
+  "sin", "cos", "tan", "ln", "log", "exp", "min", "max", "mod", "gcd", "lim", "det", "dim",
+  "ker", "sup", "inf", "arg"
+]
+
+fn ch(p: P) -> Int = if p.i < len(p.src) then p.src[p.i] else 0
+fn skip(p: P) { while Str.is_space(ch(p)) { p.i = p.i + 1 } }
+fn sub(p: P, k: Float) -> P = P { ..p, size: p.size * k, disp: false }
+-- a macro argument: a group or a single atom; scale k relative to p
+fn arg(p: P, k: Float) -> Box {
+  skip(p); let q = sub(p, k)
+  let b =
+    if ch(p) == '{' { q.i = p.i + 1; let r = list(q, '}'); q.i = q.i + 1; r } else { atom(q) }
+  p.i = q.i
+  b
+}
+fn raw_arg(p: P) -> String {
+  skip(p)
+  if ch(p) != '{' { p.i = p.i + 1; return Str.sub(p.src, p.i - 1, 1) }
+  let e = Str.index(p.src, '}', p.i); let s = Str.sub(p.src, p.i + 1, e - p.i - 1); p.i = e + 1
+  s
+}
+fn list(p: P, close: Int) -> Box {
+  var bs = []
+  loop {
+    skip(p); let c = ch(p)
+    if c == 0 || c == close { break }
+    if c == '&' || (c == '\\' && p.i + 1 < len(p.src) && p.src[p.i + 1] == '\\') { break }
+    if starts_cmd(p, "right") || starts_cmd(p, "end") { break } -- left for whoever opened it
+    let b = atom(p); bs = [with_scripts(p, b), ..bs]
+  }
+  row(List.rev(bs), p.size, !p.disp && p.size < 14.0)
+}
+fn starts_cmd(p: P, s: String) -> Bool = ch(p) == '\\'
+  && Str.starts_at(p.src, s, p.i + 1)
+  && !Lexer.is_ident(if p.i + 1 + len(s) < len(p.src) then p.src[p.i + 1 + len(s)] else 0)
+fn with_scripts(p: P, b: Box) -> Box {
+  var up = None; var dn = None; var primes = 0
+  while ch(p) == '\'' { primes += 1; p.i = p.i + 1 }
+  loop {
+    skip(p); let c = ch(p)
+    if c == '^' { p.i = p.i + 1; up = Some(arg(p, 0.7)) }
+    else if c == '_' { p.i = p.i + 1; dn = Some(arg(p, 0.7)) }
+    else { break }
+  }
+  if primes > 0 {
+    let q = text(Font.text, p.size * 0.75, Str.repeat("′", primes), 0)
+    up = Some(match up { None => q, Some(x) => row([q, x], p.size, true) })
+  }
+  if !is_some(up) && !is_some(dn) then b else scripts(b, up, dn, p.size, b.big && p.disp)
+}
+fn atom(p: P) -> Box {
+  skip(p); let c = ch(p); let sz = p.size
+  if c == '{' { p.i = p.i + 1; let b = list(p, '}'); p.i = p.i + 1; return Box { ..b, cls: 0 } }
+  if c == '\\' { return command(p) }
+  let (cp, n) = if c == 0 then (32, 0) else Str.decode(p.src, p.i); p.i = p.i + n
+  let s = Str.of_char(cp)
+  if Lexer.is_digit(c) {
+    var t = s
+    while Lexer.is_digit(ch(p)) || (
+      ch(p) == '.' && p.i + 1 < len(p.src) && Lexer.is_digit(p.src[p.i + 1])
+    ) { t = t ++ Str.of_byte(ch(p)); p.i = p.i + 1 }
+    return text(Font.text, sz, t, 0)
+  }
+  if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return text(Font.italic, sz, s, 0) }
+  match s {
+    "+" => text(Font.text, sz, "+", 2)
+    "-" => text(Font.text, sz, "−", 2)
+    "*" => text(Font.text, sz, "∘", 2)
+    "/" => text(Font.text, sz, "/", 0)
+    "=" => text(Font.text, sz, "=", 3)
+    "<" => text(Font.text, sz, "<", 3)
+    ">" => text(Font.text, sz, ">", 3)
+    ":" => text(Font.text, sz, ":", 3)
+    "(" => text(Font.text, sz, "(", 4)
+    "[" => text(Font.text, sz, "[", 4)
+    ")" => text(Font.text, sz, ")", 5)
+    "]" => text(Font.text, sz, "]", 5)
+    "," => text(Font.text, sz, ",", 6)
+    ";" => text(Font.text, sz, ";", 6)
+    "!" => text(Font.text, sz, "!", 5)
+    "⊢" => text(Font.text, sz, s, 3)
+    "→" => text(Font.text, sz, s, 3)
+    "↦" => text(Font.text, sz, s, 3)
+    "≤" => text(Font.text, sz, s, 3)
+    "≥" => text(Font.text, sz, s, 3)
+    "≠" => text(Font.text, sz, s, 3)
+    "≡" => text(Font.text, sz, s, 3)
+    "∈" => text(Font.text, sz, s, 3)
+    "⇒" => text(Font.text, sz, s, 3)
+    "×" => text(Font.text, sz, s, 2)
+    "∧" => text(Font.text, sz, s, 2)
+    "∨" => text(Font.text, sz, s, 2)
+    "·" => text(Font.text, sz, s, 2)
+    _ => text(Font.text, sz, s, 0)
+  }
+}
+fn big_op(p: P, s: String) -> Box {
+  let k = if p.disp then 1.55 else 1.15; let b = text(Font.light, p.size * k, s, 1)
+  let dy = p.size * (if p.disp then 0.24 else 0.06)
+  Box {
+    ..b, h: p.size * k * 0.76 - dy, d: p.size * k * 0.12 + dy, big: s != "∫",
+    draw: shift(b, 0.0, dy)
+  }
+}
+fn command(p: P) -> Box {
+  p.i = p.i + 1; let st = p.i; let sz = p.size
+  while Lexer.is_ident(ch(p)) && ch(p) != '\'' && ch(p) != '_' { p.i = p.i + 1 }
+  if p.i == st { p.i = p.i + 1 }
+  let n = Str.sub(p.src, st, p.i - st)
+  match n {
+    "frac" | "dfrac" => {
+      let k = if p.disp then 0.95 else 0.75; let a = arg(p, k); let b = arg(p, k)
+      frac(a, b, sz, true)
+    }
+    "binom" => {
+      let k = if p.disp then 0.95 else 0.75; let a = arg(p, k); let b = arg(p, k)
+      let f = frac(a, b, sz, false)
+      row([fence("(", f.h, f.d, sz, 4), f, fence(")", f.h, f.d, sz, 5)], sz, true)
+    }
+    "sqrt" => { let a = arg(p, 1.0); root(a, sz) }
+    "sum" => big_op(p, "∑"), "prod" => big_op(p, "∏"), "int" => big_op(p, "∫")
+    "text" => text(Font.text, sz, raw_arg(p), 0)
+    "mathrm" => text(Font.text, sz, raw_arg(p), 0)
+    "mathbf" => text(Font.bold, sz, raw_arg(p), 0)
+    "mathtt" => text(Font.mono, sz * 0.92, raw_arg(p), 0)
+    "operatorname" => text(Font.text, sz, raw_arg(p), 1)
+    "mathbb" => {
+      let a = raw_arg(p)
+      match Dict.get(symtab, a) {
+        Some((s, _)) => text(Font.text, sz, s, 0), None => text(Font.bold, sz, a, 0)
+      }
+    }
+    "bar" | "overline" => { let a = arg(p, 1.0); bar_over(a, sz, 0) }
+    "vec" => { let a = arg(p, 1.0); bar_over(a, sz, 1) }
+    "hat" => { let a = arg(p, 1.0); bar_over(a, sz, 2) }
+    "dot" => { let a = arg(p, 1.0); bar_over(a, sz, 3) }
+    "left" => {
+      skip(p); let l = delim(p); let q = P { ..p, size: sz }; let b = list(q, 0); p.i = q.i
+      if starts_cmd(p, "right") { p.i = p.i + 6 }
+      skip(p); let r = delim(p)
+      row([fence(l, b.h, b.d, sz, 4), Box { ..b, cls: 0 }, fence(r, b.h, b.d, sz, 5)], sz, true)
+    }
+    "begin" => { let env = raw_arg(p); matrix(p, env) }
+    "," => space(sz * 0.17)
+    ";" => space(sz * 0.28)
+    "quad" => space(sz)
+    "qquad" => space(sz * 2.0)
+    " " => space(sz * 0.25)
+    "!" => space(0.0)
+    "{" => text(Font.text, sz, "{", 4)
+    "}" => text(Font.text, sz, "}", 5)
+    _ => match Dict.get(symtab, n) {
+      Some((s, c)) => text(Font.text, sz, s, c)
+      None => if List.contains(funs, n) then text(Font.text, sz, n, 1)
+        else text(Font.mono, sz * 0.9, "\\" ++ n, 0)
+    }
+  }
+}
+fn delim(p: P) -> String {
+  let c = ch(p)
+  if c == '\\' {
+    let b = p.i + 1; p.i = b
+    while Lexer.is_ident(ch(p)) { p.i = p.i + 1 }
+    if p.i == b { p.i = p.i + 1 }
+    match Str.sub(p.src, b, p.i - b) {
+      "langle" => "⟨", "rangle" => "⟩", "{" => "{", "}" => "}", _ => "|"
+    }
+  }
+  else { p.i = p.i + 1; Str.of_byte(c) }
+}
+fn matrix(p: P, env: String) -> Box { -- cases, matrix, pmatrix, aligned
+  var rows = []; var cur = []; let sz = p.size
+  loop {
+    let b = list(p, 0); cur = [b, ..cur]
+    if ch(p) == '&' { p.i = p.i + 1 }
+    else if starts_cmd(p, "end") || ch(p) == 0 {
+      rows = [List.rev(cur), ..rows]; if ch(p) != 0 { p.i = p.i + 4; raw_arg(p) }; break
+    }
+    else { p.i = p.i + 2; rows = [List.rev(cur), ..rows]; cur = [] }
+    skip(p)
+    if starts_cmd(p, "end") {
+      if !List.is_empty(cur) { rows = [List.rev(cur), ..rows] }
+      p.i = p.i + 4; raw_arg(p); break
+    }
+  }
+  let rs = List.rev(rows); let nc = List.fold(rs, 0, fn(m, r) max(m, List.len(r)))
+  let ws = Arr.make(nc, 0.0)
+  for r in rs { List.eachi(r, fn(i, b) { ws[i] = fmax(ws[i], b.w) }) }
+  let cg = if env == "aligned" then 0.12 * sz else 0.9 * sz; let lg = sz * 0.35; var y = 0.0
+  var items = []
+  for r in rs {
+    let h = List.fold(r, sz * 0.7, fn(m, b) fmax(m, b.h))
+    let d = List.fold(r, sz * 0.2, fn(m, b) fmax(m, b.d)); y = y + h; var x = 0.0
+    List.eachi(r, fn(i, b) {
+      let dx = if env == "aligned" { if i % 2 == 0 then ws[i] - b.w else 0.0 }
+        else if env == "cases" then 0.0
+        else (ws[i] - b.w) * 0.5
+      items = [(x + dx, y, b), ..items]; x = x + ws[i] + cg
+    })
+    y = y + d + lg
+  }
+  let total = y - lg; let up = total * 0.5 + sz * 0.27
+  let w = Arr.to_list(ws) |> List.fold(-cg, fn(a, b) a + b + cg)
+  let body = Box {
+    w: w, h: up, d: total - up, cls: 0, big: false, slant: 0.0,
+    draw: fn(sf, x, yy, c) {
+      for (dx, dy, b) in items { let f = b.draw; f(sf, x + dx, yy - up + dy, c) }
+    }
+  }
+  match env {
+    "pmatrix" => row(
+      [fence("(", body.h, body.d, sz, 4), body, fence(")", body.h, body.d, sz, 5)], sz, true
+    )
+    "cases" => row([fence("{", body.h, body.d, sz, 4), space(sz * 0.1), body], sz, true)
+    _ => body
+  }
+}
+fn layout(src: String, size: Float, disp: Bool) -> Box {
+  let p = P { src: src, i: 0, size: size, disp: disp }; let b = list(p, 0); b
+}

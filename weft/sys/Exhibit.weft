@@ -1,0 +1,35 @@
+-- Live figures. A page asks for one by name; whoever knows the name builds it.
+import Ui (Ui)
+
+-- height (layout points) for a given width (points); drawing and reacting inside a rectangle
+-- (pixels)
+type Exhibit = { height: fn(Float) -> Float, view: fn(Ui, Float, Float, Float, Float) -> () }
+let makers: Dict.Dict<fn(String) -> Exhibit> = Dict.new()
+fn register(name: String, make: fn(String) -> Exhibit) { Dict.put(makers, name, make) }
+fn fixed(h: Float, view: fn(Ui, Float, Float, Float, Float) -> ()) -> Exhibit =
+  Exhibit { height: fn(_) h, view: view }
+-- A page that is being written is put together anew at every pause. What had been built for it
+-- is used again then, so that it goes on living while the words around it change. (`keeping`:
+-- that is so at the moment; before, made: what there was, what there is now)
+var keeping = false
+var before: List<(String, Exhibit)> = []
+var made: List<(String, Exhibit)> = []
+fn build(name: String, args: String) -> Exhibit {
+  if !keeping { return build_(name, args) }
+  let key = Str.concat([name, " ", args]); var found = None; var rest = []
+  for p in before {
+    if !is_some(found) && fst(p) == key { found = Some(snd(p)) } else { rest = [p, ..rest] }
+  }
+  before = List.rev(rest)
+  let e = match found { Some(e) => e, None => build_(name, args) }; made = [(key, e), ..made]; e
+}
+fn build_(name: String, args: String) -> Exhibit = match Dict.get(makers, name) {
+  Some(f) => match attempt(fn() f(args)) {
+    Ok(e) => e, Err(m) => broken(Str.concat(["The exhibit ", name, " failed: ", m]))
+  }
+  None => broken("There is no exhibit called " ++ name ++ " yet.")
+}
+fn broken(msg: String) -> Exhibit = fixed(60.0, fn(u, x, y, w, h) {
+  Ui.fill(u, x, y, w, h, u.t.panel)
+  Ui.label(u, Font.italic, 15.0, x + 14.0, y + h * 0.6, msg, u.t.madder); ()
+})

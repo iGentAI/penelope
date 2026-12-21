@@ -1,0 +1,57 @@
+# The law
+
+Light moves one cell at a time. In the void it goes straight on.
+
+A mirror turns it aside.
+
+A vane sits on a stem and points to one side. Light on the stem leaves by the side to which the vane points, and if it came from the foot of the stem, the vane swings over.
+
+That is all.^[Eleven kinds of cell: the void, two mirrors, and a vane whose stem can stand in four directions, each with two positions. Light that comes in from the side goes the same ways backwards.] There is no clock in this universe, no second light and no other kind of thing.
+
+!gate TEST a @ 0 2 east | Four vanes that move together are one bit. Light that comes in on the left asks for it: it leaves above if the bit is set and below if it is not, and disturbs nothing.
+
+## A bit that remembers
+
+In the next picture the bit lies on a ring. Light that comes in on the upper left is sent round the ring once, turns the bit over on its way, and is let out again on the right.
+
+!gate BIT b @ 0 1 east | Send the light more than once. What is left behind is what it finds the next time.
+
+## A gate
+
+Here are two bits. The light asks the first one. If it is set, the way leads past the ring of the second, and turns it over; if not, straight on. Then both ways are joined into one again, by asking the first bit once more, *backwards*.
+
+!gate CNOT a b @ 0 3 east | b is turned over exactly if a is set. From gates like this one the whole machine is made. On the [hand loom](world:Handloom) you can set some yourself, and see them woven.
+
+## The way back
+
+Press *Turn it round* while the light is under way. It runs back the way it came, and every vane that had swung swings back.
+
+This is no film played in reverse. The light is turned round, as a flat mirror would do it, and then the law does the rest, for each of its forty-four cases has another one that undoes it. That is proved here, not only tried, and it is proved again when you press *Run*:
+
+```warp run
+-- whatever light meets, it can be sent back, and undoes what it did
+example (m : Matter) (d : Dir) :
+    meet (meet m d).1 (meet m d).2.opp = (m, d.opp) := by
+  cases m with
+  | void => cases d <;> rfl
+  | slash => cases d <;> rfl
+  | backslash => cases d <;> rfl
+  | vane h s => cases h <;> cases s <;> cases d <;> rfl
+
+-- and so can everything else, however long it has gone on
+#print everything_can_be_unwoven
+```
+
+The [page on the law](warp:law) in the library goes on from there: to whole worlds, to any length of time, and to the fact that no two pasts lead to the same present. The pictures above come from [another page](warp:loom) of it. What moves in them is the very thing the theorems speak of.
+
+## Why only one light
+
+Two lights could reach the same vane in one order or the other, and something would have to decide. One light needs no clock. What happens is what it does, in the order in which it does it.
+
+## Where the law comes from
+
+It was not thought up but looked for. A switch with two positions and four sides that works the same forwards and backwards can be made in 105 ways, if it must not send light back as if nothing had happened. If you turn them, mirror them and exchange the names of the positions, 23 remain. A program tried every picture of up to four pieces in three cells by three, and asked of each switch: can you make a thing that turns over when light passes, a thing that can be asked, and a thing that can be called and returned from? Two of the twenty-three could. This is the one whose law is shorter.
+
+[Here they all are](world:Laws), and the search can be made once more, in here, on a machine that is built of what it found. It takes some seconds. (With five, six and seven pieces it has been made since then, outside. It is still only these two.)
+
+On the [light table](world:Table) you can build with it yourself.

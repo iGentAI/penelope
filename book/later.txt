@@ -1,0 +1,135 @@
+# For those who come later
+
+There will not always be browsers. This page is for somebody who finds this file and has nothing that could open it. (Therefore it also stands at the beginning of the file, where everybody can read it.)
+
+It is not much that you need. This universe is played by one small machine with ninety-four instructions. Everything else, the letters, the languages and their compiler, the proofs, the worlds and this page, lies in its memory and wakes with it. So build the machine, or launch the boat at the end of this page. It is made after what stands here.
+
+## What lies in the file
+
+The file is text. Look for the last place where it says `id="image">`. What follows, up to the next `<`, is a row of bytes in base 64 (RFC 4648), and these are packed (DEFLATE, RFC 1951).
+
+Unpacked they are words of 32 bits, the lowest byte first, as everywhere in here. The first word is a number *n*. The next two say how old this universe is; let them be. Then come *n* numbers of pages, one empty word, and the *n* pages themselves, 4096 bytes each. Page *p* belongs at place 4096 *p* of the memory. The memory has $2^{28}$ bytes, and whatever is not mentioned is 0.
+
+What stands behind `id="code">` are the same programs once more, translated for a machine of our time, only so that it goes faster. You do not need it.
+
+## The machine
+
+It has a memory, and two numbers: `pc`, the place of the instruction that is to be done, and `fp`, the place where the frame of the present function begins.
+
+`M1[x]`, `M2[x]`, `M4[x]` and `M8[x]` are the 1, 2, 4 or 8 bytes from place `x` on, as a number without a sign. Of a place only the lowest 32 bits count.
+
+It reckons with words of 64 bits. They are numbers from $-2^{63}$ to $2^{63}-1$, and what is too large begins again from below. `u(x)` is the same word as a number without a sign. `r(x)` is the same word read as a fraction (IEEE 754, 64 bits), and where such a fraction comes out, it is kept as one; if it is no number, always as `7FF8000000000000`. The answer to a question is 1 for yes and 0 for no.
+
+An instruction is `w = M4[pc]`. Its lowest byte says which one it is. The three others are `d`, `a` and `b`. `D`, `A` and `B` are the words in the slots with these numbers: slot *k* is `M8[fp + 8*k]`. `i` is `b` as a number with a sign, `j` the upper 16 bits of `w` with a sign, `l` the upper 24 with a sign. `n` is where it goes on: at `pc + 4`, if nothing else is said (and only its lowest 32 bits count, as with every place).
+
+- `both(x, y)`, `either(x, y)`, `one(x, y)`: bit by bit; set where it is set in both, in at least one, in exactly one
+- `left(x, k)`, `right(x, k)`, `sright(x, k)`: `x` moved by `k % 64` bits up; down, with zeros coming in; down, with the sign coming in
+- `high(x, y)`: the upper half of `u(x) * u(y)`
+- `quot(x, y)`, `rem(x, y)`: divided towards 0, and what is left
+- `lead(x)`, `trail(x)`, `ones(x)`: zeros before the first one, zeros behind the last one, ones; `lead(0)` and `trail(0)` are 64
+- `s4(x)`: 32 bits taken as a number with a sign
+- `real(x)`: the number `x` as a fraction; `whole(x)`: a fraction as a number, cut off towards 0, at most $2^{63}-1$ and at least $-2^{63}$, and 0 if it is no number; `near(x)`: the nearest whole fraction, of two the even one
+- `move(x, y, k)`: `k % 2**32` bytes from `y` to `x`, as if all of them were read before the first is written
+- `fill(x, y, k)`: `k % 2**32` times the lowest 32 bits of `y`, one after the other, from `x` on
+- `call(x, y)`: if `right(fp + 8*d, 16) == 0x2F0`, the stack is full: `trap(3)`. Otherwise `M8[fp + 8*d] = y + d * 2**32`, then `fp = fp + 8*d` and `n = x`
+- `trap(k)`: `M8[0x2F80010] = k` and `M8[0x2F80018] = pc`, then `help(0x2F80000, M4[0x50], pc + 4)`
+- `help(x, y, z)`: `M8[x] = z + right(x - fp, 3) * 2**32`, then `fp = x` and `n = y`
+
+| | | | | | |
+|---|---|---|---|---|---|
+| `00` | HALT | `stop` | `01` | MOV | `D = A` |
+| `02` | LDI | `D = j` | `05` | LEA | `D = fp + 8*b` |
+| `03` | LDW | `D = s4(M4[pc + 4]); n = pc + 8` | `04` | LDC | `D = M8[pc + 4]; n = pc + 12` |
+| `10` | ADD | `D = A + B` | `28` | ADDI | `D = A + i` |
+| `11` | SUB | `D = A - B` | `38` | NEG | `D = -A` |
+| `12` | MUL | `D = A * B` | `29` | MULI | `D = A * i` |
+| `13` | DIV | `if B == 0: trap(2) else: D = quot(A, B)` | `14` | REM | `if B == 0: trap(2) else: D = rem(A, B)` |
+| `15` | AND | `D = both(A, B)` | `2A` | ANDI | `D = both(A, i)` |
+| `16` | OR | `D = either(A, B)` | `17` | XOR | `D = one(A, B)` |
+| `18` | SHL | `D = left(A, B)` | `2B` | SHLI | `D = left(A, b)` |
+| `19` | SHR | `D = right(A, B)` | `2C` | SHRI | `D = right(A, b)` |
+| `1A` | SAR | `D = sright(A, B)` | `2D` | SARI | `D = sright(A, b)` |
+| `1B` | MULHU | `D = high(A, B)` | `39` | NOT | `D = -A - 1` |
+| `1C` | EQ | `D = A == B` | `2E` | EQI | `D = A == i` |
+| `1D` | NE | `D = A != B` | `2F` | NEI | `D = A != i` |
+| `1E` | LT | `D = A < B` | `30` | LTI | `D = A < i` |
+| `1F` | LE | `D = A <= B` | `31` | LEI | `D = A <= i` |
+| `20` | LTU | `D = u(A) < u(B)` | `32` | GTI | `D = A > i` |
+| `3A` | ISZ | `D = A == 0` | `33` | GEI | `D = A >= i` |
+| `3B` | CLZ | `D = lead(A)` | `3C` | CTZ | `D = trail(A)` |
+| `3D` | POPC | `D = ones(A)` | `52` | FSQRT | `D = sqrt(r(A))` |
+| `40` | FADD | `D = r(A) + r(B)` | `41` | FSUB | `D = r(A) - r(B)` |
+| `42` | FMUL | `D = r(A) * r(B)` | `43` | FDIV | `D = r(A) / r(B)` |
+| `44` | FEQ | `D = r(A) == r(B)` | `45` | FLT | `D = r(A) < r(B)` |
+| `46` | FLE | `D = r(A) <= r(B)` | `50` | FNEG | `D = one(A, 2**63)` |
+| `47` | FMIN | `D = A if r(A) < r(B) else B` | `48` | FMAX | `D = A if r(A) > r(B) else B` |
+| `51` | FABS | `D = both(A, 2**63 - 1)` | `56` | FNEAR | `D = near(r(A))` |
+| `53` | FFLOOR | `D = floor(r(A))` | `54` | FCEIL | `D = ceil(r(A))` |
+| `55` | FTRUNC | `D = trunc(r(A))` | `57` | I2F | `D = real(A)` |
+| `58` | F2I | `D = whole(r(A))` | `74` | LEN | `D = M4[A + 4]` |
+| `60` | LD8 | `D = M1[A + b]` | `65` | ST8 | `M1[A + b] = D` |
+| `61` | LD16 | `D = M2[A + 2*b]` | `66` | ST16 | `M2[A + 2*b] = D` |
+| `62` | LD32 | `D = M4[A + 4*b]` | `67` | ST32 | `M4[A + 4*b] = D` |
+| `63` | LD32S | `D = s4(M4[A + 4*b])` | `6D` | STX32 | `M4[A + 4*B] = D` |
+| `64` | LD | `D = M8[A + 8*b]` | `68` | ST | `M8[A + 8*b] = D` |
+| `69` | LDX8 | `D = M1[A + B]` | `6C` | STX8 | `M1[A + B] = D` |
+| `6A` | LDX32 | `D = M4[A + 4*B]` | `6B` | LDX | `D = M8[A + 8*B]` |
+| `6E` | STX | `M8[A + 8*B] = D` | `75` | TAG | `D = M1[A] if right(A, 48) == 0x7EED else A` |
+| `70` | AGET | `if u(B) >= M4[A + 4]: trap(1) else: D = M8[A + 8 + 8*B]` | `71` | ASET | `if u(B) >= M4[A + 4]: trap(1) else: M8[A + 8 + 8*B] = D` |
+| `72` | BGET | `if u(B) >= M4[A + 4]: trap(1) else: D = M1[A + 8 + B]` | `73` | BSET | `if u(B) >= M4[A + 4]: trap(1) else: M1[A + 8 + B] = D` |
+| `80` | JMP | `n = pc + 4 + 4*l` | `81` | JZ | `if D == 0: n = pc + 4 + 4*j` |
+| `82` | JNZ | `if D != 0: n = pc + 4 + 4*j` | `88` | CALL | `call(M4[pc + 4], pc + 8)` |
+| `89` | CALLC | `call(M4[A + 8], pc + 4)` | `8C` | ENDTRY | `M8[0x90] = D` |
+| `91` | COPY | `move(D, A, B)` | `92` | FILL32 | `fill(D, A, B)` |
+
+Six are longer.
+
+| | | |
+|---|---|---|
+| `76` | NEW | `if M8[0x80] + 8*b + 8 > M8[0x88]: M8[0x2FC0010] = 8*b + 8; help(0x2FC0000, M4[0x48], pc) else: x = M8[0x80]; M8[0x80] = x + 8*b + 8; M8[x] = a + b * 2**32; D = x + 0x7EED * 2**48` |
+| `87` | SWITCH | `x = right(w, 16); n = pc + 4 + 4*x; if u(D) < x: n = n + 4 * s4(M4[pc + 4 + 4*D])` |
+| `8A` | RET | `x = M8[fp]; M8[fp] = A; fp = fp - 8 * right(x, 32); n = x % 2**32` |
+| `8B` | TRY | `D = M8[0x90]; M8[fp + 8*d + 8] = fp + (pc + 4 + 4*j) * 2**32; M8[0x90] = fp + 8*d` |
+| `8D` | THROW | `x = M8[0x90]; y = M8[x + 8]; z = A; M8[0x90] = M8[x]; M8[x] = z; fp = y % 2**32; n = right(y, 32)` |
+| `90` | SYS | `pass` |
+
+HALT means: wait until something happens. `SYS` tells something to the world outside. Nobody has to listen.
+
+## How it lives
+
+It sleeps until something happens. Then somebody outside writes into its memory what it is: the kind at `0x100`, its numbers at `0x108`, `0x110` and so on, and, if there is a text, that text at `0xC00000` (UTF-8) and its length at `0x148`. He sets `fp = 0x2A00000`, `M8[fp] = 0x20` and `pc = M4[0x40]`, and lets it run until it comes to HALT. That was one moment.
+
+| Kind | What happens | Its numbers |
+|---|---|---|
+| 16 | the window has a size; this must be the first of all | width and height in dots, and 256. The same three also at `0x200`, `0x208`, `0x210` |
+| 17 | a key, and its text | a number, if it is none of the letters (13 Enter, 8 Backspace, 9 Tab, 27 Escape, 127 Delete, 1000 to 1003 left, right, up, down, 1004 Home, 1005 End, 1006 and 1007 a page up and down); what is held (1 Shift, 2 Ctrl, 4 Alt) |
+| 18 | the pointer moves | x, y |
+| 19 | it is pressed | x, y, which button (0), what is held, the how-manieth press in a row (1) |
+| 20 | it is let go | x, y, which button |
+| 21 | the wheel | x, y, how many dots down, what is held |
+| 22 | time passes | millionths of a second since the last time; thousandths since the beginning of 1970 |
+| 23 | a text is brought in | |
+| 24 | the memory is tidied up | (now and then, when there is nothing else to do) |
+| 32 | somebody wants to go somewhere; the text says where | |
+
+When it sleeps again, there is a picture at `0x1000000`: 4096 words of 32 bits to a row, each of them one dot, red + 256 green + 65536 blue. If `M8[0x240]` is not 0, it wants time to pass, some sixty times a second. At `0x278` stands how many wishes it has, and from `0x280` on what they are, six words of 64 bits for each. A 6 wants to be heard: the place, the number of frames, and how many of them make a second; a frame is a left and a right number of 16 bits. All other wishes you may leave unfulfilled.
+
+## What you will not have
+
+The lens that goes down to the light, the thread of time, and the question *why* are not in there. They were built around it. But a thread of time is easily made: write down everything that happens, and to go back begin again from the beginning. Nothing in there is left to chance.
+
+And the light itself? The [law](law) from which the machine is woven has three sentences. The plan of the weaving stands in the file as well, in the language of browsers.
+
+## Has it been tried?
+
+Yes, twice. The boat below was compiled and has painted twelve pages, and all of them were the same as here, dot for dot. And a program in a third language has read the tables on this page and made a machine out of them, row by row. Every row was tried by itself, a hundred times and more, with words thrown with dice. Then that machine was woken, and after some twenty million instructions the first page was the same, too.
+
+If it has taken you long to get here: she is used to waiting.
+
+## The boat
+
+!keep boat.c | One file, in C. Nothing but a compiler is needed.
+
+```c
+%boat.c%
+```

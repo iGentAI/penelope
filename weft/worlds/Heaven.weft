@@ -1,0 +1,220 @@
+-- Where the lights of the sky stand, at any moment within some thousand years. No table of
+-- positions: the sums themselves. Angles are radians, times are Julian days, distances
+-- astronomical units (for the moon: radii of the earth).
+import Math (sin, cos, atan2)
+
+let deg = 0.017453292519943295
+let arcsec = 4.84813681109536e-06
+fn wrap(a: Float) -> Float = Math.fmod(a, Math.tau)
+fn poly(t: Float, cs: List<Float>) -> Float = List.foldr(cs, 0.0, fn(c, r) c + t * r)
+
+-- ------------------------------------------------------------------ calendars and clocks
+-- year 0 is 1 BC, year -1177 is 1178 BC; before 15 October 1582 the calendar is the Julian one
+fn day_number(y0: Int, m0: Int, d: Float) -> Float {
+  let y = if m0 <= 2 then y0 - 1 else y0; let m = if m0 <= 2 then m0 + 12 else m0
+  let new = y0 > 1582 || (y0 == 1582 && (m0 > 10 || (m0 == 10 && d >= 15.0)))
+  let b = if new then { let a = fdiv(y, 100); 2 - a + fdiv(a, 4) } else 0
+  float(floor(365.25 * float(y + 4716)) + floor(30.6001 * float(m + 1)) + b) + d - 1524.5
+}
+fn date(jd: Float) -> (Int, Int, Float) {
+  let j = jd + 0.5; let z = floor(j); let f = j - float(z)
+  let a = if z < 2299161 then z
+    else { let al = floor((float(z) - 1867216.25) / 36524.25); z + 1 + al - fdiv(al, 4) }
+  let b = a + 1524; let c = floor((float(b) - 122.1) / 365.25); let d = floor(365.25 * float(c))
+  let e = floor(float(b - d) / 30.6001)
+  let m = if e < 14 then e - 1 else e - 13
+  (if m > 2 then c - 4716 else c - 4715, m, float(b - d - floor(30.6001 * float(e))) + f)
+}
+-- by how many seconds the turning earth lags behind an even clock (Espenak and Meeus, after
+-- Morrison and Stephenson)
+fn delta_t(jd: Float) -> Float {
+  let y = 2000.0 + (jd - 2451545.0) / 365.25; let u = (y - 1820.0) / 100.0
+  let long = -20.0 + 32.0 * u * u
+  if y < -500.0 { long }
+  else if y < 500.0 {
+    poly(
+      y / 100.0, [10583.6, -1014.41, 33.78311, -5.952053, -0.1798452, 0.022174192, 0.0090316521]
+    )
+  }
+  else if y < 1600.0 {
+    poly((y - 1000.0) / 100.0, [
+      1574.2, -556.01, 71.23472, 0.319781, -0.8503463, -0.005050998, 0.0083572073
+    ])
+  }
+  else if y < 1700.0 { poly(y - 1600.0, [120.0, -0.9808, -0.01532, 1.4027e-04]) }
+  else if y < 1800.0 { poly(y - 1700.0, [8.83, 0.1603, -0.0059285, 1.3336e-04, -8.5179e-07]) }
+  else if y < 1900.0 {
+    13.0
+      - 0.16 * (y - 1800.0) + (if y > 1870.0 then 0.0 else 0.0008 * (y - 1800.0) * (y - 1800.0))
+  }
+  else if y < 1941.0 { poly(y - 1920.0, [21.2, 0.84493, -0.0761, 0.0020936]) }
+  else if y < 1961.0 { poly(y - 1950.0, [29.07, 0.407, -0.0042918, 3.9262e-04]) }
+  else if y < 1986.0 { poly(y - 1975.0, [45.45, 1.067, -0.0038462, -0.0013928]) }
+  else if y < 2005.0 {
+    poly(y - 2000.0, [63.86, 0.3345, -0.060374, 0.0017275, 6.51814e-04, 2.373599e-05])
+  }
+  else if y < 2050.0 { poly(y - 2000.0, [62.92, 0.32217, 0.005589]) }
+  else if y < 2150.0 { long - 0.5628 * (2150.0 - y) }
+  else { long }
+}
+-- after Laskar
+fn obliquity(t: Float) -> Float = arcsec * poly(t / 100.0, [
+  84381.448, -4680.93, -1.55, 1999.25, -51.38, -249.67, -39.05, 7.12, 27.87, 5.79, 2.45
+])
+-- at Greenwich
+fn sidereal(jd_ut: Float) -> Float {
+  let t = (jd_ut - 2451545.0) / 36525.0
+  wrap(deg * Math.fmod(
+    280.46061837
+      + 360.98564736629 * (jd_ut - 2451545.0) + t * t * (0.000387933 - t / 38710000.0),
+    360.0
+  ))
+}
+
+-- -------------------------------------------------------- sun, moon, planets: ecliptic of date
+type Term = { a: Float, b: Float, c: Float }
+-- longitude, latitude, distance; powers of time; terms
+type Series = Array<Array<Array<Term>>>
+fn read_series(s: String) -> Series {
+  let ps = Arr.of_list(List.map(Str.split(s, ';'), fn(p) if p == "" then #[] else Arr.of_list(
+    List.map(Str.split(p, ','), fn(t) match Str.words(t) {
+      [a, b, c] => Term { a: Str.to_float(a), b: Str.to_float(b), c: Str.to_float(c) }
+      _ => fail("a term")
+    })
+  )))
+  Arr.init(3, fn(i) Arr.init(6, fn(k) ps[i * 6 + k]))
+}
+let tables: Vec.Vec<Series> = Vec.new()
+fn planet(i: Int, tau: Float) -> (Float, Float, Float) {
+  -- 0 earth 1 mercury 2 venus 3 mars 4 jupiter 5 saturn, seen from the sun; tau: thousands of
+  -- years since 2000
+  if Vec.size(tables) == 0 { for s in Stars.planets { Vec.push(tables, read_series(s)) } }
+  let s = Vec.get(tables, i)
+  fn sum(p) {
+    var r = 0.0; var k = 5
+    while k >= 0 {
+      var q = 0.0; for t in p[k] { q = q + t.a * cos(t.b + t.c * tau) }; r = r * tau + q; k -= 1
+    }
+    r
+  }
+  (wrap(sum(s[0])), sum(s[1]), sum(s[2]))
+}
+fn spot(l: Float, b: Float, r: Float) -> (Float, Float, Float) =
+  (r * cos(b) * cos(l), r * cos(b) * sin(l), r * sin(b))
+type Lunar = { la: Array<Array<Float>>, lb: Array<Array<Float>> }
+var lunar: Option<Lunar> = None
+fn rows(s: String) -> Array<Array<Float>> = Arr.of_list(List.map(Str.split(s, ','), fn(t)
+  Arr.of_list(List.map(Str.words(t), Str.to_float))
+))
+fn moon(t: Float) -> (Float, Float, Float) {
+  -- longitude, latitude, distance in km; t: centuries since 2000
+  let tb = match lunar {
+    Some(x) => x
+    None => {
+      let x = Lunar { la: rows(Stars.moon_a), lb: rows(Stars.moon_b) }; lunar = Some(x); x
+    }
+  }
+  fn a(cs) = deg * Math.fmod(poly(t, cs), 360.0)
+  let l = a([218.3164477, 481267.88123421, -0.0015786, 1.8557835e-06, -1.5338835e-08])
+  let d = a([297.8501921, 445267.1114034, -0.0018819, 1.8319447e-06, -8.844470e-09])
+  let m = a([357.5291092, 35999.0502909, -0.0001536, 4.083299e-08])
+  let n = a([134.9633964, 477198.8675055, 0.0087414, 1.4347408e-05, -6.797172e-08])
+  let f = a([93.272095, 483202.0175233, -0.0036539, -2.8360749e-07, 1.1583324e-09])
+  let e = poly(t, [1.0, -0.002516, -0.0000074]); let a1 = a([119.75, 131.849])
+  let a2 = a([53.09, 479264.29]); let a3 = a([313.45, 481266.484])
+  fn ecc(k: Float) -> Float {
+    let q = fabs(k); if q == 0.0 then 1.0 else if q == 1.0 then e else e * e
+  }
+  var sl = 3958.0 * sin(a1) + 1962.0 * sin(l - f) + 318.0 * sin(a2); var sr = 0.0
+  var sb = -2235.0 * sin(l)
+    + 382.0 * sin(a3) + 175.0 * sin(a1 - f) + 175.0 * sin(a1 + f) + 127.0 * sin(l - n)
+    - 115.0 * sin(l + n)
+  for r in tb.la {
+    let g = d * r[0] + m * r[1] + n * r[2] + f * r[3]; let q = ecc(r[1])
+    sl = sl + r[4] * q * sin(g); sr = sr + r[5] * q * cos(g)
+  }
+  for r in tb.lb { sb = sb + r[4] * ecc(r[1]) * sin(d * r[0] + m * r[1] + n * r[2] + f * r[3]) }
+  (wrap(l + deg * sl * 1.0e-6), deg * sb * 1.0e-6, 385000.56 + sr * 0.001)
+}
+
+-- ---------------------------------------------------------- as seen from a place on the ground
+-- vectors: x towards the vernal equinox, z towards the pole of date
+type V = { x: Float, y: Float, z: Float }
+fn v3(x: Float, y: Float, z: Float) -> V = V { x: x, y: y, z: z }
+fn size(a: V) -> Float = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+fn unit(a: V) -> V { let k = 1.0 / size(a); v3(a.x * k, a.y * k, a.z * k) }
+fn angle(a: V, b: V) -> Float {
+  let c = v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+  atan2(size(c), a.x * b.x + a.y * b.y + a.z * b.z)
+}
+fn from_ecliptic(p: (Float, Float, Float), eps: Float) -> V {
+  let (x, y, z) = p; v3(x, y * cos(eps) - z * sin(eps), y * sin(eps) + z * cos(eps))
+}
+-- sun_r, moon_r: apparent radii; wander: mercury to saturn; phase: 0 new, 0.5 full
+type Sky = {
+  jd: Float, lat: Float, lst: Float, sun: V, moon: V, wander: Array<V>, sun_r: Float,
+  moon_r: Float, eps: Float, t: Float, dist: Array<Float>, phase: Float
+}
+let au = 23454.78                                  -- radii of the earth
+fn look(jd: Float, lat: Float, lon: Float, slip: Float) -> Sky {
+  -- jd: universal time; lon: east; slip: seconds to add to what is believed about the turning
+  -- of the earth
+  let tt = jd + (delta_t(jd) + slip) / 86400.0; let t = (tt - 2451545.0) / 36525.0
+  let tau = t * 0.1; let eps = obliquity(t); let lst = sidereal(jd) + lon
+  -- the watcher, in radii of the earth
+  let u = Math.atan(0.99664719 * Math.tan(lat)); let gx = cos(u); let gz = 0.99664719 * sin(u)
+  let here = v3(gx * cos(lst), gx * sin(lst), gz)
+  let (l, b, r) = planet(0, tau); let sl = l + Math.pi - 20.4898 * arcsec / r
+  let s0 = from_ecliptic(spot(sl, -b, r), eps)
+  fn seen(v: V, k: Float) -> V = v3(v.x * k - here.x, v.y * k - here.y, v.z * k - here.z)
+  let sun = seen(s0, au); let (ml, mb, md) = moon(t)
+  let moon_ = seen(from_ecliptic(spot(ml, mb, md / 6378.137), eps), 1.0)
+  let (ex, ey, ez) = spot(l, b, r)
+  -- light needs its time
+  let ds = Arr.make(5, 0.0)
+  let ws = Arr.init(5, fn(i) {
+    fn from_here(back) {
+      let (pl, pb, pr) = planet(i + 1, tau - back); let (x, y, z) = spot(pl, pb, pr)
+      (x - ex, y - ey, z - ez)
+    }
+    let (x, y, z) = from_here(0.0); let d = sqrt(x * x + y * y + z * z); ds[i] = d
+    seen(from_ecliptic(from_here(d * 0.0057755183 / 365250.0), eps), au)
+  })
+  Sky {
+    jd: jd, lat: lat, lst: lst, sun: sun, moon: moon_, wander: ws,
+    sun_r: Math.asin(109.1 / size(sun)), moon_r: Math.asin(0.2725076 / size(moon_)), eps: eps,
+    t: t, dist: ds, phase: Math.frac((ml - sl) / Math.tau)
+  }
+}
+-- height above the horizon and direction (north 0, east a quarter)
+fn alt_az(s: Sky, v0: V) -> (Float, Float) {
+  let v = unit(v0); let c = cos(s.lst); let n = sin(s.lst); let x = v.x * c + v.y * n
+  let y = -v.x * n + v.y * c; let up = x * cos(s.lat) + v.z * sin(s.lat)
+  let north = -x * sin(s.lat) + v.z * cos(s.lat); (Math.asin(up), wrap(atan2(y, north)))
+}
+-- turn from the equinox of 2000 to that of date (rows of a matrix)
+fn precession(t: Float) -> (V, V, V) {
+  let ze = arcsec * poly(t, [0.0, 2306.2181, 0.30188, 0.017998])
+  let z = arcsec * poly(t, [0.0, 2306.2181, 1.09468, 0.018203])
+  let th = arcsec * poly(t, [0.0, 2004.3109, -0.42665, -0.041833])
+  let a = cos(ze); let b = sin(ze); let c = cos(z); let d = sin(z); let e = cos(th)
+  let f = sin(th)
+  (
+    v3(a * e * c - b * d, -b * e * c - a * d, -f * c),
+    v3(a * e * d + b * c, -b * e * d + a * c, -f * d), v3(a * f, -b * f, e)
+  )
+}
+-- how much of the sun's width the moon covers, 1 or more when it covers all
+fn covered(s: Sky) -> Float {
+  let d = angle(s.sun, s.moon); (s.sun_r + s.moon_r - d) / (2.0 * s.sun_r)
+}
+test "calendars" {
+  assert(day_number(2000, 1, 1.5) == 2451545.0, "2000")
+  assert(day_number(-4712, 1, 1.5) == 0.0, "the beginning"); let j = day_number(-1177, 4, 16.0)
+  assert(j == 1291263.5, "1178 BC"); let (y, m, d) = date(j)
+  assert(y == -1177 && m == 4 && fabs(d - 16.0) < 1.0e-6, "back again")
+  for k in 0..400 {
+    let j = 1000000.5 + float(k) * 4321.0; let (y, m, d) = date(j)
+    assert(fabs(day_number(y, m, d) - j) < 1.0e-5, "round trip " ++ Str.of_float(j))
+  }
+}

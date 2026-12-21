@@ -1,0 +1,862 @@
+-- From typed trees to the core language: patterns become decision trees, overloads become
+-- machine operations, small functions are expanded in place.
+import Ast (..)
+import Infer (World, Mod)
+
+type Lx = { w: World, m: Mod }
+
+-- machine operations used here (see the instruction set)
+let oADD = 0x10
+let oSUB = 0x11
+let oMUL = 0x12
+let oAND = 0x15
+let oEQ = 0x1C
+let oNE = 0x1D
+let oLT = 0x1E
+let oLE = 0x1F
+let oISZ = 0x3A
+let oLD = 0x64
+let oST = 0x68
+let oTAG = 0x75
+-- adding 0x100 to a two-operand operation swaps its operands after they are evaluated
+let oSwap = 0x100
+
+fn lerr(lx: Lx, pos: Int, msg: String) -> a = error_at(lx.m.mname, lx.m.msrc, pos, msg)
+fn tmp(lx: Lx, name: String) -> Local =
+  Local {
+    lid: Infer.fresh_id(lx.w), lname: name, lty: TNone, lmut: false, ldepth: 0, boxed: false,
+    lfn: None, lpos: 0
+  }
+fn rt(lx: Lx, m: String, n: String) -> Global {
+  let md = if m == lx.m.mname then lx.m
+    else unwrap(Dict.get(lx.w.mods, m), "the runtime module " ++ m ++ " is missing")
+  unwrap(Dict.get(md.vals, n), Str.concat(["the runtime function ", m, ".", n, " is missing"]))
+}
+-- a temporary that is assigned after its creation
+fn tmpv(lx: Lx, name: String) -> Local = Local {
+  lid: Infer.fresh_id(lx.w), lname: name, lty: TNone, lmut: true, ldepth: 0, boxed: false,
+  lfn: None, lpos: 0
+}
+let zero = CInt(0)
+fn load(b: C, i: Int) -> C = COpI(oLD, b, i + 1)
+fn loc(l: Local) -> C = if l.boxed then load(CLoc(l), 0) else CLoc(l)
+-- a local function that is not only called
+fn as_value(l: Local) { match l.lfn { Some(f) => { f.fvalue = true }, None => () } }
+
+-- 1 Int-like, 2 Float, 3 String, 0 anything else
+fn repr(t: Ty) -> Int = match resolve(t) {
+  TCon(d, _) => match d.tname {
+    "Int" => 1
+    "Bool" => 1
+    "Float" => 2
+    "String" => 3
+    _ => match d.tk { KAdt(cs) => if List.all(cs, fn(c) c.carity == 0) then 1 else 0, _ => 0 }
+  }
+  TTup([]) => 1
+  _ => 0
+}
+
+fn is_small(n: Int) -> Bool = n >= -128 && n <= 127
+-- integer arithmetic with constant folding and immediate forms
+fn arith(op: String, a: C, b: C) -> C = match (op, a, b) {
+  ("+", CInt(x), CInt(y)) => CInt(x + y)
+  ("-", CInt(x), CInt(y)) => CInt(x - y)
+  ("*", CInt(x), CInt(y)) => CInt(x * y)
+  ("+", _, CInt(0)) => a
+  ("-", _, CInt(0)) => a
+  ("+", _, CInt(y)) if is_small(y) => COpI(0x28, a, y)
+  ("+", CInt(x), _) if is_small(x) => COpI(0x28, b, x)
+  ("-", _, CInt(y)) if is_small(-y) => COpI(0x28, a, -y)
+  ("*", _, CInt(y)) if log2(y) >= 0 => COpI(0x2B, a, log2(y))
+  ("*", CInt(x), _) if log2(x) >= 0 => COpI(0x2B, b, log2(x))
+  ("*", _, CInt(y)) if is_small(y) => COpI(0x29, a, y)
+  ("&", CInt(x), CInt(y)) => CInt(x & y)
+  ("|", CInt(x), CInt(y)) => CInt(x | y)
+  ("&", _, CInt(y)) if is_small(y) => COpI(0x2A, a, y)
+  ("<<", CInt(x), CInt(y)) => CInt(x << y)
+  ("<<", _, CInt(y)) if y >= 0 && y < 64 => COpI(0x2B, a, y)
+  (">>>", _, CInt(y)) if y >= 0 && y < 64 => COpI(0x2C, a, y)
+  (">>", _, CInt(y)) if y >= 0 && y < 64 => COpI(0x2D, a, y)
+  _ => COp(
+    match op {
+      "+" => 0x10, "-" => 0x11, "*" => 0x12, "/" => 0x13, "%" => 0x14, "&" => 0x15, "|" => 0x16
+      "^" => 0x17, "<<" => 0x18, ">>>" => 0x19, _ => 0x1A
+    },
+    [a, b]
+  )
+}
+fn log2(n: Int) -> Int {
+  if n < 1 { return -1 }
+  var k = 0; var v = n
+  while v & 1 == 0 { v = v >> 1; k += 1 }
+  if v == 1 then k else -1
+}
+fn int_eq(a: C, b: C) -> C = match (a, b) {
+  (CInt(x), CInt(y)) => CInt(if x == y then 1 else 0)
+  (_, CInt(0)) => COp(oISZ, [a])
+  (_, CInt(y)) if is_small(y) => COpI(0x2E, a, y)
+  (CInt(y), _) if is_small(y) => COpI(0x2E, b, y)
+  _ => COp(oEQ, [a, b])
+}
+fn negate(c: C) -> C = match c {
+  COp(0x1C, xs) => COp(oNE, xs)
+  COp(0x3A, [x]) => match x { COp(0x3A, _) => x, _ => COpI(0x2F, x, 0) }
+  COpI(0x2E, x, y) => COpI(0x2F, x, y)
+  CInt(n) => CInt(if n == 0 then 1 else 0)
+  _ => COp(oISZ, [c])
+}
+fn is_const(c: C) -> Bool = match c { CInt(_) => true, _ => false }
+fn equal(lx: Lx, t: Ty, a: C, b: C) -> C =
+  if is_const(a) || is_const(b) then int_eq(a, b)
+  else match repr(t) {
+    1 => int_eq(a, b)
+    2 => COp(0x44, [a, b])
+    3 => CCall(rt(lx, "Str", "eq"), [a, b])
+    _ => CCall(rt(lx, "Mem", "same"), [a, b])
+  }
+fn compare(lx: Lx, op: String, t: Ty, a: C, b: C) -> C = match repr(t) {
+  2 => match op {
+    "<" => COp(0x45, [a, b]), "<=" => COp(0x46, [a, b]), ">" => COp(0x145, [a, b])
+    _ => COp(0x146, [a, b])
+  }
+  3 => {
+    let c = CCall(rt(lx, "Str", "cmp"), [a, b])
+    COpI(match op { "<" => 0x30, "<=" => 0x31, ">" => 0x32, _ => 0x33 }, c, 0)
+  }
+  _ => match b {
+    CInt(y) if is_small(y) =>
+      COpI(match op { "<" => 0x30, "<=" => 0x31, ">" => 0x32, _ => 0x33 }, a, y)
+    _ => COp(match op { "<" => 0x1E, "<=" => 0x1F, ">" => 0x11E, _ => 0x11F }, [a, b])
+  }
+}
+
+fn to_str(lx: Lx, t: Ty, c: C) -> C = match resolve(t) {
+  TCon(d, _) => match d.tname {
+    "String" => c
+    "Int" => CCall(rt(lx, "Str", "of_int"), [c])
+    "Float" => CCall(rt(lx, "Str", "of_float"), [c])
+    "Bool" => CCall(rt(lx, "Str", "of_bool"), [c])
+    _ => CCall(rt(lx, "Show", "show"), [type_const(lx, t), c])
+  }
+  _ => CCall(rt(lx, "Show", "show"), [type_const(lx, t), c])
+}
+-- a compile-time object embedded in the program; the world keeps it alive
+fn type_const(lx: Lx, t: Ty) -> C {
+  let z = zonk(t); lx.w.roots = [z, ..lx.w.roots]; CPtr(Mem.addr(z))
+}
+fn zonk(t: Ty) -> Ty = match resolve(t) {
+  TCon(d, ts) => TCon(d, List.map(ts, zonk))
+  TFun(ps, r) => TFun(List.map(ps, zonk), zonk(r))
+  TTup(ts) => TTup(List.map(ts, zonk))
+  u => u
+}
+
+fn lows(lx: Lx, es: List<Expr>) -> List<C> = List.map(es, fn(e) low(lx, e))
+fn list_c(xs: List<C>, tl: C) -> C = List.foldr(xs, tl, fn(x, r) CNew(1, [x, r]))
+
+-- keep source positions on the constructs a reader would point at
+fn low(lx: Lx, e: Expr) -> C = match e.k {
+  ECall(_, _) => CPos(e.pos, lower(lx, e))
+  EAssign(_, _) => CPos(e.pos, lower(lx, e))
+  EReturn(_) => CPos(e.pos, lower(lx, e))
+  EWhile(_, _) => CPos(e.pos, lower(lx, e))
+  EFor(_, _, _) => CPos(e.pos, lower(lx, e))
+  EIf(_, _, _) => CPos(e.pos, lower(lx, e))
+  EMatch(_, _) => CPos(e.pos, lower(lx, e))
+  _ => lower(lx, e)
+}
+fn lower(lx: Lx, e: Expr) -> C {
+  let pos = e.pos
+  match e.k {
+    EInt(n) => CInt(n)
+    EFloat(s) => { let (lo, hi) = Str.float_bits(s); CBits(lo, hi) }
+    EBool(b) => CInt(if b then 1 else 0)
+    EStr(s) => CStr(s)
+    EInterp(ps) => {
+      let cs = List.map(ps, fn(p) to_str(lx, p.ty, low(lx, p)))
+      match cs {
+        [c] => c
+        [a, b] => CCall(rt(lx, "Str", "cat"), [a, b])
+        _ => CCall(rt(lx, "Str", "concat"), [list_c(cs, zero)])
+      }
+    }
+    EVar(_, n) => match e.r {
+      RLocal(l) => { as_value(l); loc(l) }
+      RGlobal(g) => if g.gkind == 0 then CFnV(g) else CGlob(g)
+      _ => lerr(lx, pos, "`len` is not a value")
+    }
+    ECtor(_, _) => match e.r {
+      RCtor(c) => if c.carity == 0 { CInt(c.ctag) } else {
+        let ps = List.map(c.cargs, fn(_) tmp(lx, "x"))
+        let f = Parser.mkfn(pos, c.cname, [], None, e)
+        CFun(FnC {
+          cfn: f, cname2: c.cname, cparams: ps,
+          cbody: CNew(c.ctag, List.map(ps, fn(p) CLoc(p))), ccaps: [], cself: None
+        })
+      }
+      _ => zero
+    }
+    ECall(f, args) => match f.r {
+      RCls(9) => COp(0x74, lows(lx, args)) -- the builtin len
+      RCtor(c) => CNew(c.ctag, lows(lx, args))
+      RGlobal(g) if g.gkind == 0 => invoke(lx, g, lows(lx, args))
+      RLocal(l) => match l.lfn {
+        Some(fd) => CCallL(fd, CLoc(l), lows(lx, args)), None => CApp(loc(l), lows(lx, args))
+      }
+      _ => CApp(low(lx, f), lows(lx, args))
+    }
+    EPrim(n, args) => prim(lx, pos, n, args)
+    EBin(op, a, b) => binary(lx, op, a, b)
+    EUn("-", a) => if repr(a.ty) == 2 then COp(0x50, [low(lx, a)]) else COp(0x38, [low(lx, a)])
+    EUn("!", a) => negate(low(lx, a))
+    EUn(_, a) => COp(0x39, [low(lx, a)])
+    EIf(c, a, b) => CIf(low(lx, c), low(lx, a), match b { Some(x) => low(lx, x), None => zero })
+    EMatch(s, arms) => matching(lx, pos, s, arms)
+    EBlock(ss) => stmts(lx, ss)
+    EFn(f) => CFun(fnc(lx, f))
+    ETuple([]) => zero
+    ETuple(es) => CNew(0, lows(lx, es))
+    EArr(es) => array(lx, es)
+    EList(es, tl) =>
+      long_list(lx, lows(lx, es), match tl { Some(t) => low(lx, t), None => zero })
+    EField(a, _) => match e.r { RIdx(i) => load(low(lx, a), i), _ => zero }
+    EProj(a, _) => match e.r { RIdx(i) => load(low(lx, a), i), _ => zero }
+    EIndex(a, i) => COp(match e.r { RCls(1) => 0x70, _ => 0x72 }, [low(lx, a), low(lx, i)])
+    ERec(_, _, base, fs) => record(lx, e, base, fs)
+    EWhile(c, b) => CWhile(low(lx, c), low(lx, b), zero)
+    EFor(q, it, b) => for_loop(lx, e.r, q, it, b)
+    EAssign(l, r) => assign(lx, l, low(lx, r))
+    EReturn(x) => CRet(match x { Some(v) => low(lx, v), None => zero })
+    EBreak => CBreak
+    EContinue => CCont
+    EAnn(x, _) => low(lx, x)
+  }
+}
+fn array(lx: Lx, es: List<Expr>) -> C {
+  let n = List.len(es)
+  if n <= 8 {
+    return if n == 0 then CCall(rt(lx, "Arr", "make"), [zero, zero]) else CNew(0, lows(lx, es))
+  }
+  let a = tmp(lx, "arr"); var c = CLoc(a); var i = n
+  for e in List.rev(es) {
+    i -= 1
+    c = CSeq(
+      if i < 255 then CSt(oST, CLoc(a), i + 1, low(lx, e))
+      else CStX(0x71, CLoc(a), CInt(i), low(lx, e)),
+      c
+    )
+  }
+  CLet(a, CCall(rt(lx, "Arr", "make"), [CInt(n), zero]), c)
+}
+fn long_list(lx: Lx, cs: List<C>, tl: C) -> C =
+  if List.len(cs) <= 24 then list_c(cs, tl)
+  else CCall(rt(lx, "List", "append"), [
+    list_c(List.take(cs, 24), zero), long_list(lx, List.drop(cs, 24), tl)
+  ])
+
+fn binary(lx: Lx, op: String, a: Expr, b: Expr) -> C {
+  let x = low(lx, a); let y = low(lx, b)
+  match op {
+    "&&" => CAnd(x, y)
+    "||" => COr(x, y)
+    "==" => equal(lx, a.ty, x, y)
+    "!=" => negate(equal(lx, a.ty, x, y))
+    "<" | "<=" | ">" | ">=" => compare(lx, op, a.ty, x, y)
+    "++" => if repr(a.ty) == 3 then CCall(rt(lx, "Str", "cat"), [x, y])
+      else CCall(rt(lx, "List", "append"), [x, y])
+    _ =>
+      if repr(a.ty) == 2 then
+        COp(match op { "+" => 0x40, "-" => 0x41, "*" => 0x42, _ => 0x43 }, [x, y])
+      else arith(op, x, y)
+  }
+}
+fn const_of(lx: Lx, e: Expr) -> Int =
+  match e.k { EInt(n) => n, _ => lerr(lx, e.pos, "this primitive needs a literal number here") }
+fn prim(lx: Lx, pos: Int, n: String, args: List<Expr>) -> C {
+  fn mem(op, xop, scale) = match args { -- loads: immediate offsets when possible
+    [p, i] => {
+      let b = low(lx, p)
+      match low(lx, i) {
+        CInt(k) if k >= 0 && k < 256 => COpI(op, b, k)
+        c => if xop == 0 then lerr(lx, pos, "literal offset needed") else COp(xop, [b, c])
+      }
+    }
+    _ => zero
+  }
+  fn store(op, xop) = match args {
+    [p, i, v] => {
+      let b = low(lx, p); let x = low(lx, i)
+      match x {
+        CInt(k) if k >= 0 && k < 256 => CSt(op, b, k, low(lx, v))
+        _ => if xop == 0 then lerr(lx, pos, "literal offset needed")
+          else CStX(xop, b, x, low(lx, v))
+      }
+    }
+    _ => zero
+  }
+  fn un(op) = COp(op, lows(lx, args))
+  match n {
+    "ld8" => mem(0x60, 0x69, 1), "ld16" => mem(0x61, 0, 2), "ld32" => mem(0x62, 0x6A, 4)
+    "ld32s" => mem(0x63, 0, 4), "ld64" => mem(0x64, 0x6B, 8)
+    "st8" => store(0x65, 0x6C), "st16" => store(0x66, 0), "st32" => store(0x67, 0x6D)
+    "st64" => store(0x68, 0x6E)
+    "cast" | "bits" | "unbits" => low(lx, List.head(args))
+    "ptr" => COp(0x16, [low(lx, List.head(args)), CBits(0, 0x7EED0000)])
+    "itof" => un(0x57), "ftoi" => un(0x58), "sqrt" => un(0x52), "floor" => un(0x53)
+    "ceil" => un(0x54), "ftrunc" => un(0x55), "near" => un(0x56), "fabs" => un(0x51)
+    "clz" => un(0x3B), "ctz" => un(0x3C), "popc" => un(0x3D), "mulhu" => un(0x1B)
+    "ltu" => un(0x20), "tag" => un(oTAG)
+    "isptr" => COp(oEQ, [COpI(0x2C, low(lx, List.head(args)), 48), CInt(0x7EED)])
+    "typeof" => type_const(lx, (List.head(args)).ty)
+    "throw" => CSys(-1, low(lx, List.head(args)))
+    "gc" => CGc(low(lx, List.head(args)))
+    "fp" => CFpa
+    "sys" => CSys(const_of(lx, List.head(args)), low(lx, List.nth(args, 1)))
+    "new" => CNew(const_of(lx, List.head(args)), List.map(
+      List.range(0, const_of(lx, List.nth(args, 1))), fn(_) zero
+    ))
+    "copy" => match lows(lx, args) { [d, s, k] => CBlk(0x91, d, s, k), _ => zero }
+    "fill32" => match lows(lx, args) { [d, v, k] => CBlk(0x92, d, v, k), _ => zero }
+    "try" => match args {
+      [b, h] => {
+        let l = tmp(lx, "e")
+        CTry(low(lx, b), l, match h.r {
+          RCtor(c) => CNew(c.ctag, [CLoc(l)]), _ => CApp(low(lx, h), [CLoc(l)])
+        })
+      }
+      _ => zero
+    }
+    _ => lerr(lx, pos, "unknown primitive @" ++ n)
+  }
+}
+fn record(lx: Lx, e: Expr, base: Option<Expr>, fs: List<(String, Expr)>) -> C {
+  let defs =
+    match resolve(e.ty) { TCon(d, _) => match d.tk { KRec(ds) => ds, _ => [] }, _ => [] }
+  let names = List.map(fs, fst); let order = List.map(defs, fn(d) d.fname)
+  match base {
+    None if names == order => CNew(0, List.map(fs, fn(p) low(lx, snd(p))))
+    _ => {
+      let ts = List.map(fs, fn(p) { let (n, x) = p; (n, tmp(lx, n), low(lx, x)) })
+      let b = tmp(lx, "base")
+      let obj = CNew(0, List.map(defs, fn(d)
+        match List.find(ts, fn(t) {
+          let (n, _, _) = t; n == d.fname
+        }) { Some((_, l, _)) => CLoc(l), None => load(CLoc(b), d.fidx) }
+      ))
+      let c = List.foldr(ts, obj, fn(t, r) { let (_, l, x) = t; CLet(l, x, r) })
+      match base { Some(x) => CLet(b, low(lx, x), c), None => c }
+    }
+  }
+}
+fn assign(lx: Lx, l: Expr, r: C) -> C = match (l.k, l.r) {
+  (EVar(_, _), RLocal(v)) => if v.boxed then CSt(oST, CLoc(v), 1, r) else CSet(v, r)
+  (EVar(_, _), RGlobal(g)) => CSetG(g, r)
+  (EField(a, _), RIdx(i)) => CSt(oST, low(lx, a), i + 1, r)
+  (EIndex(a, i), RCls(k)) => CStX(if k == 1 then 0x71 else 0x73, low(lx, a), low(lx, i), r)
+  _ => lerr(lx, l.pos, "cannot assign to this")
+}
+
+-- every statement that does something is a place a reader may want to be led to
+fn marked(lx: Lx, e: Expr) -> C {
+  let c = low(lx, e)
+  match c {
+    CPos(_, _) => c, CInt(_) => c, CLoc(_) => c, CStr(_) => c, CBits(_, _) => c, CFnV(_) => c
+    CFun(_) => c, _ => CPos(e.pos, c)
+  }
+}
+fn stmts(lx: Lx, ss: List<Stmt>) -> C = match ss {
+  [] => zero
+  [SExpr(e)] => marked(lx, e)
+  [SExpr(e), ..r] => { let c = marked(lx, e); CSeq(c, stmts(lx, r)) }
+  [SLet(_, q, _, e, true), ..r] => match q.pr {
+    RLocal(l) => {
+      let c = marked(lx, e); CLet(l, if l.boxed then CNew(0, [c]) else c, stmts(lx, r))
+    }
+    _ => zero
+  }
+  [SLet(_, q, _, e, false), ..r] => match (q.pk, q.pr) {
+    (PVar(_), RLocal(l)) => { let c = marked(lx, e); CLet(l, c, stmts(lx, r)) }
+    (PAny, _) => { let c = marked(lx, e); CSeq(c, stmts(lx, r)) }
+    _ => {
+      let t = tmp(lx, "p"); let c = marked(lx, e)
+      CLet(t, c, destructure(lx, q, t, fn() stmts(lx, r)))
+    }
+  }
+  _ => {
+    var group = []; var rest = ss
+    loop {
+      match rest {
+        [SFn(_, q, f), ..more] => {
+          match q.pr { RLocal(l) => { group = [(l, f), ..group] }, _ => () }; rest = more
+        }
+        _ => break
+      }
+    }
+    let fs = List.map(List.rev(group), fn(p) { let (l, f) = p; (l, fnc(lx, f)) })
+    CRecs(fs, stmts(lx, rest))
+  }
+}
+fn fnc(lx: Lx, f: Fn) -> FnC {
+  List.each(f.caps, as_value)
+  let ps = List.map(f.params, fn(p) match (p.ppat.pk, p.ppat.pr) {
+    (PVar(_), RLocal(l)) => (l, None), _ => (tmp(lx, "arg"), Some(p.ppat))
+  })
+  fn go(qs) = match qs {
+    [] => low(lx, f.body)
+    [(_, None), ..r] => go(r)
+    [(l, Some(q)), ..r] => destructure(lx, q, l, fn() go(r))
+  }
+  FnC {
+    cfn: f, cname2: if f.fnname == "" then "fn" else f.fnname, cparams: List.map(ps, fst),
+    cbody: go(ps), ccaps: f.caps, cself: f.selfl
+  }
+}
+fn for_loop(lx: Lx, kind: Ref, q: Pat, it: Iter, b: Expr) -> C = match it {
+  IRange(a, z, inclusive) => {
+    let i = match (q.pk, q.pr) { (PVar(_), RLocal(l)) => l, _ => tmpv(lx, "i") }
+    -- the counter is advanced by the loop, so it must be a copy and never share the slot of its
+    -- start
+    let lo = match low(lx, a) { CLoc(s) => COpI(0x28, CLoc(s), 0), c => c }
+    let hi = low(lx, z); let step = CSet(i, COpI(0x28, CLoc(i), 1))
+    let body = match q.pk {
+      PVar(_) => low(lx, b), PAny => low(lx, b)
+      _ => { let t = tmp(lx, "x"); CLet(t, CLoc(i), destructure(lx, q, t, fn() low(lx, b))) }
+    }
+    let op = if inclusive then oLE else oLT
+    match hi {
+      CInt(k) if is_small(k) =>
+        CLet(i, lo, CWhile(COpI(if inclusive then 0x31 else 0x30, CLoc(i), k), body, step))
+      _ => {
+        let n = tmp(lx, "end")
+        CLet(i, lo, CLet(n, hi, CWhile(COp(op, [CLoc(i), CLoc(n)]), body, step)))
+      }
+    }
+  }
+  IOver(x) => {
+    let c = low(lx, x)
+    fn body(v) = match (q.pk, q.pr) {
+      (PVar(_), RLocal(l)) => CLet(l, v, low(lx, b))
+      (PAny, _) => low(lx, b)
+      _ => { let t = tmp(lx, "x"); CLet(t, v, destructure(lx, q, t, fn() low(lx, b))) }
+    }
+    match kind {
+      RCls(0) => {
+        let p = tmpv(lx, "rest"); let cur = tmp(lx, "cell")
+        CLet(p, c, CWhile(
+          CLoc(p),
+          CLet(cur, CLoc(p), CSeq(CSet(p, load(CLoc(p), 1)), body(load(CLoc(cur), 0)))), zero
+        ))
+      }
+      RCls(k) => {
+        let a = tmp(lx, "coll"); let i = tmpv(lx, "i"); let n = tmp(lx, "n")
+        CLet(a, c, CLet(n, COp(0x74, [CLoc(a)]), CLet(i, zero, CWhile(
+          COp(oLT, [CLoc(i), CLoc(n)]),
+          body(COp(if k == 1 then 0x70 else 0x72, [CLoc(a), CLoc(i)])),
+          CSet(i, COpI(0x28, CLoc(i), 1))
+        ))))
+      }
+      _ => zero
+    }
+  }
+}
+
+-- ------------------------------------------------------------------ pattern matching
+-- A row is a conjunction of tests on variables, the names bound so far, and where to go.
+type Row = { tests: List<(Local, Pat)>, binds: List<(Local, C)>, guard: Option<Expr>, arm: Int }
+type DT =
+  | DLeaf(Int, List<(Local, C)>)
+  | DGuard(Int, List<(Local, C)>, Expr, DT)
+  | DLet(Local, C, DT)
+  | DSwitch(C, List<(Int, DT)>, Option<DT>)
+  | DIf(C, DT, DT)
+
+fn matching(lx: Lx, pos: Int, s: Expr, arms: List<Arm>) -> C {
+  fn is_tup(a) = match a.pat.pk { PTuple(_) => true, PAny => true, _ => false }
+  match s.k {
+    ETuple(es) if List.len(es) > 1 && List.all(arms, is_tup) => {
+      let ts = List.map(es, fn(e) (tmp(lx, "m"), low(lx, e)))
+      let rows =
+        List.mapi(arms, fn(i, a) Row {
+          tests: match a.pat.pk {
+            PTuple(ps) => List.map2(ts, ps, fn(t, p) (fst(t), p)), _ => []
+          },
+          binds: [], guard: a.guard, arm: i
+        })
+      let body = decide(lx, pos, rows, List.map(arms, fn(a) fn() low(lx, a.body)))
+      List.foldr(ts, body, fn(t, r) CLet(fst(t), snd(t), r))
+    }
+    _ => {
+      let c = low(lx, s)
+      fn go(t) =
+        decide(
+          lx, pos,
+          List.mapi(arms, fn(i, a) Row {
+            tests: [(t, a.pat)], binds: [], guard: a.guard, arm: i
+          }),
+          List.map(arms, fn(a) fn() low(lx, a.body))
+        )
+      match c { CLoc(l) if !l.lmut => go(l), _ => { let t = tmp(lx, "m"); CLet(t, c, go(t)) } }
+    }
+  }
+}
+fn destructure(lx: Lx, q: Pat, t: Local, body: fn() -> C) -> C =
+  decide(lx, q.ppos, [Row { tests: [(t, q)], binds: [], guard: None, arm: 0 }], [body])
+
+fn decide(lx: Lx, pos: Int, rows: List<Row>, bodies: List<fn() -> C>) -> C {
+  let t = build(lx, pos, rows)
+  let n = List.len(bodies); let uses = Arr.make(n, 0)
+  count(t, uses)
+  let bs = Arr.of_list(bodies)
+  -- arms reached from several leaves become labelled code; the names they bind live outside the
+  -- tree
+  let shared = Arr.make(n, []); var arms = []
+  for i in 0..n { if uses[i] > 1 { arms = [(i, bs[i]()), ..arms] } }
+  fn emit(t) = match t {
+    DLeaf(i, bd) =>
+      if uses[i] > 1 {
+        shared[i] = List.map(bd, fst)
+        List.foldr(bd, CGoto(i), fn(b, r) CSeq(CSet(fst(b), snd(b)), r))
+      }
+      else { List.foldr(bd, bs[i](), fn(b, r) CLet(fst(b), snd(b), r)) }
+    DGuard(i, bd, g, els) =>
+      if uses[i] > 1 {
+        shared[i] = List.map(bd, fst); let e = emit(els)
+        List.foldr(bd, CIf(low(lx, g), CGoto(i), e), fn(b, r) CSeq(CSet(fst(b), snd(b)), r))
+      }
+      else {
+        let e = emit(els)
+        List.foldr(bd, CIf(low(lx, g), bs[i](), e), fn(b, r) CLet(fst(b), snd(b), r))
+      }
+    DLet(l, c, r) => CLet(l, c, emit(r))
+    DIf(c, a, b) => { let x = emit(a); CIf(c, x, emit(b)) }
+    DSwitch(c, [(_, x)], None) => emit(x)
+    DSwitch(c, [(0, x), (1, y)], None) => { let a = emit(x); CIf(c, emit(y), a) }
+    DSwitch(c, [(1, y), (0, x)], None) => { let a = emit(y); CIf(c, a, emit(x)) }
+    DSwitch(c, [(k, x)], Some(d)) => { let a = emit(x); CIf(int_eq(c, CInt(k)), a, emit(d)) }
+    DSwitch(c, cs, d) => {
+      let xs = List.map(cs, fn(p) (fst(p), emit(snd(p))))
+      match d {
+        Some(y) => CSwitch(c, xs, emit(y))
+        None => { let r = List.rev(xs); CSwitch(c, List.rev(List.tail(r)), snd(List.head(r))) }
+      }
+    }
+  }
+  let tree = emit(t)
+  if List.is_empty(arms) { return tree }
+  var vars = []
+  for i in 0..n {
+    for l in shared[i] { if !List.any(vars, fn(v) v.lid == l.lid) { vars = [l, ..vars] } }
+  }
+  CVars(vars, CArms(tree, List.rev(arms)))
+}
+fn count(t: DT, uses: Array<Int>) {
+  match t {
+    DLeaf(i, _) => { uses[i] = uses[i] + 1 }
+    DGuard(i, _, _, e) => { uses[i] = uses[i] + 1; count(e, uses) }
+    DLet(_, _, r) => count(r, uses)
+    DSwitch(_, cs, d) => {
+      for (_, x) in cs { count(x, uses) }; match d { Some(x) => count(x, uses), None => () }
+    }
+    DIf(_, a, b) => { count(a, uses); count(b, uses) }
+  }
+}
+
+-- Move tests that cannot fail into bindings and split alternatives into rows of their own.
+fn simplify(r: Row) -> List<Row> {
+  var bd = r.binds; var keep = []; var todo = r.tests
+  loop {
+    match todo {
+      [] => break
+      [(l, q), ..more] => match (q.pk, q.pr) {
+        (PAny, _) => { todo = more }
+        (PVar(_), RLocal(v)) => { bd = [(v, CLoc(l)), ..bd]; todo = more }
+        (PAs(_, a), RLocal(v)) => { bd = [(v, CLoc(l)), ..bd]; todo = [(l, a), ..more] }
+        (PList([], Some(tl)), _) => { todo = [(l, tl), ..more] }
+        (POr(alts), _) => {
+          let front = List.rev(keep)
+          return List.flat_map(alts, fn(a) simplify(Row {
+            tests: List.append(front, [(l, a), ..more]), binds: bd, guard: r.guard, arm: r.arm
+          }))
+        }
+        _ => { keep = [(l, q), ..keep]; todo = more }
+      }
+    }
+  }
+  [Row { tests: List.rev(keep), binds: bd, guard: r.guard, arm: r.arm }]
+}
+fn test_on(r: Row, id: Int) -> Option<Pat> =
+  match List.find(r.tests, fn(t) (fst(t)).lid == id) { Some((_, q)) => Some(q), None => None }
+fn without(r: Row, id: Int, extra: List<(Local, Pat)>) -> Row = Row {
+  tests: List.append(extra, List.filter(r.tests, fn(t) (fst(t)).lid != id)), binds: r.binds,
+  guard: r.guard, arm: r.arm
+}
+fn wild(q: Pat) -> Bool = match q.pk { PAny => true, _ => false }
+
+-- constructor view of a pattern: (tag, constructors in the type, all without arguments?,
+-- sub-patterns)
+fn view(lx: Lx, q: Pat) -> (Int, Int, Bool, List<Pat>) = match (q.pk, q.pr) {
+  (PCtor(_, _, ps), RCtor(c)) => {
+    let cs = match c.cdef.tk { KAdt(cs) => cs, _ => [] }
+    (c.ctag, List.len(cs), List.all(cs, fn(x) x.carity == 0), match ps {
+      Some(ps) => ps, None => []
+    })
+  }
+  (PList([], None), _) => (0, 2, false, [])
+  (PList([p, ..r], tl), _) => (1, 2, false, [p, Pat {
+    ppos: q.ppos, pk: match (r, tl) { ([], Some(t)) => t.pk, _ => PList(r, tl) }, pty: q.pty,
+    pr: match (r, tl) { ([], Some(t)) => t.pr, _ => RNone }
+  }])
+  (PBool(b), _) => (if b then 1 else 0, 2, true, [])
+  _ => lerr(lx, q.ppos, "unexpected pattern")
+}
+fn build(lx: Lx, pos: Int, rows0: List<Row>) -> DT {
+  let rows = List.flat_map(rows0, simplify)
+  match rows {
+    [] => lerr(lx, pos, "this match does not cover every case")
+    [r, ..rest] => match r.tests {
+      [] => match r.guard {
+        None => DLeaf(r.arm, List.rev(r.binds))
+        Some(g) => DGuard(r.arm, List.rev(r.binds), g, build(lx, pos, rest))
+      }
+      [(l, q), .._] => match q.pk {
+        PTuple(ps) => product(lx, pos, rows, l, List.len(ps), fn(p) match p.pk {
+          PTuple(qs) => List.mapi(qs, fn(i, x) (i, x)), _ => []
+        })
+        PRec(_, _, _) => {
+          let ds = match resolve(q.pty) {
+            TCon(d, _) => match d.tk { KRec(ds) => ds, _ => [] }, _ => []
+          }
+          fn idx(n) = match List.find(ds, fn(d) d.fname == n) { Some(d) => d.fidx, None => 0 }
+          product(lx, pos, rows, l, List.len(ds), fn(p) match p.pk {
+            PRec(_, _, fs) => List.map(fs, fn(f) (idx(fst(f)), snd(f))), _ => []
+          })
+        }
+        PInt(_) => int_switch(lx, pos, rows, l)
+        PRange(a, b) => {
+          fn inside(x) = match test_on(x, l.lid) {
+            None => Some(x)
+            Some(p) => match p.pk {
+              PInt(m) => if m >= a && m <= b then Some(x) else None
+              PRange(c, d) => if c == a && d == b then Some(without(x, l.lid, []))
+                else if d < a || c > b then None
+                else Some(x)
+              _ => Some(x)
+            }
+          }
+          fn outside(x) = match test_on(x, l.lid) {
+            None => Some(x)
+            Some(p) => match p.pk {
+              PInt(m) => if m >= a && m <= b then None else Some(x)
+              PRange(c, d) => if c >= a && d <= b then None else Some(x)
+              _ => Some(x)
+            }
+          }
+          let x = build(lx, pos, List.filter_map(rows, inside))
+          DIf(
+            CAnd(compare(lx, ">=", lx.w.tInt, CLoc(l), CInt(a)), compare(
+              lx, "<=", lx.w.tInt, CLoc(l), CInt(b)
+            )),
+            x, build(lx, pos, List.filter_map(rows, outside))
+          )
+        }
+        PStr(s) => {
+          fn same(p) = match p.pk { PStr(t) => t == s, _ => false }
+          let yes = List.filter_map(rows, fn(x) match test_on(x, l.lid) {
+            None => Some(x), Some(p) => if same(p) then Some(without(x, l.lid, [])) else None
+          })
+          let no = List.filter(rows, fn(x) match test_on(x, l.lid) {
+            None => true, Some(p) => !same(p)
+          })
+          let y = build(lx, pos, yes)
+          DIf(CCall(rt(lx, "Str", "eq"), [CLoc(l), CStr(s)]), y, build(lx, pos, no))
+        }
+        _ => ctor_switch(lx, pos, rows, l, q)
+      }
+    }
+  }
+}
+-- fields of a tuple or record: load each field some row looks at
+fn product(
+  lx: Lx, pos: Int, rows: List<Row>, l: Local, n: Int, subs: fn(Pat) -> List<(Int, Pat)>
+) -> DT {
+  let ts = Arr.make(n, None)
+  for r in rows {
+    match test_on(r, l.lid) {
+      Some(q) => {
+        for (i, p) in subs(q) { if !wild(p) && !is_some(ts[i]) { ts[i] = Some(tmp(lx, "f")) } }
+      }
+      None => ()
+    }
+  }
+  let rs = List.map(rows, fn(r) match test_on(r, l.lid) {
+    Some(q) => without(r, l.lid, List.filter_map(subs(q), fn(x) {
+      let (i, p) = x
+      match ts[i] { Some(t) => if wild(p) then None else Some((t, p)), None => None }
+    }))
+    None => r
+  })
+  var d = build(lx, pos, rs); var i = n - 1
+  while i >= 0 {
+    match ts[i] { Some(t) => { d = DLet(t, load(CLoc(l), i), d) }, None => () }; i -= 1
+  }
+  d
+}
+fn ctor_switch(lx: Lx, pos: Int, rows: List<Row>, l: Local, q: Pat) -> DT {
+  let (_, total, flat, _) = view(lx, q)
+  var tags = []
+  for r in rows {
+    match test_on(r, l.lid) {
+      Some(p) => {
+        let (t, _, _, _) = view(lx, p); if !List.contains(tags, t) { tags = [t, ..tags] }
+      }
+      None => ()
+    }
+  }
+  let cases = List.map(List.sort(tags, fn(a, b) a <= b), fn(t) {
+    let n = List.fold(rows, 0, fn(m, r) match test_on(r, l.lid) {
+      Some(p) => { let (u, _, _, ps) = view(lx, p); if u == t then List.len(ps) else m }
+      None => m
+    })
+    let ts = Arr.make(n, None)
+    for r in rows {
+      match test_on(r, l.lid) {
+        Some(p) => {
+          let (u, _, _, ps) = view(lx, p)
+          if u == t {
+            List.eachi(ps, fn(i, x) if !wild(x) && !is_some(ts[i]) {
+              ts[i] = Some(tmp(lx, "a"))
+            })
+          }
+        }
+        None => ()
+      }
+    }
+    let rs = List.filter_map(rows, fn(r) match test_on(r, l.lid) {
+      None => Some(r)
+      Some(p) => {
+        let (u, _, _, ps) = view(lx, p)
+        if u != t then None
+        else Some(without(r, l.lid, List.filter_map(List.mapi(ps, fn(i, x) (i, x)), fn(y) {
+          let (i, x) = y
+          match ts[i] { Some(v) => if wild(x) then None else Some((v, x)), None => None }
+        })))
+      }
+    })
+    var d = build(lx, pos, rs); var i = n - 1
+    while i >= 0 {
+      match ts[i] { Some(v) => { d = DLet(v, load(CLoc(l), i), d) }, None => () }; i -= 1
+    }
+    (t, d)
+  })
+  let dflt = if List.len(tags) == total then None
+    else Some(build(lx, pos, List.filter(rows, fn(r) !is_some(test_on(r, l.lid)))))
+  DSwitch(if flat then CLoc(l) else COp(oTAG, [CLoc(l)]), cases, dflt)
+}
+fn int_switch(lx: Lx, pos: Int, rows: List<Row>, l: Local) -> DT {
+  var ns = []
+  for r in rows {
+    match test_on(r, l.lid) {
+      Some(p) =>
+        match p.pk { PInt(n) => { if !List.contains(ns, n) { ns = [n, ..ns] } }, _ => () }
+      None => ()
+    }
+  }
+  let cases = List.map(List.sort(ns, fn(a, b) a <= b), fn(n)
+    (n, build(lx, pos, List.filter_map(rows, fn(r) match test_on(r, l.lid) {
+      None => Some(r)
+      Some(p) => match p.pk {
+        PInt(m) => if m == n then Some(without(r, l.lid, [])) else None
+        PRange(a, b) => if n >= a && n <= b then Some(without(r, l.lid, [])) else None
+        _ => None
+      }
+    })))
+  )
+  DSwitch(CLoc(l), cases, Some(build(lx, pos, List.filter(rows, fn(r) match test_on(r, l.lid) {
+    None => true, Some(p) => match p.pk { PInt(_) => false, _ => true }
+  }))))
+}
+
+-- ------------------------------------------------------------------ expansion in place
+-- size of a body if it may be expanded, or a large number
+fn weight(c: C) -> Int = match c {
+  CPos(_, x) => weight(x)
+  CInt(_) => 0, CBits(_, _) => 1, CStr(_) => 1, CPtr(_) => 1, CLoc(_) => 0, CGlob(_) => 2
+  CFnV(_) => 1, CFpa => 1000
+  COp(_, xs) => 1 + weights(xs)
+  COpI(_, x, _) => 1 + weight(x)
+  CSt(_, a, _, v) => 1 + weight(a) + weight(v)
+  CStX(_, a, i, v) => 1 + weight(a) + weight(i) + weight(v)
+  CCall(_, xs) => 3 + weights(xs)
+  CApp(f, xs) => 3 + weight(f) + weights(xs)
+  CLet(_, a, b) => weight(a) + weight(b)
+  CSeq(a, b) => weight(a) + weight(b)
+  CSetG(_, a) => 2 + weight(a)
+  CIf(a, b, d) => 2 + weight(a) + weight(b) + weight(d)
+  CNew(_, xs) => 2 + weights(xs)
+  CAnd(a, b) => 1 + weight(a) + weight(b)
+  COr(a, b) => 1 + weight(a) + weight(b)
+  CBlk(_, a, b, d) => 2 + weight(a) + weight(b) + weight(d)
+  _ => 1000
+}
+fn weights(xs: List<C>) -> Int { var n = 0; for x in xs { n += weight(x) }; n }
+fn calls_self(g: Global, c: C) -> Bool = match c {
+  CPos(_, x) => calls_self(g, x)
+  CCall(h, xs) => h.gaddr == -7
+    || (h.gmod == g.gmod && h.gname == g.gname) || List.any(xs, fn(x) calls_self(g, x))
+  COp(_, xs) => List.any(xs, fn(x) calls_self(g, x))
+  COpI(_, x, _) => calls_self(g, x)
+  CLet(_, a, b) => calls_self(g, a) || calls_self(g, b)
+  CSeq(a, b) => calls_self(g, a) || calls_self(g, b)
+  CIf(a, b, d) => calls_self(g, a) || calls_self(g, b) || calls_self(g, d)
+  CNew(_, xs) => List.any(xs, fn(x) calls_self(g, x))
+  CAnd(a, b) => calls_self(g, a) || calls_self(g, b)
+  COr(a, b) => calls_self(g, a) || calls_self(g, b)
+  CApp(f, xs) => List.any([f, ..xs], fn(x) calls_self(g, x))
+  CSt(_, a, _, v) => calls_self(g, a) || calls_self(g, v)
+  CSetG(_, a) => calls_self(g, a)
+  CStX(_, a, b, d) => calls_self(g, a) || calls_self(g, b) || calls_self(g, d)
+  CBlk(_, a, b, d) => calls_self(g, a) || calls_self(g, b) || calls_self(g, d)
+  _ => false
+}
+fn consider_inline(g: Global, f: FnC) {
+  if weight(f.cbody) <= 14 && !calls_self(g, f.cbody) { g.ginl = IBody(f.cparams, f.cbody) }
+}
+fn is_atom(c: C) -> Bool = match c {
+  CPos(_, _) => false, CInt(_) => true, CLoc(l) => !l.lmut && !l.boxed, CStr(_) => true
+  CBits(_, _) => true, CFnV(_) => true, _ => false
+}
+fn invoke(lx: Lx, g: Global, args: List<C>) -> C = match g.ginl {
+  INone => CCall(g, args)
+  IBody(ps, body) => {
+    var map = []; var lets = []
+    List.map2(ps, args, fn(p, a) if is_atom(a) { map = [(p.lid, a), ..map] } else {
+      let t = tmp(lx, p.lname); map = [(p.lid, CLoc(t)), ..map]; lets = [(t, a), ..lets]
+    })
+    List.fold(lets, rename(lx, map, body), fn(r, x) CLet(fst(x), snd(x), r))
+  }
+}
+fn rename(lx: Lx, m: List<(Int, C)>, c: C) -> C {
+  fn go(x) = rename(lx, m, x)
+  match c {
+    CPos(_, x) => go(x)
+    CLoc(l) => match List.find(m, fn(p) fst(p) == l.lid) { Some((_, a)) => a, None => c }
+    COp(op, xs) => COp(op, List.map(xs, go))
+    COpI(op, x, i) => COpI(op, go(x), i)
+    CSt(op, a, i, v) => { let x = go(a); CSt(op, x, i, go(v)) }
+    CStX(op, a, i, v) => { let x = go(a); let y = go(i); CStX(op, x, y, go(v)) }
+    CCall(g, xs) => CCall(g, List.map(xs, go))
+    CApp(f, xs) => { let h = go(f); CApp(h, List.map(xs, go)) }
+    CLet(l, a, b) => {
+      let t = tmp(lx, l.lname); let x = go(a)
+      CLet(t, x, rename(lx, [(l.lid, CLoc(t)), ..m], b))
+    }
+    CSeq(a, b) => { let x = go(a); CSeq(x, go(b)) }
+    CSetG(g, a) => CSetG(g, go(a))
+    CIf(a, b, d) => { let x = go(a); let y = go(b); CIf(x, y, go(d)) }
+    CNew(t, xs) => CNew(t, List.map(xs, go))
+    CAnd(a, b) => { let x = go(a); CAnd(x, go(b)) }
+    COr(a, b) => { let x = go(a); COr(x, go(b)) }
+    CBlk(op, a, b, d) => { let x = go(a); let y = go(b); CBlk(op, x, y, go(d)) }
+    _ => c
+  }
+}

@@ -1,0 +1,388 @@
+-- The suitors' game. How pessoi was really played nobody knows any more; these are the rules
+-- that are mostly guessed at: pebbles move along rows and columns as far as nothing is in the
+-- way, and a pebble caught between two of the other side is taken.
+import Ui (Ui, px)
+
+-- a side is a word of 64 bits, one for every field; moves are from + 64 * to
+type Side = { a: Int, b: Int }                    -- a: who is to move, b: the other
+let row0 = 0xFF
+fn bit(s: Int) -> Int = 1 << s
+fn neighbours(s: Int, d: Int) -> Int = match d {
+  0 => if s >= 8 then s - 8 else -1
+  1 => if s & 7 < 7 then s + 1 else -1
+  2 => if s < 56 then s + 8 else -1
+  _ => if s & 7 > 0 then s - 1 else -1
+}
+let next_to = Arr.init(256, fn(i) neighbours(i >> 2, i & 3))
+fn moves(a: Int, b: Int, out: Vec.Vec<Int>) {
+  Vec.clear(out); let all = a | b; var m = a
+  while m != 0 {
+    let s = @ctz(m); m = m & (m - 1)
+    for d in 0..4 {
+      var t = next_to[s * 4 + d]
+      while t >= 0 && (all >>> t) & 1 == 0 { Vec.push(out, s + 64 * t); t = next_to[t * 4 + d] }
+    }
+  }
+}
+-- what a pebble that has come to rest on t takes; in a corner two suffice
+fn taken(a: Int, b: Int, t: Int) -> Int {
+  var r = 0
+  for d in 0..4 {
+    let n = next_to[t * 4 + d]
+    if n >= 0 && (b >>> n) & 1 == 1 {
+      let f = next_to[n * 4 + d]
+      if f >= 0 { if (a >>> f) & 1 == 1 { r = r | bit(n) } }
+      else if n == 0 || n == 7 || n == 56 || n == 63 {
+        var free = 0
+        for e in 0..4 {
+          let q = next_to[n * 4 + e]; if q >= 0 && (a >>> q) & 1 == 0 { free += 1 }
+        }
+        if free == 0 { r = r | bit(n) }
+      }
+    }
+  }
+  r
+}
+-- the two sides after the move, not yet exchanged
+fn play(a: Int, b: Int, m: Int) -> (Int, Int) {
+  let s = m & 63; let t = m >> 6; let a2 = (a ^ bit(s)) | bit(t); (a2, b & ~taken(a2, b, t))
+}
+let middle = 0x00003C3C3C3C0000
+fn worth(a: Int, b: Int) -> Int = 100 * (@popc(a) - @popc(b))
+  + 4 * (@popc(a & middle) - @popc(b & middle))
+fn over_(a: Int, b: Int) -> Bool = @popc(a) <= 1 || @popc(b) <= 1
+
+-- ------------------------------------------------------------------ thinking
+let lists = Arr.init(12, fn(_) Vec.new())
+var nodes = 0
+fn best(a: Int, b: Int, depth: Int, lo: Int, hi: Int, ply: Int) -> Int {
+  -- the worth of the best that a can do, looking `depth` moves ahead
+  nodes += 1
+  if @popc(a) <= 1 { return -9000 + ply }
+  if @popc(b) <= 1 { return 9000 - ply }
+  if depth == 0 { return worth(a, b) }
+  let ms = lists[ply]; moves(a, b, ms); let n = Vec.size(ms)
+  if n == 0 { return -8000 + ply }
+  var top = lo; var r = -10000
+  -- first the moves that take something
+  for pass in 0..2 {
+    for i in 0..n {
+      let m = ms.a[i]; let (x, y) = play(a, b, m); let quiet = y == b
+      if quiet == (pass == 1) {
+        let v = -best(y, x, depth - 1, -hi, -top, ply + 1)
+        if v > r { r = v }
+        if r > top { top = r }
+        if top >= hi { return r }
+      }
+    }
+  }
+  r
+}
+type Game = {
+  mut a: Int, mut b: Int, mut turn: Int, mut sel: Int, mut last: Int,
+  mut gone: List<(Int, Int, Int)>, mut depth: Int, mut deepest: Int,
+  mut root: Array<(Int, Int)>, mut at: Int, mut top: Int, mut found: Int, mut thinking: Bool,
+  mut shows: Bool, mut said: String, sc: Ui.Scroll, mut slide: Float, mut looked: Int,
+  mut won: Int, mut fade: List<(Int, Int, Float)>
+}
+-- a: your pebbles, b: the suitors'; turn 0: you
+let game = Game {
+  a: 0xFF << 56, b: 0xFF, turn: 0, sel: -1, last: -1, gone: [], depth: 1, deepest: 4, root: #[],
+  at: 0, top: 0, found: -1, thinking: false, shows: true, said: "", sc: Ui.new_scroll(),
+  slide: 1.0, looked: 0, won: 0, fade: []
+}
+fn begin(g: Game) {
+  g.a = 0xFF << 56; g.b = 0xFF; g.turn = 0; g.sel = -1; g.last = -1; g.gone = []
+  g.thinking = false; g.said = ""; g.slide = 1.0; g.won = 0; g.root = #[]; g.fade = []
+}
+fn order(g: Game) {
+  let v = Vec.new(); moves(g.b, g.a, v)
+  g.root = Arr.of_list(List.map(Vec.to_list(v), fn(m) {
+    let (x, y) = play(g.b, g.a, m); (m, worth(x, y))
+  }))
+  Arr.sort(g.root, fn(p, q) snd(p) > snd(q))
+}
+fn ponder(g: Game) { -- one more slice of thought: some root moves at the present depth
+  if g.depth == 0 {
+    order(g); g.depth = 1; g.at = 0; g.top = -10000; g.looked = 0
+    if len(g.root) == 0 { g.thinking = false; g.won = 1; return () }
+  }
+  nodes = 0
+  while nodes < 9000 && g.at < len(g.root) {
+    let (m, _) = g.root[g.at]; let (x, y) = play(g.b, g.a, m)
+    let v = -best(y, x, g.depth - 1, -10000, -g.top, 1)
+    g.root[g.at] = (m, if v > g.top then v else -9999)
+    if v > g.top { g.top = v; g.found = m }
+    g.at = g.at + 1
+  }
+  g.looked = g.looked + nodes
+  if g.at >= len(g.root) {
+    if g.depth >= g.deepest || g.top > 8000 { do_move(g, g.found, 1); g.thinking = false }
+    else {
+      Arr.sort(g.root, fn(p, q) snd(p) > snd(q)); g.depth = g.depth + 1; g.at = 0
+      g.top = -10000
+    }
+  }
+}
+fn do_move(g: Game, m: Int, who: Int) {
+  g.gone = [(g.a, g.b, g.last), ..g.gone]; let old = if who == 0 then g.b else g.a
+  if who == 0 { let (x, y) = play(g.a, g.b, m); g.a = x; g.b = y }
+  else { let (x, y) = play(g.b, g.a, m); g.b = x; g.a = y }
+  var lost = old & ~(if who == 0 then g.b else g.a)
+  while lost != 0 {
+    let s = @ctz(lost); lost = lost & (lost - 1); g.fade = [(s, 1 - who, 1.0), ..g.fade]
+  }
+  g.last = m; g.slide = 0.0; g.turn = 1 - who; g.sel = -1
+  if @popc(g.b) <= 1 { g.won = 1 }
+  else if @popc(g.a) <= 1 { g.won = 2 }
+  else {
+    let v = Vec.new()
+    if g.turn == 0 { moves(g.a, g.b, v) } else { moves(g.b, g.a, v) }
+    if Vec.size(v) == 0 { g.won = if g.turn == 0 then 2 else 1 }
+  }
+  if g.won == 0 && g.turn == 1 { g.thinking = true; g.depth = 0; g.found = -1 }
+}
+
+-- ------------------------------------------------------------------ the board
+fn pebble(u: Ui, x: Float, y: Float, r: Float, side: Int, s: Int, a: Int) {
+  -- no two pebbles are alike
+  let v = Vec.new(); let h = (s * 7919 + side * 104729) & 0xFFFF
+  for i in 0..22 {
+    let t = Math.tau * float(i) / 22.0
+    let q = r * (0.94 + 0.05 * Math.sin(t * 2.0 + float(h & 63)) + 0.035 * Math.sin(
+      t * 3.0 + float((h >> 6) & 63)
+    ))
+    Vec.push(v, x + q * Math.cos(t)); Vec.push(v, y + q * 0.94 * Math.sin(t))
+  }
+  let ps = Vec.to_array(v); let c = if side == 0 then 0xEDE4D0 else 0x3A2B2A
+  fn moved(k: Float, dx: Float, dy: Float) -> Array<Float> = Arr.init(len(ps), fn(i)
+    if i & 1 == 0 then x + (ps[i] - x) * k + dx else y + (ps[i] - y) * k + dy
+  )
+  Gfx.poly(u.s, moved(1.04, r * 0.09, r * 0.16), 0x1A1208, a / 4)
+  Gfx.poly(u.s, ps, Gfx.mix(c, 0, 60), a); Gfx.poly(u.s, moved(0.9, -r * 0.03, -r * 0.05), c, a)
+  Gfx.poly(
+    u.s, moved(0.52, -r * 0.2, -r * 0.26), Gfx.mix(c, 0xFFFFFF, if side == 0 then 110 else 36),
+    a * 3 / 5
+  )
+}
+fn name(s: Int) -> String = Str.concat([Str.of_byte('a' + (s & 7)), Str.of_int(8 - (s >> 3))])
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let g = game; let room = Desk.share(u, x0, y0, w0, h0, 232.0); let h = room.h; let x = room.x
+  let w = room.w; let s = Math.near(fmin(w - px(u, 60.0), h - px(u, 60.0)) / 8.0)
+  let bx = Math.near(x + (w - 8.0 * s) * 0.5); let by = Math.near(y0 + (h - 8.0 * s) * 0.5)
+  if g.slide < 1.0 { u.anim = true; g.slide = fmin(1.0, g.slide + u.dt * 3.4) }
+  if !List.is_empty(g.fade) {
+    u.anim = true
+    g.fade = List.filter_map(g.fade, fn(f) {
+      let (q, sd, k) = f; if k - u.dt * 2.2 > 0.0 then Some((q, sd, k - u.dt * 2.2)) else None
+    })
+  }
+  if g.thinking && g.slide >= 1.0 && g.won == 0 { u.anim = true; if u.kind == 22 { ponder(g) } }
+  -- an ox hide, and lines scratched into a stone
+  Ui.fill(u, x, y0, w, h, Gfx.mix(u.t.paper, 0x8A5F3C, if u.t.night then 60 else 70))
+  let hide = Vec.new()
+  for i in 0..60 {
+    let t = Math.tau * float(i) / 60.0
+    let q =
+      5.3 + 0.35 * Math.sin(t * 4.0 + 0.8) + 0.18 * Math.sin(t * 9.0) + 0.1 * Math.sin(t * 17.0)
+    Vec.push(hide, bx + s * 4.0 + s * q * 1.12 * Math.cos(t))
+    Vec.push(hide, by + s * 4.0 + s * q * Math.sin(t))
+  }
+  Gfx.poly(
+    u.s, Vec.to_array(hide), Gfx.mix(0x7A4F30, u.t.paper, if u.t.night then 30 else 60), 256
+  )
+  Gfx.round_rect(u.s, bx - s * 0.22, by - s * 0.22, s * 8.44, s * 8.44, s * 0.14, 0x4A3C2C, 90)
+  Gfx.round_rect(u.s, bx - s * 0.18, by - s * 0.2, s * 8.36, s * 8.36, s * 0.12, 0xCDBE9F, 256)
+  for i in 0..9 {
+    let q = float(i) * s
+    Gfx.rect(u.s, round(bx), round(by + q), round(8.0 * s), max(1, round(u.k)), 0x8E7C5C)
+    Gfx.rect(u.s, round(bx + q), round(by), max(1, round(u.k)), round(8.0 * s), 0x8E7C5C)
+  }
+  fn mid(q) -> (Float, Float) = (bx + s * (float(q & 7) + 0.5), by + s * (float(q >> 3) + 0.5))
+  if g.last >= 0 {
+    for q in [g.last & 63, g.last >> 6] {
+      Ui.fill_a(
+        u, bx + s * float(q & 7) + 1.0, by + s * float(q >> 3) + 1.0, s - 1.0, s - 1.0,
+        0xA03C26, 46
+      )
+    }
+  }
+  let over =
+    if Ui.over(u, bx, by, 8.0 * s, 8.0 * s) then
+      trunc((u.my - by) / s) * 8 + trunc((u.mx - bx) / s)
+    else -1
+  let mine = g.turn == 0 && g.won == 0 && g.slide >= 1.0
+  if g.sel >= 0 && mine {
+    let v = Vec.new(); moves(bit(g.sel), (g.a | g.b) & ~bit(g.sel), v)
+    Vec.each(v, fn(m) {
+      let t = m >> 6; let (cx, cy) = mid(t); let (a2, _) = play(g.a, g.b, g.sel + 64 * t)
+      let take = taken(a2, g.b, t) != 0
+      Gfx.disc(
+        u.s, cx, cy, s * (if t == over then 0.2 else 0.11), if take then 0xA03C26 else 0x5E7A55,
+        210
+      )
+    })
+  }
+  for (q, sd, k) in g.fade {
+    let (cx, cy) = mid(q)
+    pebble(u, cx, cy, s * 0.39 * (0.6 + 0.4 * k), sd, q, trunc(256.0 * k))
+  }
+  for side in 0..2 {
+    var m = if side == 0 then g.a else g.b
+    while m != 0 {
+      let q = @ctz(m); m = m & (m - 1); let (cx, cy) = mid(q)
+      if g.slide < 1.0 && g.last >= 0 && q == g.last >> 6 {
+        let (ax, ay) = mid(g.last & 63); let k = Math.smooth(g.slide)
+        pebble(u, ax + (cx - ax) * k, ay + (cy - ay) * k, s * 0.41, side, g.last & 63, 256)
+      }
+      else {
+        if q == g.sel { Gfx.disc(u.s, cx, cy, s * 0.47, 0xAE7C1C, 150) }
+        pebble(u, cx, cy, s * 0.39, side, q, 256)
+      }
+    }
+  }
+  if g.shows && g.thinking && g.found >= 0 {
+    let (ax, ay) = mid(g.found & 63); let (cx, cy) = mid(g.found >> 6)
+    Gfx.line(u.s, ax, ay, cx, cy, s * 0.07, 0xA03C26, 130)
+    Gfx.ring(u.s, cx, cy, s * 0.42, s * 0.05, 0xA03C26, 150)
+  }
+  if over >= 0 && mine { let own = (g.a >>> over) & 1 == 1; if own { u.cursor = 1 }
+    if u.pressed && !u.used {
+      u.used = true
+      if own { g.sel = if g.sel == over then -1 else over }
+      else if g.sel >= 0 {
+        let v = Vec.new(); moves(bit(g.sel), (g.a | g.b) & ~bit(g.sel), v)
+        if List.contains(Vec.to_list(v), g.sel + 64 * over) { do_move(g, g.sel + 64 * over, 0) }
+        else { g.sel = -1 }
+      }
+    }
+  }
+  for i in 0..8 {
+    Font.center(
+      u.s, Font.italic, 13.0 * u.k, bx + s * (float(i) + 0.5), by + 8.18 * s + px(u, 15.0),
+      Str.of_byte('a' + i), 0xE6D9BD
+    )
+    Font.center(
+      u.s, Font.italic, 13.0 * u.k, bx - s * 0.18 - px(u, 12.0),
+      by + s * (float(i) + 0.5) + px(u, 5.0), Str.of_int(8 - i), 0xE6D9BD
+    )
+  }
+  panel(u, g, room.ax, room.ay, room.aw, room.ah)
+}
+fn panel(u: Ui, g: Game, x: Float, y: Float, sw: Float, h: Float) {
+  Ui.fill(u, x, y, sw, h, u.t.panel); Ui.vline(u, x + sw - 1.0, y, h, u.t.line)
+  let pad = px(u, 16.0); let w = sw - 2.0 * pad
+  Ui.scrolled(u, g.sc, 8181, x, y, sw, h, fn(top) {
+    var cy = top + px(u, 12.0)
+    Ui.label(u, Font.text, 20.0, x + pad, cy + px(u, 20.0), "The suitors’ game", u.t.ink)
+    cy = cy + px(u, 32.0)
+    let say = match g.won {
+      1 => "You have won. The one at the end of the bench looks for his bow."
+      2 => "The suitors have won, and call for more wine."
+      _ => if g.turn == 0 then "Yours are the light pebbles. It is your move."
+        else "The suitors put their heads together."
+    }
+    cy = Desk.prose(
+      u, Font.text, 15.5, x + pad, cy, w, say,
+      if g.won == 1 then u.t.verdigris else if g.won == 2 then u.t.madder else u.t.ink
+    ) + px(u, 8.0)
+    Ui.label(
+      u, Font.text, 14.0, x + pad, cy + px(u, 14.0),
+      Str.concat(["You ", Str.of_int(@popc(g.a)), "  ·  the suitors ", Str.of_int(@popc(g.b))]),
+      u.t.soft
+    )
+    cy = cy + px(u, 26.0)
+    if Ui.button(u, x + pad, cy, "New game", g.won > 0) { begin(g) }
+    if !List.is_empty(g.gone) {
+      if Ui.button(
+        u, x + pad + Ui.button_width(u, "New game") + px(u, 8.0), cy, "Take it back", false
+      ) {
+        match g.gone {
+          [_, (a, b, l), ..r] if g.turn == 0 => { g.a = a; g.b = b; g.last = l; g.gone = r }
+          [(a, b, l), ..r] => { g.a = a; g.b = b; g.last = l; g.gone = r }
+          [] => ()
+        }
+        g.turn = 0; g.thinking = false; g.won = 0; g.sel = -1; g.slide = 1.0; g.fade = []
+      }
+    }
+    cy = cy + px(u, 40.0)
+    Ui.label(
+      u, Font.text, 13.0, x + pad, cy + px(u, 13.0),
+      Str.concat([
+        "They think ", Str.of_int(g.deepest),
+        if g.deepest == 1 then " move ahead" else " moves ahead"
+      ]),
+      u.t.faint
+    )
+    cy = cy + px(u, 18.0)
+    g.deepest = round(Ui.slider(u, 8182, x + pad, cy, w, float(g.deepest), 1.0, 7.0))
+    cy = cy + px(u, 28.0)
+    g.shows = Ui.toggle(u, x + pad, cy, "Let me see their thoughts", g.shows)
+    cy = cy + px(u, 30.0)
+    if g.shows && len(g.root) > 0 && g.found >= 0 {
+      Ui.label(
+        u, Font.italic, 14.0, x + pad, cy + px(u, 13.0),
+        Str.concat([Str.of_int(g.looked), " positions, ", Str.of_int(max(1, g.depth)), " deep"]),
+        u.t.faint
+      )
+      cy = cy + px(u, 22.0); var n = 0
+      for (m, v) in g.root {
+        if v > -9999 && n < 7 {
+          n += 1
+          Ui.label(
+            u, Font.mono, 13.0, x + pad, cy + px(u, 13.0),
+            Str.concat([name(m & 63), " → ", name(m >> 6)]),
+            if m == g.found then u.t.madder else u.t.soft
+          )
+          let k = fclamp(float(v) / 400.0, -1.0, 1.0); let mx = x + pad + w * 0.72
+          let bw = w * 0.27 * fabs(k)
+          Ui.fill(
+            u, if k < 0.0 then mx - bw else mx, cy + px(u, 4.0), fmax(1.0, bw), px(u, 8.0),
+            if k < 0.0 then u.t.verdigris else u.t.madder
+          )
+          cy = cy + px(u, 19.0)
+        }
+      }
+      cy = cy + px(u, 8.0)
+    }
+    cy = Desk.prose(
+      u, Font.text, 14.0, x + pad, cy, w,
+      "A pebble moves along its row or column as far as the way is free. Close one of theirs in between two of yours, and it is gone; in a corner two are enough as well. Walking in between two enemies is safe. Whoever has one pebble left has lost.",
+      u.t.soft
+    ) + px(u, 8.0)
+    cy = Desk.prose(
+      u, Font.italic, 14.0, x + pad, cy, w,
+      "“There she found the proud suitors. They were delighting their hearts with pebbles before the doors, sitting on the hides of oxen which they themselves had killed.” (Odyssey 1.106) The rules are lost; these are the ones that are mostly guessed at.",
+      u.t.faint
+    ) + px(u, 8.0)
+    cy - top + px(u, 14.0)
+  })
+}
+let started = {
+  Shell.register("Pessoi", fn() Shell.Place { title: "The suitors’ game", view: view }); true
+}
+test "pebbles are taken as they should be" {
+  let a = bit(8) | bit(17); let b = bit(9); let (x, y) = play(a, b, 17 + 64 * 10)
+  assert(y == 0 && x == bit(8) | bit(10), "between two")
+  let (_, y2) = play(bit(9) | bit(56), bit(8) | bit(1) | bit(10), 56 + 64 * 57)
+  assert(@popc(y2) == 3, "nothing taken")
+  let (_, y3) = play(bit(1) | bit(24), bit(0), 24 + 64 * 8); assert(y3 == 0, "a corner")
+  let (x4, _) = play(bit(63 - 7), bit(8) | bit(10), 56 + 64 * 9 - 0); assert(x4 != 0, "safe")
+  let v = Vec.new(); moves(0xFF << 56, 0xFF, v)
+  assert(Vec.size(v) == 48, "forty-eight ways to begin")
+  -- the search finds what simply counting everything finds
+  fn plain(a: Int, b: Int, d: Int, ply: Int) -> Int {
+    if @popc(a) <= 1 { return -9000 + ply }
+    if @popc(b) <= 1 { return 9000 - ply }
+    if d == 0 { return worth(a, b) }
+    let v = Vec.new(); moves(a, b, v); var r = if Vec.size(v) == 0 then -8000 + ply else -10000
+    Vec.each(v, fn(m) { let (x, y) = play(a, b, m); r = max(r, -plain(y, x, d - 1, ply + 1)) })
+    r
+  }
+  let r = Math.rng(9)
+  for _ in 0..12 {
+    let a = Math.next(r) & Math.next(r) & Math.next(r) & Math.next(r)
+    let b = Math.next(r) & Math.next(r) & Math.next(r) & Math.next(r) & ~a
+    assert(plain(a, b, 2, 0) == best(a, b, 2, -10000, 10000, 0), "the search is wrong")
+  }
+}

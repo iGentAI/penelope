@@ -1,0 +1,448 @@
+-- From the core language to machine code. Every function becomes a unit: words, relocations,
+-- frame size.
+import Ast (..)
+import Infer (World, Mod)
+
+type Rel = RCallG(Global) | RCallU(Int) | RWordU(Int) | RCloG(Global) | RCloU(Int)
+type Piece = {
+  uname: String, upos: Int, mut words: Array<Int>, mut rels: List<(Int, Rel)>, mut frame: Int,
+  mut lines: String, uglob: Option<Global>, mut uaddr: Int, mut uid: Int, mut uclo: Int,
+  mut vars: String
+}
+
+type G = {
+  w: World, m: Mod, units: Vec.Vec<Piece>, code: Vec.Vec<Int>, mut rel: List<(Int, Rel)>,
+  mut next: Int, mut top: Int,
+  labs: Vec.Vec<Int>, mut fix: List<(Int, Int, Int)>, mut vars: List<(Int, Int)>,
+  mut env: List<(Int, Int)>,
+  mut brk: Int, mut cont: Int, mut arms: List<(Int, Int)>, mut self: Option<Global>,
+  mut selfn: Int, mut start: Int, mut params: List<Local>,
+  lines: Buf.Buf, mut lastw: Int, mut lastp: Int, vlog: Buf.Buf, mut pos: Int
+}
+
+fn new_unit(units: Vec.Vec<Piece>, name: String, pos: Int, gl: Option<Global>) -> Int {
+  Vec.push(units, Piece {
+    uname: name, upos: pos, words: #[], rels: [], frame: 0, lines: "", uglob: gl, uaddr: 0,
+    uid: 0, uclo: 0, vars: ""
+  })
+  Vec.size(units) - 1
+}
+
+fn emit(g: G, w: Int) { Vec.push(g.code, w) }
+fn here(g: G) -> Int = Vec.size(g.code)
+fn op3(g: G, op: Int, d: Int, a: Int, b: Int) {
+  emit(g, op | (d << 8) | (a << 16) | ((b & 255) << 24))
+}
+fn label(g: G) -> Int { Vec.push(g.labs, -1); Vec.size(g.labs) - 1 }
+fn place(g: G, l: Int) { Vec.set(g.labs, l, here(g)) }
+fn jump(g: G, l: Int) { g.fix = [(here(g), l, 0), ..g.fix]; emit(g, 0x80) }
+fn branch(g: G, op: Int, s: Int, l: Int) {
+  g.fix = [(here(g), l, 1), ..g.fix]; emit(g, op | (s << 8))
+}
+
+fn alloc(g: G) -> Int {
+  let s = g.next
+  if s > 247 {
+    error_at(g.m.mname, g.m.msrc, g.pos, "this function needs too many slots; split it")
+  }
+  g.next = s + 1; if g.next > g.top { g.top = g.next }; s
+}
+fn varint(b: Buf.Buf, n: Int) {
+  var v = n; while v >= 128 { Buf.byte(b, (v & 127) | 128); v = v >> 7 }; Buf.byte(b, v)
+}
+fn zigzag(n: Int) -> Int = if n >= 0 then n * 2 else -n * 2 - 1
+fn at(g: G, pos: Int) {
+  g.pos = pos
+  if pos != g.lastp {
+    let h = here(g); varint(g.lines, h - g.lastw); varint(g.lines, zigzag(pos - g.lastp))
+    g.lastw = h; g.lastp = pos
+  }
+}
+-- remember for debuggers which slot holds which name, and from which word on
+fn note_var(g: G, l: Local, s: Int) {
+  if l.lpos > 0 || l.lname != "" {
+    varint(g.vlog, here(g)); varint(g.vlog, s); varint(g.vlog, len(l.lname))
+    Buf.str(g.vlog, l.lname)
+  }
+}
+
+fn bind(g: G, l: Local, s: Int) {
+  g.vars = [(l.lid, s), ..g.vars]; if l.lpos > 0 { note_var(g, l, s) }
+}
+fn lookup(xs: List<(Int, Int)>, id: Int) -> Int =
+  match xs { [] => -1, [(k, s), ..r] => if k == id then s else lookup(r, id) }
+fn slot_of(g: G, l: Local) -> Int {
+  let s = lookup(g.vars, l.lid)
+  if s < 0 {
+    error_at(g.m.mname, g.m.msrc, max(l.lpos, 0), "compiler: no slot for " ++ l.lname)
+  }
+  s
+}
+-- does c assign local id?
+fn writes(c: C, id: Int) -> Bool = match c {
+  CSet(l, v) => l.lid == id || writes(v, id)
+  COp(_, xs) => List.any(xs, fn(x) writes(x, id))
+  COpI(_, x, _) => writes(x, id)
+  CCall(_, xs) => List.any(xs, fn(x) writes(x, id))
+  CCallL(_, f, xs) => List.any([f, ..xs], fn(x) writes(x, id))
+  CApp(f, xs) => List.any([f, ..xs], fn(x) writes(x, id))
+  CLet(_, a, b) => writes(a, id) || writes(b, id)
+  CVars(_, a) => writes(a, id)
+  CSeq(a, b) => writes(a, id) || writes(b, id)
+  CIf(a, b, d) => writes(a, id) || writes(b, id) || writes(d, id)
+  CWhile(a, b, d) => writes(a, id) || writes(b, id) || writes(d, id)
+  CSwitch(a, cs, d) => writes(a, id) || List.any(cs, fn(x) writes(snd(x), id)) || writes(d, id)
+  CNew(_, xs) => List.any(xs, fn(x) writes(x, id))
+  CSt(_, a, _, v) => writes(a, id) || writes(v, id)
+  CStX(_, a, b, v) => writes(a, id) || writes(b, id) || writes(v, id)
+  CSetG(_, v) => writes(v, id)
+  CRet(v) => writes(v, id)
+  CArms(a, cs) => writes(a, id) || List.any(cs, fn(x) writes(snd(x), id))
+  CTry(a, _, b) => writes(a, id) || writes(b, id)
+  CAnd(a, b) => writes(a, id) || writes(b, id)
+  COr(a, b) => writes(a, id) || writes(b, id)
+  CPos(_, a) => writes(a, id)
+  CRecs(_, a) => writes(a, id)
+  CBlk(_, a, b, d) => writes(a, id) || writes(b, id) || writes(d, id)
+  CSys(_, a) => writes(a, id)
+  CGc(a) => writes(a, id)
+  _ => false
+}
+
+-- the value of c in some slot (locals are used where they are)
+fn val(g: G, c: C) -> Int = match c {
+  CLoc(l) => slot_of(g, l)
+  CPos(p, x) => { at(g, p); val(g, x) }
+  _ => { let t = alloc(g); gen(g, c, t); t }
+}
+-- like val, but safe when `later` may assign the same variable
+fn val_before(g: G, c: C, later: C) -> Int = match c {
+  CLoc(l) if l.lmut && writes(later, l.lid) => { let t = alloc(g); gen(g, c, t); t }
+  _ => val(g, c)
+}
+fn vals(g: G, xs: List<C>) -> List<Int> =
+  match xs { [] => [], [x, ..r] => { let s = val_before(g, x, COp(0, r)); [s, ..vals(g, r)] } }
+fn word(g: G, d: Int, lo: Int, hi: Int) {
+  emit(g, 0x04 | (d << 8)); emit(g, lo & 0xFFFFFFFF); emit(g, hi & 0xFFFFFFFF)
+}
+fn const(g: G, d: Int, n: Int) {
+  if n >= -32768 && n <= 32767 { emit(g, 0x02 | (d << 8) | ((n & 0xFFFF) << 16)) }
+  else if n >= -2147483648
+    && n <= 2147483647 { emit(g, 0x03 | (d << 8)); emit(g, n & 0xFFFFFFFF) }
+  else { word(g, d, n & 0xFFFFFFFF, (n >> 32) & 0xFFFFFFFF) }
+}
+fn pointer(g: G, d: Int, addr: Int) { word(g, d, addr, 0x7EED0000) }
+fn reloc(g: G, r: Rel) { g.rel = [(here(g), r), ..g.rel] }
+fn done(g: G, d: Int) { if d >= 0 { const(g, d, 0) } } -- the value of a statement
+
+fn gen(g: G, c: C, d: Int) {
+  let base = g.next
+  match c {
+    CPos(p, x) => { at(g, p); gen(g, x, d) }
+    CInt(n) => { if d >= 0 { const(g, d, n) } }
+    CBits(lo, hi) => { if d >= 0 { word(g, d, lo, hi) } }
+    CStr(s) => { if d >= 0 { pointer(g, d, Data.str_addr(g.w, s)) } }
+    CPtr(a) => { if d >= 0 { pointer(g, d, a) } }
+    CLoc(l) => { if d >= 0 { let s = slot_of(g, l); if s != d { op3(g, 0x01, d, s, 0) } } }
+    CGlob(x) => { if d >= 0 { const(g, d, x.gaddr); op3(g, 0x64, d, d, 0) } }
+    CFnV(x) => { if d >= 0 { reloc(g, RCloG(x)); pointer(g, d, 0) } }
+    COp(op, [a]) => { let s = val(g, a); if d >= 0 { op3(g, op, d, s, 0) } }
+    COp(op, [a, b]) => {
+      let s = val_before(g, a, b); let t = val(g, b)
+      let r = if d >= 0 then d else alloc(g)
+      if op >= 0x100 { op3(g, op & 255, r, t, s) } else { op3(g, op, r, s, t) }
+    }
+    COp(op, _) =>
+      fail("compiler: operation " ++ Str.of_int(op) ++ " with an odd number of operands")
+    COpI(op, a, i) => { let s = val(g, a); if d >= 0 { op3(g, op, d, s, i) } }
+    CSt(op, a, i, v) => {
+      let s = val_before(g, a, v); let t = val(g, v); op3(g, op, t, s, i); done(g, d)
+    }
+    CStX(op, a, i, v) => {
+      let s = val_before(g, a, CSeq(i, v)); let x = val_before(g, i, v); let t = val(g, v)
+      op3(g, op, t, s, x); done(g, d)
+    }
+    CCall(f, args) => {
+      let k = callee(g, d); arguments(g, k, args)
+      emit(g, 0x88 | (k << 8)); reloc(g, RCallG(f)); emit(g, 0); result(g, k, d)
+    }
+    CCallL(f, clo, args) => {
+      let k = callee(g, d)
+      -- it may look for what it has captured there, or for itself
+      if !List.is_empty(f.caps) || f.fvalue { gen(g, clo, k + 1) }
+      arguments(g, k, args)
+      emit(g, 0x88 | (k << 8)); reloc(g, RCallU(f.fslot)); emit(g, 0); result(g, k, d)
+    }
+    CApp(f, args) => {
+      let k = callee(g, d); gen(g, f, k + 1); arguments(g, k, args); op3(g, 0x89, k, k + 1, 0)
+      result(g, k, d)
+    }
+    CLet(_, _, _) => scoped(g, c, fn(b) gen(g, b, d))
+    CVars(_, _) => scoped(g, c, fn(b) gen(g, b, d))
+    CRecs(_, _) => scoped(g, c, fn(b) gen(g, b, d))
+    CSeq(a, b) => { gen(g, a, -1); gen(g, b, d) }
+    CSet(l, v) => { gen(g, v, slot_of(g, l)); done(g, d) }
+    CSetG(x, v) => {
+      let s = val(g, v); let t = alloc(g); const(g, t, x.gaddr); op3(g, 0x68, s, t, 0)
+      done(g, d)
+    }
+    CIf(a, b, e) => {
+      let els = label(g); cond(g, a, els, false); g.next = base; gen(g, b, d)
+      match e {
+        CInt(_) if d < 0 => place(g, els)
+        _ => {
+          let end = label(g); jump(g, end); place(g, els); g.next = base; gen(g, e, d)
+          place(g, end)
+        }
+      }
+    }
+    CWhile(a, b, st) => {
+      let brk = g.brk; let cont = g.cont
+      let body = label(g); let check = label(g); let end = label(g); let next = label(g)
+      g.brk = end; g.cont = next
+      let forever = match a { CInt(n) => n != 0, _ => false }
+      if !forever { jump(g, check) }
+      place(g, body); gen(g, b, -1); g.next = base
+      place(g, next); gen(g, st, -1); g.next = base
+      place(g, check); if forever { jump(g, body) } else { cond(g, a, body, true) }
+      place(g, end); g.brk = brk; g.cont = cont; done(g, d)
+    }
+    CSwitch(a, cs, e) => switch(g, a, cs, e, fn(x) gen(g, x, d))
+    CNew(tag, fs) => {
+      let ss = vals(g, fs)
+      let r = if d < 0 || List.contains(ss, d) then alloc(g) else d
+      op3(g, 0x76, r, tag, List.len(ss))
+      List.eachi(ss, fn(i, s) op3(g, 0x68, s, r, i + 1))
+      if d >= 0 && r != d { op3(g, 0x01, d, r, 0) }
+    }
+    CFun(f) => { let u = lambda(g, f); if d >= 0 { closure(g, f, u, d); fill(g, f, d) } }
+    CRet(v) => tail(g, v)
+    CBreak => jump(g, g.brk)
+    CCont => jump(g, g.cont)
+    CArms(t, bs) => arms(g, t, bs, fn(x) gen(g, x, d))
+    CGoto(i) => jump(g, lookup(g.arms, i))
+    CTry(b, l, h) => {
+      let t = alloc(g); alloc(g); let r = alloc(g); let hl = label(g); let end = label(g)
+      branch(g, 0x8B, t, hl); gen(g, b, r); op3(g, 0x8C, t, 0, 0)
+      if d >= 0 { op3(g, 0x01, d, r, 0) }
+      jump(g, end)
+      place(g, hl); let vs = g.vars; bind(g, l, t); gen(g, h, d); g.vars = vs; place(g, end)
+    }
+    CGc(n) => {
+      let k = callee(g, -1); gen(g, n, k + 2); const(g, k + 1, 0x40); op3(g, 0x89, k, k + 1, 0)
+      done(g, d)
+    }
+    CFpa => { if d >= 0 { op3(g, 0x05, d, 0, 0) } }
+    CBlk(op, a, b, e) => {
+      let s = val_before(g, a, CSeq(b, e)); let t = val_before(g, b, e); let u = val(g, e)
+      op3(g, op, s, t, u); done(g, d)
+    }
+    CSys(n, v) => {
+      let s = val(g, v)
+      if n < 0 { op3(g, 0x8D, 0, s, 0) } else { op3(g, 0x90, 0, s, n); done(g, d) }
+    }
+    CAnd(a, b) => {
+      if d < 0 { gen(g, CIf(a, b, CInt(0)), d) }
+      else {
+        let no = label(g); let end = label(g); cond(g, a, no, false); g.next = base
+        gen(g, b, d); jump(g, end); place(g, no); const(g, d, 0); place(g, end)
+      }
+    }
+    COr(a, b) => {
+      if d < 0 { gen(g, CIf(a, CInt(0), b), d) }
+      else {
+        let yes = label(g); let end = label(g); cond(g, a, yes, true); g.next = base
+        gen(g, b, d); jump(g, end); place(g, yes); const(g, d, 1); place(g, end)
+      }
+    }
+  }
+  g.next = base
+}
+-- choose the slot where the callee's frame starts; the result arrives there
+fn callee(g: G, d: Int) -> Int {
+  let k = if d >= 0 && d == g.next - 1 then d else alloc(g); g.next = k + 2
+  if g.next > g.top { g.top = g.next }
+  k
+}
+fn arguments(g: G, k: Int, args: List<C>) {
+  List.eachi(args, fn(i, a) { g.next = k + 2 + i; let t = alloc(g); gen(g, a, t) })
+}
+fn result(g: G, k: Int, d: Int) { if d >= 0 && d != k { op3(g, 0x01, d, k, 0) } }
+
+-- constructs that allocate names around a body
+fn scoped(g: G, c: C, f: fn(C) -> a) {
+  let vs = g.vars
+  match c {
+    CLet(l, CLoc(m), b) if !l.lmut
+      && !m.lmut => { g.vars = [(l.lid, slot_of(g, m)), ..vs]; f(b) }
+    CLet(l, a, b) => { let s = alloc(g); gen(g, a, s); bind(g, l, s); f(b) }
+    CVars(ls, b) => { for l in ls { let s = alloc(g); bind(g, l, s) }; f(b) }
+    CRecs(fs, b) => {
+      let us = List.map(fs, fn(p) {
+        let (l, fc) = p; let s = alloc(g); bind(g, l, s)
+        (fc, s, new_unit(g.units, fc.cname2, fc.cfn.fnpos, None))
+      })
+      for (fc, _, u) in us { set_slot(fc.cfn, u) }
+      for (fc, _, u) in us { compile_into(g, fc, u) }
+      for (fc, s, u) in us { closure(g, fc, u, s) }
+      for (fc, s, _) in us { fill(g, fc, s) }
+      f(b)
+    }
+    _ => { f(c) }
+  }
+  g.vars = vs
+}
+fn set_slot(f: Fn, u: Int) { f.fslot = u }
+fn switch(g: G, a: C, cs: List<(Int, C)>, dflt: C, f: fn(C) -> a) {
+  let base = g.next; let s = val(g, a); let end = label(g); let dl = label(g)
+  let ls = List.map(cs, fn(p) (fst(p), label(g), snd(p)))
+  let lo = fst(List.head(cs)); let hi = fst(List.last(cs)); let n = List.len(cs)
+  if lo >= 0 && n >= 3 && hi < 4 * n + 40 {
+    let start = here(g); let tab = Arr.make(hi + 1, dl)
+    for (k, l, _) in ls { tab[k] = l }
+    emit(g, 0x87 | (s << 8) | ((hi + 1) << 16))
+    for i in 0..hi + 1 { g.fix = [(here(g), tab[i], 2 + start + hi + 2), ..g.fix]; emit(g, 0) }
+  }
+  else {
+    let t = alloc(g); for (k, l, _) in ls { compare_const(g, t, s, k); branch(g, 0x82, t, l) }
+  }
+  place(g, dl); g.next = base; f(dflt); jump(g, end)
+  for (_, l, c) in ls { place(g, l); g.next = base; f(c); jump(g, end) }
+  place(g, end); g.next = base
+}
+fn compare_const(g: G, t: Int, s: Int, k: Int) {
+  if k >= -128 && k <= 127 { op3(g, 0x2E, t, s, k) }
+  else { const(g, t, k); op3(g, 0x1C, t, s, t) }
+}
+fn arms(g: G, t: C, bs: List<(Int, C)>, f: fn(C) -> a) {
+  let base = g.next; let saved = g.arms; let end = label(g)
+  let ls = List.map(bs, fn(b) (fst(b), label(g)))
+  g.arms = List.append(ls, saved); f(t); g.arms = saved; jump(g, end)
+  List.map2(bs, ls, fn(b, l) { place(g, snd(l)); g.next = base; f(snd(b)); jump(g, end) })
+  place(g, end); g.next = base
+}
+
+-- jump to l when the truth of c equals sense, else fall through
+fn cond(g: G, c: C, l: Int, sense: Bool) {
+  let base = g.next
+  match c {
+    CPos(p, x) => { at(g, p); cond(g, x, l, sense) }
+    CInt(n) => { if (n != 0) == sense { jump(g, l) } }
+    COp(0x3A, [x]) => cond(g, x, l, !sense)
+    COpI(0x2F, x, 0) => cond(g, x, l, sense)
+    CAnd(a, b) => {
+      if sense { let no = label(g); cond(g, a, no, false); cond(g, b, l, true); place(g, no) }
+      else { cond(g, a, l, false); cond(g, b, l, false) }
+    }
+    COr(a, b) => {
+      if sense { cond(g, a, l, true); cond(g, b, l, true) }
+      else { let yes = label(g); cond(g, a, yes, true); cond(g, b, l, false); place(g, yes) }
+    }
+    CLet(_, _, _) => scoped(g, c, fn(b) cond(g, b, l, sense))
+    CSeq(a, b) => { gen(g, a, -1); cond(g, b, l, sense) }
+    CRet(v) => tail(g, v)
+    _ => { let s = val(g, c); branch(g, if sense then 0x82 else 0x81, s, l) }
+  }
+  g.next = base
+}
+
+-- the value of c is the result of the function
+fn tail(g: G, c: C) {
+  let base = g.next
+  match c {
+    CPos(p, x) => { at(g, p); tail(g, x) }
+    CIf(a, b, e) => {
+      let els = label(g); cond(g, a, els, false); tail(g, b); place(g, els); tail(g, e)
+    }
+    CSeq(a, b) => { gen(g, a, -1); tail(g, b) }
+    CLet(_, _, _) => scoped(g, c, fn(b) tail(g, b))
+    CVars(_, _) => scoped(g, c, fn(b) tail(g, b))
+    CRecs(_, _) => scoped(g, c, fn(b) tail(g, b))
+    CSwitch(a, cs, e) => switch(g, a, cs, e, fn(x) tail(g, x))
+    CArms(t, bs) => arms(g, t, bs, fn(x) tail(g, x))
+    CGoto(i) => jump(g, lookup(g.arms, i))
+    CRet(v) => tail(g, v)
+    CCall(f, args) if (match g.self {
+      Some(s) => s.gmod == f.gmod && s.gname == f.gname, None => false
+    }) => again(g, args)
+    CCallL(f, _, args) if f.fslot == g.selfn => again(g, args)
+    CCallL(f, _, _) => ret(g, c)
+    _ => ret(g, c)
+  }
+  g.next = base
+}
+fn ret(g: G, c: C) { let s = val(g, c); op3(g, 0x8A, 0, s, 0) }
+-- a call of the function itself in tail position: rebind the parameters and start over
+fn again(g: G, args: List<C>) {
+  var moves = []; var rest = args
+  for p in g.params {
+    let a = List.head(rest); rest = List.tail(rest)
+    let ps = slot_of(g, p)
+    let same = match a {
+      CLoc(l) => slot_of(g, l) == ps && !List.any(rest, fn(x) writes(x, l.lid)), _ => false
+    }
+    if !same { let t = alloc(g); gen(g, a, t); moves = [(ps, t), ..moves] }
+  }
+  for (p, t) in moves { op3(g, 0x01, p, t, 0) }
+  jump(g, g.start)
+}
+
+-- ------------------------------------------------------------------ closures
+fn lambda(g: G, f: FnC) -> Int {
+  let u = new_unit(g.units, f.cname2, f.cfn.fnpos, None); set_slot(f.cfn, u)
+  compile_into(g, f, u); u
+}
+fn closure(g: G, f: FnC, u: Int, d: Int) {
+  if List.is_empty(f.ccaps) { reloc(g, RCloU(u)); pointer(g, d, 0) }
+  else {
+    op3(g, 0x76, d, 250, 1 + List.len(f.ccaps)); let t = alloc(g); reloc(g, RWordU(u))
+    word(g, t, 0, 0); op3(g, 0x68, t, d, 1); g.next = t
+  }
+}
+fn fill(g: G, f: FnC, d: Int) {
+  List.eachi(f.ccaps, fn(i, l) op3(g, 0x68, slot_of(g, l), d, i + 2))
+}
+
+fn new_g(w: World, m: Mod, units: Vec.Vec<Piece>) -> G =
+  G {
+    w: w, m: m, units: units, code: Vec.new(), rel: [], next: 2, top: 2, labs: Vec.new(),
+    fix: [], vars: [], env: [], brk: -1, cont: -1, arms: [],
+    self: None, selfn: -2, start: 0, params: [], lines: Buf.new(), lastw: 0, lastp: 0,
+    vlog: Buf.new(), pos: 0
+  }
+
+fn compile_into(outer: G, f: FnC, u: Int) {
+  let g = new_g(outer.w, outer.m, outer.units)
+  g.selfn = u; g.params = f.cparams
+  body(g, f, u)
+}
+fn compile_global(w: World, m: Mod, units: Vec.Vec<Piece>, gl: Global, f: FnC) {
+  let u = new_unit(units, gl.gname, gl.gpos, Some(gl)); let g = new_g(w, m, units)
+  g.self = Some(gl); g.params = f.cparams
+  body(g, f, u)
+}
+fn body(g: G, f: FnC, u: Int) {
+  let un = Vec.get(g.units, u)
+  g.pos = un.upos
+  for p in f.cparams { bind(g, p, alloc(g)) }
+  match f.cself { Some(l) => { g.vars = [(l.lid, 1), ..g.vars] }, None => () }
+  List.eachi(f.ccaps, fn(i, l) { let s = alloc(g); op3(g, 0x64, s, 1, i + 2); bind(g, l, s) })
+  g.start = label(g); place(g, g.start)
+  tail(g, f.cbody)
+  -- patch jumps
+  let ws = Vec.to_array(g.code)
+  for (at_, l, kind) in g.fix {
+    let t = Vec.get(g.labs, l)
+    if kind == 0 { ws[at_] = 0x80 | (((t - at_ - 1) & 0xFFFFFF) << 8) }
+    else if kind == 1 {
+      let o = t - at_ - 1
+      if o < -32768 || o > 32767 {
+        error_at(g.m.mname, g.m.msrc, un.upos, "this function is too long; split it")
+      }
+      ws[at_] = ws[at_] | ((o & 0xFFFF) << 16)
+    }
+    else { ws[at_] = (t - (kind - 2)) & 0xFFFFFFFF }
+  }
+  un.words = ws; un.rels = g.rel; un.frame = min(g.top + 1, 249); un.lines = Buf.to_str(g.lines)
+  un.vars = Buf.to_str(g.vlog)
+}

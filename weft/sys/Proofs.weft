@@ -1,0 +1,310 @@
+-- The place where Warp is read, written and checked. What is accepted gets a green mark beside
+-- it; the right side says what is left to prove where the caret stands.
+import Ui (Ui, px)
+import Edit (Pt)
+
+type Room = {
+  page: Warp.Page, ed: Edit.Edit, mut seen: Int, mut wait: Float, mut busy: Bool,
+  mut marked: Int, sc: Ui.Scroll
+}
+let rooms: Dict.Dict<Room> = Dict.new()
+let list_sc = Ui.new_scroll()
+fn room(n: String) -> Room = match Dict.get(rooms, n) {
+  Some(r) => r
+  None => {
+    let p = match Warp.page(n) { Some(p) => p, None => Warp.new_page(n, "-- " ++ n ++ "\n\n") }
+    let e = Edit.new(p.text); e.warp = true; e.size = 13.5
+    let r =
+      Room { page: p, ed: e, seen: 0, wait: 0.0, busy: true, marked: -1, sc: Ui.new_scroll() }
+    Dict.put(rooms, n, r); r
+  }
+}
+
+fn say(n: Warp.Note) -> String {
+  let i = Str.index(n.text, '\n', 0); if i < 0 then n.text else Str.sub(n.text, 0, i) ++ " …"
+}
+-- what Warp thinks of the text, written into the editor's margins
+fn mark(r: Room) {
+  let e = r.ed; let k = r.page.version * 10000 + List.len(r.page.done)
+  if k == r.marked { return () }
+  r.marked = k
+  var bars = []; var hint = []; var under = []
+  for n in Warp.notes(r.page) {
+    let a = Edit.point(e, n.from); let b = Edit.point(e, max(n.from, n.upto - 1))
+    match n.kind {
+      0 => { if n.text != "" { hint = [(b.ln, say(n), 2), ..hint] } }
+      2 => {
+        bars = [(a.ln, a.ln, 6), ..bars]; hint = [(a.ln, say(n), 6), ..hint]
+        let l = Edit.line(e, a.ln)
+        under =
+          [(a.ln, a.col, min(len(l), a.col + max(1, len(Desk.word_at(l, a.col))))), ..under]
+      }
+      3 => {
+        bars = [(a.ln, b.ln, 4), ..bars]; hint = [(a.ln, "still has a sorry in it", 4), ..hint]
+      }
+      _ => { bars = [(a.ln, b.ln, 3), ..bars] }
+    }
+  }
+  e.bars = bars; e.hint = hint; e.under = under
+}
+fn counts(p: Warp.Page) -> (Int, Int) {
+  var ok = 0; var bad = 0
+  for d in p.done {
+    for n in d.notes { if n.kind == 1 { ok += 1 } else if n.kind >= 2 { bad += 1 } }
+  }
+  (ok, bad)
+}
+
+fn view(u: Ui, r: Room, name: String, x0: Float, y: Float, w0: Float, h: Float) {
+  var x = x0; var w = w0; let e = r.ed
+  -- the pages
+  if w > px(u, 780.0) {
+    let cw = px(u, 168.0)
+    let items = List.map(Vec.to_list(Warp.shelf), fn(p) {
+      let (ok, bad) = counts(p)
+      Desk.Item {
+        label: p.pname, target: "warp:" ++ p.pname,
+        note: if bad > 0 then Str.of_int(bad) ++ " open"
+          else if List.is_empty(p.done) then ""
+          else Str.of_int(ok),
+        role: if bad > 0 then 6 else 3
+      }
+    })
+    Desk.column(
+      u, list_sc, 91, x, y, cw, h, [Desk.Group { title: "Pages", items: items }],
+      "warp:" ++ name, Shell.go
+    )
+    x = x + cw; w = w - cw
+  }
+  let wide = w > px(u, 860.0); let iw = if wide then fmin(px(u, 460.0), w * 0.42) else w
+  let ih = if wide then h else h * 0.36; let ew = if wide then w - iw else w
+  let eh = if wide then h else h - ih
+  -- a name leads to where it comes from
+  if u.pressed && !u.used && u.mods & Ui.mCtrl != 0 && Ui.over(u, x, y, ew, eh) {
+    let p = Edit.under_mouse(u, e, x, y); let wd = Desk.word_at(Edit.line(e, p.ln), p.col)
+    u.used = true; open_name(wd)
+  }
+  if u.focus == 0 { u.focus = e.id }
+  Edit.view(u, e, x, y, ew, eh)
+  if e.version != r.seen { r.seen = e.version; r.wait = 0.25 }
+  if r.wait > 0.0 {
+    u.anim = true; r.wait = r.wait - u.dt
+    if r.wait <= 0.0 { Warp.update(r.page, Edit.text(e)); r.busy = true }
+  }
+  if r.busy {
+    u.anim = true
+    if u.kind == 22 {
+      var spent = 0
+      while r.busy && spent < 12000 {
+        if Warp.advance(r.page) {
+          spent += 1500 + (match r.page.done { [d, .._] => d.cost, [] => 0 })
+        }
+        else { r.busy = false }
+      }
+    }
+  }
+  mark(r)
+  -- what is to be said about the place of the caret
+  let ix = if wide then x + ew else x; let iy = if wide then y else y + eh
+  Ui.fill(u, ix, iy, iw, ih, u.t.panel)
+  if wide { Ui.vline(u, ix, iy, ih, u.t.line) } else { Ui.hline(u, ix, iy, iw, u.t.line) }
+  let foot = px(u, 26.0); let pad = px(u, 16.0)
+  Ui.scrolled(u, r.sc, e.id + 77, ix, iy, iw, ih - foot, fn(top) {
+    let end_ = about(u, r, ix + pad, top + px(u, 8.0), iw - 2.0 * pad); end_ - top + px(u, 20.0)
+  })
+  let (ok, bad) = counts(r.page)
+  let say = if r.wait > 0.0 || r.busy then "reading …"
+    else Str.concat([
+      Str.of_int(ok), " accepted",
+      if bad > 0 then Str.concat([", ", Str.of_int(bad), " still open"]) else ""
+    ])
+  Ui.hline(u, ix, iy + ih - foot, iw, u.t.line)
+  Ui.label(
+    u, Font.text, 13.0, ix + pad, iy + ih - px(u, 8.5), say,
+    if bad > 0 then u.t.madder else u.t.verdigris
+  )
+  Font.right(
+    u.s, Font.text, 12.0 * u.k, ix + iw - pad, iy + ih - px(u, 8.5),
+    "Ctrl-click a name to see where it comes from", u.t.faint
+  )
+  ()
+}
+fn open_name(wd: String) {
+  match Elab.pick(wd, Core.VU(0)) { Some(k) => show(k), None => () }
+}
+-- to where something is defined
+fn show(k: Core.Const) {
+  match Warp.where_is(k.cn) {
+    Some((pg, at_)) => { Shell.go("warp:" ++ pg); caret(room(pg), k.cn, at_) }, None => ()
+  }
+}
+-- The caret goes to the name itself in the piece that begins at `at_`, and so what is to be
+-- said about it stands beside it
+fn caret(r: Room, n: String, at_: Int) {
+  let src = match List.find(r.page.done, fn(d) d.start == at_) { Some(d) => d.src, None => "" }
+  let i = Str.find(src, n, 0); let j = if i < 0 then Str.find(src, Kernel.last_name(n), 0) else i
+  let p = Edit.point(r.ed, at_ + max(0, j)); Edit.go_to(Shell.u, r.ed, p.ln, p.col)
+}
+
+-- ------------------------------------------------------------------ from one to the other
+-- Constructors and recursors belong to their types, and what stands on the first page
+-- everybody uses: neither says much, unless one is on that page already.
+fn worth(c: Core.Const, k: Core.Const) -> Bool = c.cn != ""
+  && c.cn != k.cn && (c.src != "logic" || k.src == "logic") && (match c.ck {
+    Core.KCon(_, _) => false, Core.KRec(_) => false, _ => true
+  })
+-- what something uses, the latest first; and what uses it, the earliest first
+fn used(k: Core.Const) -> List<Core.Const> = List.sort(
+  List.filter(List.filter_map(k.uses, Kernel.find), fn(c) worth(c, k)), fn(a, b) a.cno >= b.cno
+)
+fn users(k: Core.Const) -> List<Core.Const> = List.sort(
+  List.filter(
+    List.filter_map(Dict.keys(Kernel.known), Kernel.find),
+    fn(c) worth(c, k) && List.contains(c.uses, k.cn)
+  ),
+  fn(a, b) a.cno <= b.cno
+)
+let most = 16                                      -- so many names are enough
+fn web(u: Ui, k: Core.Const, x: Float, y0: Float, w: Float) -> Float {
+  var y = y0; let lh = px(u, 18.5)
+  for (s, cs) in [("It uses", used(k)), ("It is used by", users(k))] {
+    if !List.is_empty(cs) {
+      Ui.label(u, Font.italic, 14.0, x, y + px(u, 21.0), s, u.t.faint); y = y + px(u, 27.0)
+      var cx = x; let n = List.len(cs)
+      fn room_for(sw: Float) { if cx > x && cx + sw > x + w { cx = x; y = y + lh } }
+      for c in List.take(cs, most) {
+        let sw = Ui.measure(u, Font.mono, 12.5, c.cn); room_for(sw)
+        if Ui.link(u, Font.mono, 12.5, cx, y + px(u, 13.0), c.cn, u.t.indigo) { show(c) }
+        cx = cx + sw + px(u, 11.0)
+      }
+      if n > most {
+        let s = Str.concat(["and ", Str.of_int(n - most), " others"])
+        room_for(Ui.measure(u, Font.text, 13.0, s))
+        Ui.label(u, Font.text, 13.0, cx, y + px(u, 13.0), s, u.t.faint); ()
+      }
+      y = y + lh
+    }
+  }
+  y
+}
+test "from a theorem there is a way to all that it uses, and back" {
+  for n in ["Nat.add_comm", "law_reversible", "shine", "cnot_works", "Eq.symm"] {
+    let k = unwrap(Kernel.find(n), n); assert(!List.is_empty(used(k)), n ++ " uses nothing")
+    for a in used(k) {
+      assert(
+        List.any(users(a), fn(b) Core.same(b, k)), Str.concat([a.cn, " knows nothing of ", n])
+      )
+    }
+  }
+}
+fn about(u: Ui, r: Room, x: Float, y0: Float, w: Float) -> Float {
+  var y = y0; let e = r.ed; let at_ = Edit.offset(e, e.cur)
+  match List.find(r.page.done, fn(d) d.start <= at_) {
+    Some(d) => {
+      let rel = at_ - d.start
+      if !d.told && u.kind == 22 { Warp.tell(d) } else if !d.told { u.anim = true }
+      for n in d.notes {
+        if n.kind == 2 {
+          y = Desk.title(u, x, y, "Not accepted", u.t.madder)
+          y = Desk.text(u, x, y, w, 13.0, n.text, true) + px(u, 10.0)
+        }
+        if n.kind == 0 && n.text != "" {
+          y = Desk.title(u, x, y, "Answer", u.t.indigo)
+          y = Desk.text(u, x, y, w, 13.0, n.text, true) + px(u, 10.0)
+        }
+      }
+      -- the step of the proof the caret stands in or behind
+      var best = None
+      for s in d.steps {
+        if s.s0 <= rel {
+          best = match best {
+            Some(b) if (b: Tactic.Snap).s0 > s.s0 || (b.s0 == s.s0 && b.s1 <= s.s1) => best
+            _ => Some(s)
+          }
+        }
+      }
+      match best {
+        Some(s) if rel <= len(Str.trim(d.src)) => {
+          let after = rel >= s.s1; let gs = if after then s.now else s.was
+          if List.is_empty(gs) {
+            y = Desk.title(u, x, y, "Nothing is left to prove here", u.t.verdigris)
+          }
+          let n = List.len(gs)
+          List.eachi(gs, fn(i, g) {
+            if i < 6 {
+              y = Desk.title(
+                u, x, y,
+                if n == 1 then "To prove"
+                else Str.concat(["To prove, ", Str.of_int(i + 1), " of ", Str.of_int(n)]),
+                u.t.murex
+              )
+              y = Desk.text(u, x, y, w, 13.0, Tactic.say(g), true) + px(u, 12.0)
+            }
+          })
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  let wd = Desk.word_at(Edit.line(e, e.cur.ln), e.cur.col)
+  if wd != "" { match Elab.pick(wd, Core.VU(0)) { Some(k) => {
+    y = Desk.title(u, x, y, wd, u.t.indigo)
+    y = Desk.text(u, x, y, w, 13.0, Warp.describe(k), true) + px(u, 4.0)
+    if k.doc != "" { y = Desk.prose(u, Font.text, 14.5, x, y, w, k.doc, u.t.soft) + px(u, 2.0) }
+    if (match k.ck {
+      Core.KThm => true, Core.KAxiom => true, _ => false
+    }) { y = Desk.prose(u, Font.italic, 14.0, x, y, w, Warp.leaning(k), u.t.faint) }
+    if (match k.ck { Core.KThm => true, _ => false }) {
+      if Ui.link(
+        u, Font.text, 14.0, x, y + px(u, 15.0), "Ask the second kernel", u.t.indigo
+      ) { Shell.go("lens:trial-second") }
+      y = y + px(u, 21.0)
+    }
+    y = web(u, k, x, y, w)
+  }, None => () } }
+  y
+}
+fn place(n: String) -> Shell.Place {
+  let r = room(n)
+  Shell.Place { title: "Proofs: " ++ n, view: fn(u, x, y, w, h) view(u, r, n, x, y, w, h) }
+}
+
+-- ------------------------------------------------------------------ cells in the book
+let begun: Ints.Ints<List<String>> = Ints.new()    -- what was known before a cell was run first
+fn run_cell(c: Doc.Cell) {
+  let k = c.ed.id; match Ints.get(begun, k) { Some(m) => Warp.forget(m), None => () }
+  if Vec.size(Warp.shelf) > 0 { Warp.read_all(Vec.top(Warp.shelf)) }
+  Ints.put(begun, k, Kernel.log)
+  let src = Edit.text(c.ed); var out = []; c.bad = false
+  for n in Warp.loose_text(src) {
+    let (l, _) = Ast.line_col(src, n.from)
+    match n.kind {
+      2 => { c.bad = true; out = [Str.concat(["line ", Str.of_int(l), ": ", n.text]), ..out] }
+      0 => { if n.text != "" { out = [n.text, ..out] } }
+      3 => { out = [n.text, ..out] }
+      _ => { out = [if n.text == "holds" then "✓ holds" else "✓ " ++ n.text, ..out] }
+    }
+  }
+  c.out = Str.join(List.rev(out), "\n")
+}
+-- the ladder is full of holes, and has to be
+fn add(name: String, text: String) {
+  if name == "ladder" { Warp.promise(name, text) } else { Warp.load(name, text) }
+}
+-- "warp:signs#nobody_can_tell": there is a theorem somebody wants to see
+let lands = {
+  let before = Shell.landing
+  Shell.landing = fn(p, l) {
+    if Str.starts(p, "warp:") {
+      let r = room(Str.from(p, 5)); Warp.read_all(r.page)
+      match Warp.where_is(l) { Some((pg, at_)) if pg == r.page.pname => caret(r, l, at_), _ => () }
+    }
+    else { before(p, l) }
+  }
+  true
+}
+let started = {
+  Shell.register("warp", fn() place(Shell.arg)); Shell.warp_cell = run_cell
+  Dict.put(Shell.readers, "warp", add); true
+}

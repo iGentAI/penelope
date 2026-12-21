@@ -1,0 +1,795 @@
+-- How Warp is written: from text to syntax trees. Lines matter as in most languages of this
+-- kind: a block of tactics goes on as long as its lines begin in the same column.
+
+type Rx = { p: Int, e: Int, k: RK }               -- begins at byte p, ends before e
+type RK =
+  | RVar(String) | RAt(String) | RNum(Int) | RSort(Int) | RHole | RAsk
+  -- true: {argument} given although it may be left out
+  | RApp(Rx, List<(Bool, Rx)>)
+  | RFun(List<RB>, Rx)
+  | RPi(List<RB>, Rx) | RArrow(Rx, Rx) | REx(List<RB>, Rx) | RLet(String, Option<Rx>, Rx, Rx)
+  | RBin(String, Rx, Rx) | RUn(String, Rx) | RAnn(Rx, Rx) | RProj(Rx, Int) | RField(Rx, String)
+  | RIf(Rx, Rx, Rx)
+  | RMatch(List<Rx>, List<Alt>) | RTup(List<Rx>) | RPair(List<Rx>) | RList(List<Rx>)
+  | RBy(List<Tac>) | RHave(String, Option<Rx>, Rx, Rx) | RShow(Rx, Rx) | RCalc(List<(Rx, Rx)>)
+type RB = { bname: String, btype: Option<Rx>, bimp: Bool, bpos: Int }
+type Alt = { apos: Int, pats: List<Rx>, rhs: Rx }
+type RPat = PName(String) | PAll(List<RPat>) | PAny(List<RPat>) | PSkip | PRfl
+type TAlt = { tapos: Int, tname: String, tvars: List<RPat>, tacs: List<Tac> }
+type Tac = { tp: Int, te: Int, tk: TK }
+type TK =
+  | TIntro(List<RPat>)
+  | TExact(Rx) | TRefine(Rx) | TApply(Rx) | TRfl | TRw(List<(Bool, Rx)>, List<String>)
+  | TSimp(List<(Bool, Rx)>, List<String>)
+  | TInd(Rx, List<String>, List<TAlt>, Bool)
+  | TCases(Rx, String, List<TAlt>, Bool) | TConstr | TLeft | TRight | TExists(List<Rx>)
+  | THave(RPat, Option<Rx>, Option<Rx>) | TShow(Rx)
+  | TAssume
+  | TContra | TInj(Rx, List<String>) | TDecide | TUnfold(List<String>, List<String>)
+  | TBullet(List<Tac>) | TThen(Tac, Tac) | TAllGoals(List<Tac>)
+  | TRepeat(List<Tac>)
+  | TFirst(List<List<Tac>>) | TTry(List<Tac>) | TSorry | TSubst(List<String>)
+  | TClear(List<String>) | TRevert(List<String>) | TExt(List<String>) | TExfalso | TSymm
+  | TCalc(List<(Rx, Rx)>) | TTrans(Rx) | TParen(List<Tac>)
+type Cmd = { cp: Int, ce: Int, c: CK, doc: String, attrs: List<String> }
+type CK =
+  | DAxiom(String, List<RB>, Rx)
+  | DInd(String, List<RB>, Option<Rx>, List<(String, List<RB>, Option<Rx>, Int)>)
+  | DDef(String, List<RB>, Option<Rx>, DBody, Bool)
+  | DExample(List<RB>, Rx, DBody) | DCheck(Rx) | DEval(Rx) | DPrint(String) | DOpen(String)
+  | DRec(String, List<RB>, Option<Rx>, String, List<(String, Rx)>)
+type DBody = BTerm(Rx) | BAlts(List<Alt>)
+
+-- ------------------------------------------------------------------ words
+type TT = Id(String) | Num(Int) | Sym(String) | Proj(Int) | End
+type Tok = { t: TT, p: Int, e: Int, col: Int, nl: Bool, sp: Bool }
+var at = 0                                         -- where the last complaint points to
+fn oops(pos: Int, msg: String) -> a { at = pos; fail(msg) }
+
+-- plain spellings for signs that are not on every keyboard
+let plain = {
+  let d = Dict.new()
+  for (a, b) in [
+    ("->", "→"), ("<->", "↔"), ("/\\", "∧"), ("\\/", "∨"), ("!=", "≠"), ("<=", "≤"),
+    (">=", "≥"), ("<-", "←")
+  ] { Dict.put(d, a, b) }
+  d
+}
+let words_ = {
+  let d = Dict.new()
+  for (a, b) in [
+    ("forall", "∀"), ("exists", "∃"), ("fun", "λ"), ("ℕ", "Nat")
+  ] { Dict.put(d, a, b) }
+  d
+}
+let signs = [
+  "<;>", "<->", ":=", "=>", "->", "<-", "/\\", "\\/", "!=", "<=", ">=", "++", "::", "&&", "||",
+  "^^", "?_", "(", ")", "{", "}", "[", "]", ",", ":", "|", "=", "<", ">", "+", "-", "*", "/",
+  "%", "^", "@", "!", ".", ";", "#", "?", "&", "$", "~"
+]
+let marks = [
+  "∀", "∃", "λ", "→", "↔", "∧", "∨", "¬", "≠", "≤", "≥", "×", "∘", "⟨",
+  "⟩", "·", "←", "⊢", "▸", "∅", "∈", "⊕", "⟦", "⟧"
+]
+-- matter as it is drawn; every one of these is a name of its own
+fn drawn(c: Int) -> Bool = c == 0x2571
+  || c == 0x2572 || (c >= 0x21B0 && c <= 0x21B3) || (c >= 0x2B0E && c <= 0x2B11)
+fn letter(c: Int) -> Bool = (c >= 'a' && c <= 'z')
+  || (c >= 'A' && c <= 'Z') || c == '_' || (c >= 0x370 && c < 0x400 && c != 0x3BB)
+  || (c >= 0x2080 && c <= 0x209C) || c == 0x2115 || (c >= 0xC0 && c < 0x250 && c != 0xD7)
+fn part(c: Int) -> Bool = letter(c) || (c >= '0' && c <= '9') || c == '\''
+fn lex(s: String) -> Array<Tok> {
+  let out = Vec.new(); let n = len(s); var i = 0; var nl = true; var sp = true; var bol = 0
+  fn push(t, a) {
+    let c = columns(s, bol, a); Vec.push(out, Tok { t: t, p: a, e: i, col: c, nl: nl, sp: sp })
+    nl = false; sp = false
+  }
+  while i < n {
+    let c = s[i]
+    if c == '\n' { i += 1; nl = true; sp = true; bol = i; continue }
+    if c == ' ' || c == '\t' || c == '\r' { i += 1; sp = true; continue }
+    if c == '-' && i + 1 < n && s[i + 1] == '-' {
+      while i < n && s[i] != '\n' { i += 1 }; continue
+    }
+    if c == '/' && i + 1 < n && s[i + 1] == '-' {
+      var d = 1; let a = i; i += 2
+      while d > 0 {
+        if i + 1 >= n { i = n; break }
+        if s[i] == '-' && s[i + 1] == '/' { d -= 1; i += 2 }
+        else if s[i] == '/' && s[i + 1] == '-' { d += 1; i += 2 }
+        else { i += 1 }
+      }
+      sp = true; continue
+    }
+    let a = i; let (u, k) = Str.decode(s, i)
+    if c >= '0' && c <= '9' {
+      var v = 0
+      while i < n && s[i] >= '0' && s[i] <= '9' { v = v * 10 + s[i] - '0'; i += 1 }
+      push(Num(v), a); continue
+    }
+    if c == '.' && !sp && i + 1 < n && s[i + 1] >= '1' && s[i + 1] <= '9' {
+      i += 2; push(Proj(s[i - 1] - '0'), a); continue
+    }
+    if drawn(u) { i += k; push(Id(Str.sub(s, a, k)), a); continue }
+    if letter(u)
+      && !(c == '_' && !(i + 1 < n && { let (w, _) = Str.decode(s, i + 1); part(w) })) {
+        loop {
+          while i < n { let (w, j) = Str.decode(s, i); if !part(w) { break }; i += j }
+          if i + 1 < n && s[i] == '.' {
+            let (w, _) = Str.decode(s, i + 1); if letter(w) && w != '_' { i += 1; continue }
+          }
+          break
+        }
+        let w = Str.sub(s, a, i - a)
+        push(
+          match Dict.get(words_, w) {
+            Some(x) => if x == "Nat" then Id(x) else Sym(x), None => Id(w)
+          },
+          a
+        )
+        continue
+      }
+    if c == '_' { i += 1; push(Sym("_"), a); continue }
+    var hit = ""
+    for o in signs { if hit == "" && Str.starts_at(s, o, i) { hit = o } }
+    for o in marks { if hit == "" && Str.starts_at(s, o, i) { hit = o } }
+    -- a sign that means nothing; whoever reads it will say so
+    if hit == "" { hit = Str.sub(s, i, min(k, n - i)) }
+    i += len(hit); push(Sym(or_else(Dict.get(plain, hit), hit)), a)
+  }
+  nl = true; push(End, n); Vec.to_array(out)
+}
+fn columns(s: String, a: Int, b: Int) -> Int {
+  var n = 0; for i in a..b { if s[i] & 0xC0 != 0x80 { n += 1 } }; n
+}
+
+-- ------------------------------------------------------------------ the reader
+-- ind: a line that begins at this column or before it ends the current thing; cut: so does one
+-- that begins with _
+type R = { ts: Array<Tok>, mut i: Int, mut ind: Int, mut cut: Bool }
+fn cur(r: R) -> Tok = r.ts[r.i]
+fn shown(t: Tok) -> String = match t.t {
+  Id(s) => s
+  Num(n) => Str.of_int(n)
+  Sym(s) => s
+  Proj(n) => "." ++ Str.of_int(n)
+  End => "the end"
+}
+-- does the next word still belong to what is being read?
+fn here(r: R) -> Bool {
+  let t = cur(r)
+  !(t.nl && (t.col <= r.ind || (r.cut && (match t.t { Sym("_") => true, _ => false }))))
+}
+fn is(r: R, s: String) -> Bool = here(r) && (match cur(r).t { Sym(o) => o == s, _ => false })
+-- the bar of an alternative may stand right below its owner
+fn is_bar(r: R) -> Bool = (match cur(r).t { Sym(o) => o == "|", _ => false })
+  && (!cur(r).nl || cur(r).col >= r.ind)
+fn is_word(r: R, s: String) -> Bool = here(r)
+  && (match cur(r).t { Id(o) => o == s, _ => false })
+fn next(r: R) -> Tok { let t = cur(r); r.i = r.i + 1; t }
+fn eat(r: R, s: String) -> Bool = if is(r, s) { r.i = r.i + 1; true } else { false }
+fn eat_word(r: R, s: String) -> Bool = if is_word(r, s) { r.i = r.i + 1; true } else { false }
+fn need(r: R, s: String) {
+  if !eat(r, s) { oops(cur(r).p, Str.concat(["expected ", s, " but found ", shown(cur(r))])) }
+}
+fn name(r: R) -> String {
+  let t = cur(r)
+  if !here(r) { oops(t.p, "a name is missing here") }
+  r.i = r.i + 1
+  match t.t {
+    Id(s) => s, Sym("_") => "_", _ => oops(t.p, "expected a name but found " ++ shown(t))
+  }
+}
+fn last_end(r: R) -> Int = if r.i == 0 then 0 else r.ts[r.i - 1].e
+fn mk(r: R, p: Int, k: RK) -> Rx = Rx { p: p, e: last_end(r), k: k }
+fn within(r: R, ind: Int, f: fn() -> a) -> a {
+  let s = r.ind; r.ind = ind; let x = f(); r.ind = s; x
+}
+fn sep(r: R, close: String, f: fn() -> a) -> List<a> {
+  var xs = []
+  while !is(r, close) { xs = [f(), ..xs]; if !eat(r, ",") { break } }
+  need(r, close); List.rev(xs)
+}
+-- inside brackets lines do not matter
+fn free(r: R, f: fn() -> a) -> a = within(r, -1, f)
+
+-- words that cannot be names
+let reserved = {
+  let d = Dict.new()
+  for w in Str.words(
+    "by with at from have show let in if then else match calc end do where only using generalizing"
+  ) { Dict.put(d, w, 1) }
+  d
+}
+fn starts_atom(r: R) -> Bool = here(r) && (match cur(r).t {
+  Id(s) => !Dict.has(reserved, s)
+  Num(_) => true
+  Sym(s) => s == "("
+    || s == "⟨" || s == "_" || s == "?_" || s == "@" || s == "[" || s == "⟦" || s == "∅"
+  _ => false
+})
+
+fn atom(r: R) -> Rx {
+  let t = cur(r); let p = t.p; if !here(r) { oops(p, "something is missing here") }
+  var e = match t.t {
+    Num(n) => { next(r); mk(r, p, RNum(n)) }
+    Id("Prop") => { next(r); mk(r, p, RSort(0)) }
+    Id("Type") => {
+      next(r); let k = match cur(r).t { Num(n) if !cur(r).nl => { next(r); n }, _ => 0 }
+      mk(r, p, RSort(k + 1))
+    }
+    Id("by") => { next(r); let ts = block(r); mk(r, p, RBy(ts)) }
+    Id("if") => {
+      next(r); let c = term(r)
+      if !eat_word(r, "then") { oops(cur(r).p, "expected then") }
+      let a = term(r)
+      if !eat_word(r, "else") { oops(cur(r).p, "expected else") }
+      let b = term(r); mk(r, p, RIf(c, a, b))
+    }
+    Id("match") => {
+      next(r); var es = [term(r)]
+      while eat(r, ",") { es = [term(r), ..es] }
+      if !eat_word(r, "with") { oops(cur(r).p, "expected with") }
+      let as_ = alts(r, List.len(es)); mk(r, p, RMatch(List.rev(es), as_))
+    }
+    Id("have") => {
+      next(r); let n = if is(r, ":") || is(r, ":=") then "this" else name(r)
+      let ty = if eat(r, ":") then Some(term(r)) else None; need(r, ":=")
+      let v = within(r, t.col, fn() term(r))
+      if !eat(r, ";") && !cur(r).nl { oops(cur(r).p, "expected a new line after have") }
+      let b = after(r); mk(r, p, RHave(n, ty, v, b))
+    }
+    Id("let") => {
+      next(r); let n = name(r); let ty = if eat(r, ":") then Some(term(r)) else None
+      need(r, ":="); let v = within(r, t.col, fn() term(r))
+      if !eat(r, ";") && !eat_word(r, "in") && !cur(r).nl {
+        oops(cur(r).p, "expected a new line after let")
+      }
+      let b = after(r); mk(r, p, RLet(n, ty, v, b))
+    }
+    Id("show") => {
+      next(r); let ty = term(r)
+      if eat_word(r, "from") || eat(r, ",") { let b = term(r); mk(r, p, RShow(ty, b)) }
+      else if is_word(r, "by") { let b = atom(r); mk(r, p, RShow(ty, b)) }
+      else { oops(cur(r).p, "expected from or by") }
+    }
+    Id("calc") => { next(r); let cs = calc(r); mk(r, p, RCalc(cs)) }
+    Id(s) => {
+      if Dict.has(reserved, s) { oops(p, "did not expect " ++ s ++ " here") }
+      next(r); mk(r, p, RVar(s))
+    }
+    Sym("_") => { next(r); mk(r, p, RHole) }
+    Sym("?_") => { next(r); mk(r, p, RAsk) }
+    Sym("@") => { next(r); let n = name(r); mk(r, p, RAt(n)) }
+    Sym("(") => { next(r); free(r, fn() {
+      if eat(r, ")") { return mk(r, p, RVar("Unit.unit")) }
+      match op_section(r) { Some(o) => return mk(r, p, RVar(o)), None => () }
+      let a = term(r)
+      if eat(r, ":") { let ty = term(r); need(r, ")"); return mk(r, p, RAnn(a, ty)) }
+      if is(r, ",") {
+        var xs = [a]
+        while eat(r, ",") { xs = [term(r), ..xs] }
+        need(r, ")")
+        return mk(r, p, RPair(List.rev(xs)))
+      }
+      need(r, ")"); Rx { p: p, e: last_end(r), k: a.k }
+    }) }
+    Sym("⟨") => {
+      next(r); let xs = free(r, fn() sep(r, "⟩", fn() term(r))); mk(r, p, RTup(xs))
+    }
+    Sym("[") => {
+      next(r); let xs = free(r, fn() sep(r, "]", fn() term(r))); mk(r, p, RList(xs))
+    }
+    Sym("⟦") => { next(r); let rows = free(r, fn() picture(r)); mk(r, p, RList(rows)) }
+    _ => oops(p, "did not expect " ++ shown(t) ++ " here")
+  }
+  loop {
+    match cur(r).t {
+      Proj(n) if !cur(r).sp => { next(r); e = mk(r, p, RProj(e, n)) }
+      Sym(".") if !cur(r).sp
+        && !cur(r).nl => { next(r); let f = name(r); e = mk(r, p, RField(e, f)) }
+      _ => return e
+    }
+  }
+}
+-- ⟦ rows of things, one row to a line ⟧; a dot is the void
+fn picture(r: R) -> List<Rx> {
+  var rows = []; var row = []
+  fn flush() {
+    if !List.is_empty(row) {
+      let xs = List.rev(row)
+      rows = [Rx { p: (List.head(xs)).p, e: last_end(r), k: RList(xs) }, ..rows]; row = []
+    }
+  }
+  loop {
+    if cur(r).t == End { oops(cur(r).p, "this picture never ends") }
+    if cur(r).nl { flush() }; if eat(r, "⟧") { break }; if eat(r, ";") { flush(); continue }
+    let t = cur(r)
+    if is(r, "·") { next(r); row = [mk(r, t.p, RVar("void")), ..row] }
+    else { row = [atom(r), ..row] }
+  }
+  flush(); List.rev(rows)
+}
+fn op_section(r: R) -> Option<String> = match (cur(r).t, r.ts[r.i + 1].t) {
+  (Sym(o), Sym(")")) if o == "+"
+    || o == "*" || o == "∧" || o == "∨" || o == "::"
+    || o == "++" => { next(r); next(r); Some("(" ++ o ++ ")") }
+  _ => None
+}
+-- the rest after `have` or `let` in a term: it may stand on a new line in the same column
+fn after(r: R) -> Rx = if cur(r).nl then within(r, cur(r).col - 1, fn() term(r)) else term(r)
+fn calc(r: R) -> List<(Rx, Rx)> { -- a = b := why, and then lines _ = c := why
+  var cs = []; let save = r.cut
+  loop {
+    r.cut = false; let a = term_at(r); need(r, ":="); r.cut = true; let b = term(r)
+    r.cut = save; cs = [(a, b), ..cs]; let t = cur(r)
+    if !(t.nl && t.col > r.ind && (match t.t { Sym("_") => true, _ => false })) { break }
+  }
+  List.rev(cs)
+}
+fn term_at(r: R) -> Rx {
+  let t = cur(r)
+  if t.nl { r.ts[r.i] = Tok { t: t.t, p: t.p, e: t.e, col: t.col, nl: false, sp: true } }
+  term(r)
+}
+fn alts(r: R, n: Int) -> List<Alt> {
+  var as_ = []; let first = cur(r)
+  while is_bar(r) && !(first.nl && cur(r).nl && cur(r).col != first.col) {
+    let p = next(r).p; var ps = [within(r, -1, fn() term(r))]
+    while eat(r, ",") { ps = [term(r), ..ps] }
+    if List.len(ps) != n {
+      oops(p, Str.concat([
+        "this line has ", Str.of_int(List.len(ps)), " patterns; ", Str.of_int(n), " are needed"
+      ]))
+    }
+    need(r, "=>"); let b = after(r); as_ = [Alt { apos: p, pats: List.rev(ps), rhs: b }, ..as_]
+  }
+  if List.is_empty(as_) { oops(cur(r).p, "expected | and a pattern") }
+  List.rev(as_)
+}
+
+fn app(r: R) -> Rx {
+  let p = cur(r).p; let f = atom(r); var xs = []
+  loop {
+    if starts_atom(r) { xs = [(false, atom(r)), ..xs] }
+    else if is(r, "{") {
+      next(r); let a = free(r, fn() { let a = term(r); need(r, "}"); a })
+      xs = [(true, a), ..xs]
+    }
+    else if (is(r, "λ") || is_word(r, "by") || is_word(r, "match") || is_word(r, "if"))
+      && !cur(r).nl { xs = [(false, term(r)), ..xs]; break }
+    else { break }
+  }
+  if List.is_empty(xs) then f else mk(r, p, RApp(f, List.rev(xs)))
+}
+-- signs between two terms: how tightly they bind and to which side they lean (0 none, 1 left, 2
+-- right)
+fn power(s: String) -> (Int, Int) = match s {
+  "↔" => (20, 0), "→" => (25, 2), "∨" => (30, 2), "||" => (31, 1), "∧" => (35, 2)
+  "&&" => (36, 1), "=" => (50, 0), "≠" => (50, 0), "<" => (50, 0), ">" => (50, 0)
+  "≤" => (50, 0), "≥" => (50, 0), "∈" => (50, 0), "^^" => (55, 1), "::" => (67, 2)
+  "++" => (65, 1), "+" => (66, 1), "-" => (66, 1), "*" => (70, 1), "/" => (70, 1)
+  "%" => (70, 1), "×" => (71, 2), "⊕" => (68, 2), "^" => (75, 2), "▸" => (76, 2)
+  "∘" => (90, 2), _ => (0, 0)
+}
+fn term(r: R) -> Rx = ops(r, 1)
+fn ops(r: R, lev: Int) -> Rx {
+  let p = cur(r).p; var a = prefix(r)
+  loop {
+    if !here(r) { return a }
+    match cur(r).t {
+      Sym(s) => {
+        let (pw, side) = power(s); if pw == 0 || pw < lev { return a }
+        next(r); let b = ops(r, if side == 2 then pw else pw + 1)
+        a = mk(r, p, if s == "→" then RArrow(a, b) else RBin(s, a, b))
+      }
+      _ => return a
+    }
+  }
+}
+fn prefix(r: R) -> Rx {
+  let p = cur(r).p
+  if eat(r, "¬") { let a = ops(r, 40); return mk(r, p, RUn("¬", a)) }
+  if eat(r, "!") { let a = ops(r, 92); return mk(r, p, RUn("!", a)) }
+  if eat(r, "λ") { -- names, or things to be taken apart at once
+    var bs = []; var open_ = []
+    while !is(r, "=>") && !is(r, ",") {
+      if is(r, "⟨") {
+        let q = cur(r).p; let a = atom(r); let n = "·" ++ Str.of_int(q)
+        bs = List.append(bs, [RB { bname: n, btype: None, bimp: false, bpos: q }])
+        open_ = [(n, a), ..open_]
+      }
+      else { bs = List.append(bs, binders(r)) }
+    }
+    next(r)
+    if List.is_empty(bs) { oops(p, "a name is missing here") }
+    let b = after(r)
+    let body = List.fold(open_, b, fn(e, o) mk(r, e.p, RMatch([mk(r, e.p, RVar(fst(o)))], [Alt {
+      apos: e.p, pats: [snd(o)], rhs: e
+    }])))
+    return mk(r, p, RFun(bs, body))
+  }
+  if eat(r, "∀") {
+    let bs = binders(r); need(r, ","); let b = after(r); return mk(r, p, RPi(bs, b))
+  }
+  if eat(r, "∃") {
+    let bs = binders(r); need(r, ","); let b = after(r); return mk(r, p, REx(bs, b))
+  }
+  -- (x : A) → B, a function type whose result may speak of x
+  if (is(r, "(") || is(r, "{")) && is_pi(r) {
+    let bs = groups(r); need(r, "→"); let b = ops(r, 25); return mk(r, p, RPi(bs, b))
+  }
+  app(r)
+}
+fn is_pi(r: R) -> Bool { -- ( names : ... ) →
+  var j = r.i + 1; var n = 0
+  while (match r.ts[j].t { Id(_) => true, Sym("_") => true, _ => false }) { j += 1; n += 1 }
+  if n == 0 { return false }; (match r.ts[j].t { Sym(":") => (), _ => return false }); var d = 1
+  while d > 0 {
+    j += 1
+    match r.ts[j].t {
+      Sym("(") => { d += 1 }, Sym("{") => { d += 1 }, Sym(")") => { d -= 1 }
+      Sym("}") => { d -= 1 }, End => return false, _ => ()
+    }
+  }
+  match r.ts[j + 1].t {
+    Sym("→") => true
+    Sym("(") => { let s = r.i; r.i = j + 1; let q = is_pi(r); r.i = s; q }
+    Sym("{") => { let s = r.i; r.i = j + 1; let q = is_pi(r); r.i = s; q }
+    _ => false
+  }
+}
+fn group(r: R) -> List<RB> { -- (x y : A) or {x : A}
+  let imp = is(r, "{"); next(r)
+  free(r, fn() {
+    var ns = []
+    while !is(r, ":") && !is(r, ")") && !is(r, "}") {
+      let p = cur(r).p; ns = [(name(r), p), ..ns]
+    }
+    let ty = if eat(r, ":") then Some(term(r)) else None; need(r, if imp then "}" else ")")
+    List.map(List.rev(ns), fn(n) RB { bname: fst(n), btype: ty, bimp: imp, bpos: snd(n) })
+  })
+}
+fn groups(r: R) -> List<RB> {
+  var bs = []; while is(r, "(") || is(r, "{") { bs = List.append(bs, group(r)) }; bs
+}
+fn binders(r: R) -> List<RB> { -- names, or groups in brackets, or names : type
+  var bs = []
+  loop {
+    if is(r, "(") || is(r, "{") { bs = List.append(bs, group(r)) }
+    else {
+      match cur(r).t {
+        Id(s) if !Dict.has(reserved, s) => {
+          let p = cur(r).p; next(r)
+          bs = List.append(bs, [RB { bname: s, btype: None, bimp: false, bpos: p }])
+        }
+        Sym("_") => {
+          let p = cur(r).p; next(r)
+          bs = List.append(bs, [RB { bname: "_", btype: None, bimp: false, bpos: p }])
+        }
+        _ => break
+      }
+    }
+  }
+  if List.is_empty(bs) { oops(cur(r).p, "a name is missing here") }
+  if eat(r, ":") {
+    let ty = term(r)
+    return List.map(bs, fn(b) match b.btype { None => RB { ..b, btype: Some(ty) }, _ => b })
+  }
+  bs
+}
+
+-- ------------------------------------------------------------------ tactics
+-- what brings sums of products of numbers into one form
+let ring_rules = [
+  "Nat.mul_add", "Nat.add_mul", "Nat.mul_assoc", "Nat.mul_comm", "Nat.mul_left_comm",
+  "Nat.succ_mul", "Nat.mul_succ", "Nat.succ_add", "Nat.add_assoc", "Nat.add_comm",
+  "Nat.add_left_comm", "Nat.add_zero", "Nat.zero_add", "Nat.zero_mul", "Nat.mul_zero"
+]
+fn block(r: R) -> List<Tac> {
+  -- one or more tactics, one below the other in the same column, or separated by ;
+  let t = cur(r); if t.nl && t.col <= r.ind { oops(t.p, "a proof is missing here") }
+  let c = t.col; var ts = []; let save = r.cut; r.cut = false
+  within(r, c, fn() loop {
+    let first = cur(r)
+    if first.nl {
+      if first.col != c { break }
+      r.ts[r.i] =
+        Tok { t: first.t, p: first.p, e: first.e, col: first.col, nl: false, sp: true }
+    }
+    match first.t {
+      End => break, Sym(")") => break, Sym("⟩") => break, Sym(",") => break, Sym("|") => break
+      Sym("]") => break, _ => ()
+    }
+    ts = [tac_then(r), ..ts]
+    if eat(r, ";") { continue }; if !cur(r).nl { break }
+  })
+  r.cut = save; if List.is_empty(ts) { oops(t.p, "a proof is missing here") }; List.rev(ts)
+}
+fn tac_then(r: R) -> Tac {
+  let p = cur(r).p; var a = tac(r)
+  while eat(r, "<;>") { let b = tac(r); a = Tac { tp: p, te: last_end(r), tk: TThen(a, b) } }
+  a
+}
+fn names(r: R) -> List<String> {
+  var ns = []
+  while here(r) && (match cur(r).t {
+    Id(s) => !Dict.has(reserved, s), Sym("_") => true, _ => false
+  }) { ns = [name(r), ..ns] }
+  List.rev(ns)
+}
+fn places(r: R) -> List<String> =
+  if eat_word(r, "at") then (if eat(r, "⊢") then ["⊢"] else names(r)) else []
+fn rules(r: R) -> List<(Bool, Rx)> =
+  if eat(r, "[") then
+    free(r, fn() sep(r, "]", fn() { let back = eat(r, "←"); (back, term(r)) }))
+  else []
+fn pat(r: R) -> RPat { -- how to take a thing apart: a name, ⟨a, b⟩, a | b
+  if eat(r, "⟨") { return free(r, fn() PAll(sep(r, "⟩", fn() pat_alt(r)))) }
+  if eat(r, "(") { return free(r, fn() { let q = pat_alt(r); need(r, ")"); q }) }
+  if eat(r, "_") { return PSkip }; let n = name(r); if n == "rfl" then PRfl else PName(n)
+}
+fn pat_alt(r: R) -> RPat {
+  let a = pat(r)
+  if !is(r, "|") { return a }
+  var ps = [a]
+  while eat(r, "|") { ps = [pat(r), ..ps] }
+  PAny(List.rev(ps))
+}
+fn pats(r: R) -> List<RPat> {
+  var ps = []
+  while here(r) && (match cur(r).t {
+    Id(s) => !Dict.has(reserved, s)
+    Sym("_") => true
+    Sym("⟨") => true
+    Sym("(") => true
+    _ => false
+  }) { ps = [pat(r), ..ps] }
+  List.rev(ps)
+}
+fn tac_alts(r: R) -> List<TAlt> {
+  var as_ = []
+  while is_bar(r) {
+    let p = next(r).p
+    within(r, -1, fn() {
+      eat(r, "@"); let n = name(r); let vs = pats(r); need(r, "=>")
+      as_ = [TAlt { tapos: p, tname: n, tvars: vs, tacs: [] }, ..as_]
+    })
+    let ts = block(r)
+    match as_ { [a, ..q] => { as_ = [TAlt { ..a, tacs: ts }, ..q] }, [] => () }
+  }
+  List.rev(as_)
+}
+fn tac(r: R) -> Tac {
+  let t = cur(r); let p = t.p; fn mkt(k) = Tac { tp: p, te: last_end(r), tk: k }
+  match t.t {
+    Sym("·") => { next(r); let ts = block(r); mkt(TBullet(ts)) }
+    Sym("∃") => {
+      next(r); var xs = [term(r)]
+      while eat(r, ",") { xs = [term(r), ..xs] }
+      mkt(TExists(List.rev(xs)))
+    }
+    Sym("(") => {
+      next(r); let ts = free(r, fn() { let ts = block(r); need(r, ")"); ts }); mkt(TParen(ts))
+    }
+    Id(w) => {
+      next(r)
+      match w {
+        "intro" => {
+          let ps = pats(r); mkt(TIntro(if List.is_empty(ps) then [PName("")] else ps))
+        }
+        "intros" => {
+          let ps = pats(r); mkt(TIntro(if List.is_empty(ps) then [PName("*")] else ps))
+        }
+        "exact" => { let e = term(r); mkt(TExact(e)) }
+        "refine" => { let e = term(r); mkt(TRefine(e)) }
+        "apply" => { let e = term(r); mkt(TApply(e)) }
+        "rfl" => mkt(TRfl)
+        "constructor" => mkt(TConstr)
+        "left" => mkt(TLeft)
+        "right" => mkt(TRight)
+        "assumption" => mkt(TAssume)
+        "contradiction" => mkt(TContra)
+        "decide" => mkt(TDecide)
+        "sorry" => mkt(TSorry)
+        "exfalso" => mkt(TExfalso)
+        "symm" => mkt(TSymm)
+        "rw" => { let rs = rules(r); let ps = places(r); mkt(TRw(rs, ps)) }
+        "simp" => {
+          let only = eat_word(r, "only"); let rs = rules(r); let ps = places(r)
+          mkt(TSimp(if only then [(true, Rx { p: p, e: p, k: RHole }), ..rs] else rs, ps))
+        }
+        "ring" => {
+          let ps = places(r)
+          mkt(TSimp(
+            [(true, Rx { p: p, e: p, k: RHole }), ..List.map(ring_rules, fn(n) (false, Rx {
+              p: p, e: p, k: RVar(n)
+            }))],
+            ps
+          ))
+        }
+        "simp_all" => { let rs = rules(r); mkt(TSimp(rs, ["*"])) }
+        "induction" => {
+          let e = app(r); let gen = if eat_word(r, "generalizing") then names(r) else []
+          let w = eat_word(r, "with"); let as_ = if w then tac_alts(r) else []
+          mkt(TInd(e, gen, as_, w))
+        }
+        "cases" => {
+          let h = match (cur(r).t, r.ts[r.i + 1].t) {
+            (Id(n), Sym(":")) => { next(r); next(r); n }, _ => ""
+          }
+          let e = app(r); let w = eat_word(r, "with"); let as_ = if w then tac_alts(r) else []
+          mkt(TCases(e, h, as_, w))
+        }
+        "exists" => {
+          var xs = [term(r)]
+          while eat(r, ",") { xs = [term(r), ..xs] }
+          mkt(TExists(List.rev(xs)))
+        }
+        "use" => {
+          var xs = [term(r)]
+          while eat(r, ",") { xs = [term(r), ..xs] }
+          mkt(TExists(List.rev(xs)))
+        }
+        "have" => {
+          let n = if is(r, ":") || is(r, ":=") then PName("this") else pat(r)
+          let ty = if eat(r, ":") then Some(term(r)) else None
+          let v = if eat(r, ":=") then Some(term(r)) else None; mkt(THave(n, ty, v))
+        }
+        "obtain" => {
+          let n = pat_alt(r); let ty = if eat(r, ":") then Some(term(r)) else None
+          let v = if eat(r, ":=") then Some(term(r)) else None; mkt(THave(n, ty, v))
+        }
+        "show" => { let e = term(r); mkt(TShow(e)) }
+        "calc" => { let cs = calc(r); mkt(TCalc(cs)) }
+        "trans" => { let e = term(r); mkt(TTrans(e)) }
+        "injection" => {
+          let e = app(r); let ns = if eat_word(r, "with") then names(r) else []
+          mkt(TInj(e, ns))
+        }
+        "unfold" => { let ns = names(r); let ps = places(r); mkt(TUnfold(ns, ps)) }
+        "subst" => mkt(TSubst(names(r)))
+        "clear" => mkt(TClear(names(r)))
+        "revert" => mkt(TRevert(names(r)))
+        "funext" => mkt(TExt(names(r))), "ext" => mkt(TExt(names(r)))
+        "all_goals" => { let ts = block(r); mkt(TAllGoals(ts)) }
+        "repeat" => { let ts = block(r); mkt(TRepeat(ts)) }
+        "try" => { let ts = block(r); mkt(TTry(ts)) }
+        "first" => {
+          var xs = []
+          while is_bar(r) { next(r); xs = [block(r), ..xs] }
+          mkt(TFirst(List.rev(xs)))
+        }
+        _ => oops(p, "there is no tactic called " ++ w)
+      }
+    }
+    _ => oops(p, "expected a tactic but found " ++ shown(t))
+  }
+}
+
+-- ------------------------------------------------------------------ commands
+fn comment_before(s: String, p: Int) -> String { -- the lines beginning with -- right above
+  var out = []; var e = p
+  loop {
+    if e < 2 || s[e - 1] != '\n' { break }
+    var b = e - 1
+    while b > 0 && s[b - 1] != '\n' { b -= 1 }
+    let l = Str.trim(Str.sub(s, b, e - 1 - b))
+    if !Str.starts(l, "--") { break }
+    out = [Str.trim(Str.from(l, 2)), ..out]; e = b
+  }
+  Str.join(out, " ")
+}
+-- A text is read command by command. One that cannot be read does not spoil those after it.
+type Found = Good(Cmd) | Bad(Int, String)
+fn begins(t: Tok) -> Bool = t.nl && t.col == 0 && (match t.t {
+  Id(w) => List.contains(
+    ["axiom", "def", "theorem", "lemma", "example", "inductive", "structure", "open"], w
+  )
+  Sym(s) => s == "#" || s == "@"
+  _ => false
+})
+fn commands(s: String) -> List<(Int, Found)> { -- where each begins, and what it is
+  let r = R { ts: lex(s), i: 0, ind: -1, cut: false }; var cs = []
+  while cur(r).t != End {
+    let i0 = r.i; let p = cur(r).p; at = p
+    cs = [
+      (p, match attempt(fn() cmd(r, s)) {
+        Ok(c) => Good(c)
+        Err(e) => {
+          r.i = i0 + 1; while cur(r).t != End && !begins(cur(r)) { r.i = r.i + 1 }; Bad(at, e)
+        }
+      }),
+      ..cs
+    ]
+  }
+  List.rev(cs)
+}
+fn parse(s: String) -> List<Cmd> {
+  let r = R { ts: lex(s), i: 0, ind: -1, cut: false }; var cs = []
+  while cur(r).t != End { cs = [cmd(r, s), ..cs] }
+  List.rev(cs)
+}
+fn body(r: R) -> DBody {
+  if is_bar(r) {
+    r.ind = 0; var as_ = []
+    let n = {
+      let s = r.i; next(r); var k = 1; within(r, -1, fn() ignore(term(r)))
+      while eat(r, ",") { k += 1; within(r, -1, fn() ignore(term(r))) }
+      r.i = s; k
+    }
+    return BAlts(alts(r, n))
+  }
+  need(r, ":="); BTerm(term(r))
+}
+fn cmd(r: R, s: String) -> Cmd {
+  r.ind = -1; var attrs = []; let p0 = cur(r).p; let doc = comment_before(s, p0)
+  while is(r, "@") {
+    next(r); need(r, "["); attrs = List.append(attrs, free(r, fn() sep(r, "]", fn() name(r))))
+  }
+  let t = cur(r)
+  if t.nl && t.col > 0 && false { oops(t.p, "a definition must begin at the left") }
+  next(r); r.ind = 0
+  let k = match t.t {
+    Id("axiom") => { let n = name(r); let bs = groups(r); need(r, ":"); DAxiom(n, bs, term(r)) }
+    Id("def") => {
+      let n = name(r); let bs = groups(r); let ty = if eat(r, ":") then Some(term(r)) else None
+      DDef(n, bs, ty, body(r), false)
+    }
+    Id("theorem") => {
+      let n = name(r); let bs = groups(r); need(r, ":"); let ty = term(r)
+      DDef(n, bs, Some(ty), body(r), true)
+    }
+    Id("lemma") => {
+      let n = name(r); let bs = groups(r); need(r, ":"); let ty = term(r)
+      DDef(n, bs, Some(ty), body(r), true)
+    }
+    Id("example") => {
+      let bs = groups(r); need(r, ":"); let ty = term(r); DExample(bs, ty, body(r))
+    }
+    Id("inductive") => {
+      let n = name(r); let bs = groups(r); let ty = if eat(r, ":") then Some(term(r)) else None
+      eat_word(r, "where"); var cs = []
+      while is_bar(r) {
+        next(r); let p = cur(r).p; let c = within(r, -1, fn() name(r)); let as_ = groups(r)
+        let ct = if eat(r, ":") then Some(term(r)) else None; cs = [(c, as_, ct, p), ..cs]
+      }
+      DInd(n, bs, ty, List.rev(cs))
+    }
+    Id("structure") => {
+      let n = name(r); let bs = groups(r); let ty = if eat(r, ":") then Some(term(r)) else None
+      eat_word(r, "where"); var ctor = "mk"; var fs = []
+      while cur(r).nl && cur(r).col > 0 && cur(r).t != End {
+        let c = cur(r).col
+        match r.ts[r.i + 1].t {
+          Sym("::") => { ctor = within(r, 0, fn() name(r)); next(r); if cur(r).nl { continue } }
+          _ => ()
+        }
+        within(r, c, fn() {
+          let t = cur(r)
+          if t.nl {
+            r.ts[r.i] = Tok { t: t.t, p: t.p, e: t.e, col: t.col, nl: false, sp: true }
+          }
+          var ns = [name(r)]
+          while !is(r, ":") { ns = [name(r), ..ns] }
+          need(r, ":"); let ft = term(r)
+          for f in List.rev(ns) { fs = [(f, ft), ..fs] }
+        })
+      }
+      DRec(n, bs, ty, ctor, List.rev(fs))
+    }
+    Id("open") => DOpen(name(r))
+    Sym("#") => {
+      let w = name(r)
+      match w {
+        "check" => DCheck(term(r))
+        "eval" => DEval(term(r))
+        "print" => DPrint(name(r))
+        _ => oops(t.p, "there is no command called #" ++ w)
+      }
+    }
+    _ => oops(t.p, "expected a command such as theorem or def but found " ++ shown(t))
+  }
+  if !(cur(r).nl) { oops(cur(r).p, "did not expect " ++ shown(cur(r)) ++ " here") }
+  Cmd { cp: p0, ce: last_end(r), c: k, doc: doc, attrs: attrs }
+}

@@ -1,0 +1,431 @@
+-- The light table: build with the law itself, or try to build what others have wished for.
+import Ui (Ui, px)
+import Light (Board)
+
+-- A puzzle: a board, doors at its edge, and lights sent one after another, each with the door
+-- it must leave by. doors: name, side (0 north, 1 east, 2 south, 3 west), place along that
+-- side. least: the fewest pieces a search has found.
+type Puzzle = {
+  name: String, words: String, doors: List<(String, Int, Int)>, lights: String, least: Int,
+  noticed: Bool
+}
+let side_n = 5
+let puzzles = [
+  Puzzle {
+    name: "Round the corner", words: "Light comes in at a. Let it out at b.",
+    doors: [("a", 3, 2), ("b", 2, 3)], lights: "ab", least: 1, noticed: false
+  },
+  Puzzle {
+    name: "The long way", words: "In at a, and out at b, on the same side.",
+    doors: [("a", 3, 1), ("b", 3, 3)], lights: "ab", least: 2, noticed: false
+  },
+  Puzzle {
+    name: "By turns",
+    words: "The first light leaves at b, the second at c, the third at b again, and so on. Something has to remember.",
+    doors: [("a", 3, 2), ("b", 0, 2), ("c", 2, 2)], lights: "ab ac ab ac", least: 1,
+    noticed: false
+  },
+  Puzzle {
+    name: "By turns, to the right", words: "The same, but both ways out are on the far side.",
+    doors: [("a", 3, 2), ("b", 1, 1), ("c", 1, 3)], lights: "ab ac ab ac", least: 3,
+    noticed: false
+  },
+  Puzzle {
+    name: "Straight on, but noticed",
+    words: "Every light goes straight through from a to b. But each must leave the table different from how it found it.",
+    doors: [("a", 3, 2), ("b", 1, 2)], lights: "ab ab", least: 4, noticed: true
+  },
+  Puzzle {
+    name: "Call and return",
+    words: "A light from a goes down to e: that is a call. The next one comes from above, at d, and leaves at b: that is the return. A light from above that nobody has called goes straight down to e.",
+    doors: [("a", 3, 2), ("b", 1, 2), ("d", 0, 2), ("e", 2, 2)], lights: "ae db de ae db",
+    least: 4, noticed: false
+  },
+  Puzzle {
+    name: "Twice, then once",
+    words: "Two lights to b, one to c, and again from the beginning. Counting to three.",
+    doors: [("a", 3, 2), ("b", 0, 2), ("c", 1, 2)], lights: "ab ab ac ab ab ac", least: 4,
+    noticed: false
+  },
+  Puzzle {
+    name: "Turned away",
+    words: "Let the light come out where it went in. No single mirror and no single vane can do that.",
+    doors: [("a", 3, 2)], lights: "aa", least: 5, noticed: false
+  },
+  Puzzle {
+    name: "Four doors", words: "In at a. Out at b, at c, at d, and at b again.",
+    doors: [("a", 3, 2), ("b", 0, 2), ("c", 1, 2), ("d", 2, 2)], lights: "ab ac ad ab ac ad",
+    least: 6, noticed: false
+  },
+  Puzzle {
+    name: "Two and two", words: "Two lights to b, then two to c, and so on.",
+    doors: [("a", 3, 2), ("b", 0, 2), ("c", 2, 2)], lights: "ab ab ac ac ab ab ac ac", least: 6,
+    noticed: false
+  },
+  Puzzle {
+    name: "A trap", words: "Build something that light goes into and never comes out of.",
+    doors: [("a", 3, 2)], lights: "a?", least: 0, noticed: false
+  }
+]
+type Table = {
+  mut b: Board, mut tool: Int, mut speed: Float, mut which: Int, mut stage: Int,
+  mut done: List<Bool>, mut said: String, mut good: Bool, mut kept: Array<Int>, mut edge: Bool,
+  sc: Ui.Scroll, mut pause: Float, mut made: Bool, solved: Dict.Dict<Int>,
+  saved: Dict.Dict<Array<Int>>, mut hover: Int
+}
+let table = Table {
+  b: Light.board(1, 1), tool: 1, speed: 0.35, which: -1, stage: -1, done: [], said: "",
+  good: false, kept: #[], edge: true, sc: Ui.new_scroll(), pause: 0.0, made: false,
+  solved: Dict.new(), saved: Dict.new(), hover: -1
+}
+fn pace(t: Table) -> Float = 1.5 * Math.pow(10.0, t.speed * 3.4)
+
+-- ------------------------------------------------------------------ time on the table
+-- at the edge of the free table stands a flat mirror all around
+fn forth(t: Table) -> Bool {
+  let b = t.b
+  if !Light.forth(b) { return false }
+  if Vec.size(b.trail) > 4000 {
+    let v = Vec.new()
+    for i in 3000..Vec.size(b.trail) { Vec.push(v, Vec.get(b.trail, i)) }
+    Vec.clear(b.trail); Vec.each(v, fn(p) Vec.push(b.trail, p))
+  }
+  if !Light.inside(b, b.x, b.y) && t.which < 0 && t.edge {
+    let e = (b.d + 2) & 3; b.x = b.x + Light.dx(e); b.y = b.y + Light.dy(e); b.d = e
+  }
+  true
+}
+fn back(t: Table) -> Bool {
+  let b = t.b; if Light.back(b) { return true }; if t.which >= 0 || !t.edge { return false }
+  let e = (b.d + 2) & 3; b.x = b.x + Light.dx(e); b.y = b.y + Light.dy(e); b.d = e
+  Light.back(b)
+}
+fn live(u: Ui, t: Table) {
+  let b = t.b; let v = pace(t)
+  if u.kind == 22 {
+    for i in 0..len(b.turned) {
+      if b.turned[i] > 0.0 {
+        b.turned[i] = fmax(0.0, b.turned[i] - u.dt * fmax(6.0, v * 0.7)); u.anim = true
+      }
+    }
+    if b.run > 0 {
+      b.frac = b.frac + u.dt * v; var n = 0
+      while b.frac >= 1.0 && b.run > 0 && n < 4000 {
+        n += 1
+        if forth(t) { b.frac = b.frac - 1.0 } else { b.frac = 0.0; b.run = 0 }
+        if !Light.inside(b, b.x, b.y) { b.run = 0; b.frac = 0.0 }
+      }
+    }
+    if b.run < 0 {
+      b.frac = b.frac - u.dt * v; var n = 0
+      while b.frac < 0.0 && b.run < 0 && n < 4000 {
+        n += 1; if back(t) { b.frac = b.frac + 1.0 } else { b.frac = 0.0; b.run = 0 }
+      }
+    }
+  }
+  if b.run != 0 { u.anim = true }
+}
+
+-- ------------------------------------------------------------------ puzzles
+fn door(p: Puzzle, n: Int) -> (Int, Int, Int) { -- the cell behind a door and the side it is on
+  match List.find(p.doors, fn(d) { let (s, _, _) = d; s[0] == n }) {
+    Some((_, s, i)) => (
+      match s { 1 => side_n - 1, 3 => 0, _ => i }, match s { 0 => 0, 2 => side_n - 1, _ => i },
+      s
+    )
+    None => fail("no door " ++ Str.of_char(n))
+  }
+}
+fn pieces(b: Board) -> Int { var n = 0; for m in b.m { if m != 0 { n += 1 } }; n }
+fn open_(t: Table, i: Int) {
+  -- another puzzle, or the free table (-1); what stands on the old one is kept
+  if t.made {
+    if t.stage >= 0 { restore(t) }; Dict.put(t.saved, Str.of_int(t.which), Arr.copy(t.b.m))
+  }
+  t.which = i; t.stage = -1; t.done = []; t.said = ""; t.good = false
+  if i >= 0 { t.b = Light.board(side_n, side_n); t.b.lit = false }
+  else { t.made = false; return () }
+  match Dict.get(t.saved, Str.of_int(i)) {
+    Some(m) => Arr.blit(m, 0, t.b.m, 0, len(m)), None => ()
+  }
+}
+fn restore(t: Table) {
+  if len(t.kept) == len(t.b.m) { Arr.blit(t.kept, 0, t.b.m, 0, len(t.kept)) }
+  t.b.lit = false; t.b.run = 0; t.b.frac = 0.0; Vec.clear(t.b.trail); t.stage = -1
+}
+fn send_(t: Table, p: Puzzle, k: Int) {
+  let l = List.nth(Str.words(p.lights), k); let (x, y, s) = door(p, l[0]); let b = t.b; b.x = x
+  b.y = y; b.d = (s + 2) & 3; b.lit = true; b.ticks = 0; b.frac = 0.0; b.run = 1
+  Vec.clear(b.trail); t.stage = k
+}
+fn ordinal(k: Int) -> String = match k {
+  0 => "first", 1 => "second", 2 => "third", 3 => "fourth", 4 => "fifth", 5 => "sixth"
+  6 => "seventh", _ => "eighth"
+}
+fn arrived(t: Table, p: Puzzle) { -- a light has left the board
+  let b = t.b; let l = List.nth(Str.words(p.lights), t.stage)
+  if l[1] == '?' {
+    t.said = Str.concat([
+      "It came out again, after ", Str.of_int(b.ticks),
+      " cells. It always will. To go round for ever inside, it would have to come back to a place in the same direction, with everything as it was. But then the step before was the same too, and the one before that, back to the door. Every step here has only one past."
+    ])
+    t.good = false; t.done = [false]; t.pause = -1.0
+    return ()
+  }
+  let (x, y, s) = door(p, l[1])
+  let ok = b.x == x + Light.dx(s) && b.y == y + Light.dy(s) && b.d == s; let k = t.stage
+  let total = List.len(Str.words(p.lights))
+  if !ok {
+    t.said =
+      Str.concat(["The ", ordinal(k), " light should have left at ", Str.of_byte(l[1]), "."])
+    t.good = false; t.done = List.append(t.done, [false]); t.pause = -1.0
+    return ()
+  }
+  if p.noticed && k == 0 && List.all(List.range(0, len(b.m)), fn(i) b.m[i] == t.kept[i]) {
+    t.said = "It went the right way, but nothing has noticed it."; t.good = false
+    t.done = [false]; t.pause = -1.0
+    return ()
+  }
+  t.done = List.append(t.done, [true])
+  if k + 1 < total { t.pause = 0.35 } else {
+    let n = pieces(b)
+    let best = match Dict.get(t.solved, p.name) { Some(m) => min(m, n), None => n }
+    Dict.put(t.solved, p.name, best); t.good = true; t.pause = -1.0
+    t.said = Str.concat([
+      "That is it, with ", if n == 1 then "one piece" else Str.of_int(n) ++ " pieces",
+      if n < p.least then ". That is fewer than the search has found!"
+      else if n == p.least then
+        ". A search through all boards of this size found none with fewer."
+      else Str.concat([". It can be done with ", Str.of_int(p.least), "."])
+    ])
+  }
+}
+
+-- ------------------------------------------------------------------ the free table
+fn setup(t: Table, w: Int, h: Int) {
+  t.b = Light.board(w, h); t.made = true; t.b.x = 2; t.b.y = h / 2
+  match Dict.get(t.saved, "-1") {
+    Some(m) if len(m) == w * h => Arr.blit(m, 0, t.b.m, 0, w * h)
+    _ => {
+      if w >= 22 && h >= 14 {
+        place_picture(t, "CNOT true false", (w - 12) / 2, (h - 10) / 2)
+        t.b.y = (h - 10) / 2 + 3
+      }
+    }
+  }
+}
+fn wipe(t: Table) {
+  let b = t.b; Arr.fill(b.m, 0); b.x = 2; b.y = b.h / 2; b.d = 1; b.ticks = 0; b.run = 0
+  b.frac = 0.0; Vec.clear(b.trail)
+}
+fn place_picture(t: Table, src: String, dx: Int, dy: Int) {
+  List.eachi(Light.picture(src), fn(j, r) List.eachi(r, fn(i, m) {
+    if i + dx < t.b.w && j + dy < t.b.h { t.b.m[(j + dy) * t.b.w + i + dx] = m }
+  }))
+}
+var seeds = 0
+fn scatter(t: Table) {
+  wipe(t); seeds += 1; let r = Math.rng(seeds * 31 + 5); let b = t.b
+  for i in 0..len(b.m) { if Math.below(r, 100) < 26 { b.m[i] = 1 + Math.below(r, 10) } }
+  b.m[b.y * b.w + b.x] = 0
+}
+fn put(t: Table, x: Int, y: Int) {
+  let b = t.b; let i = y * b.w + x
+  if t.stage >= 0 { restore(t) }
+  t.said = ""; t.good = false; t.done = []
+  if t.tool == 100 {
+    if t.which >= 0 { return () }
+    if b.x == x && b.y == y { b.d = (b.d + 1) & 3 } else { b.x = x; b.y = y }
+    b.lit = true; b.frac = 0.0; b.run = 0; b.ticks = 0; Vec.clear(b.trail)
+    return ()
+  }
+  let m = b.m[i]
+  b.m[i] = if t.tool == 0 then 0
+    else if m == t.tool then (if t.tool >= 3 then t.tool + 1 else 0)
+    else if t.tool >= 3 && m == t.tool + 1 then 0
+    else t.tool
+}
+
+-- ------------------------------------------------------------------ the place
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let t = table; let room = Desk.share(u, x0, y0, w0, h0, 214.0); let sw = room.side
+  let h = room.h; let aw = w0 - sw - px(u, 40.0); let ah = h - px(u, 40.0)
+  if t.which < 0 && !t.made {
+    let s = px(u, 27.0); setup(t, clamp(trunc(aw / s), 8, 64), clamp(trunc(ah / s), 6, 40))
+  }
+  let b = t.b; let was = b.run; live(u, t)
+  let s = Math.near(fmin(fmin(aw / float(b.w), ah / float(b.h)), px(u, 76.0)))
+  let bx = Math.near(x0 + sw + px(u, 20.0) + (aw - s * float(b.w)) * 0.5)
+  let by = Math.near(y0 + px(u, 20.0) + (ah - s * float(b.h)) * 0.5)
+  Ui.fill(u, x0 + sw, y0, w0 - sw, h, u.t.paper)
+  Ui.clip(u, x0 + sw, y0, w0 - sw, h, fn() Light.draw(u, b, bx, by, s))
+  if t.which >= 0 {
+    let p = List.nth(puzzles, t.which)
+    if was > 0 && b.run == 0 && t.stage >= 0 { arrived(t, p) }
+    if t.pause > 0.0 {
+      u.anim = true; t.pause = t.pause - u.dt
+      if t.pause <= 0.0 && t.stage >= 0 { send_(t, p, t.stage + 1) }
+    }
+    for (n, sd, i) in p.doors {
+      let (cx, cy, _) = door(p, n[0])
+      let ex = bx + s * (float(cx) + 0.5) + float(Light.dx(sd)) * s * 0.78
+      let ey = by + s * (float(cy) + 0.5) + float(Light.dy(sd)) * s * 0.78; ignore(i)
+      Gfx.ring(u.s, ex, ey, px(u, 13.0), px(u, 1.5), u.t.soft, 256)
+      Font.center(u.s, Font.italic, 18.0 * u.k, ex, ey + px(u, 5.5), n, u.t.ink)
+    }
+  }
+  if Ui.over(u, bx, by, s * float(b.w), s * float(b.h)) {
+    let cx = clamp(trunc((u.mx - bx) / s), 0, b.w - 1)
+    let cy = clamp(trunc((u.my - by) / s), 0, b.h - 1); u.cursor = 1; let i = cy * b.w + cx
+    if t.tool > 0 && t.tool < 100 && b.m[i] == 0 {
+      Light.cell(u, bx + s * float(cx), by + s * float(cy), s, t.tool, 0.0, 70)
+    }
+    if u.pressed && !u.used {
+      u.used = true; u.active = 5150; t.hover = i
+      if u.button == 2 { let k = t.tool; t.tool = 0; put(t, cx, cy); t.tool = k }
+      else { put(t, cx, cy) }
+    }
+    else if u.down && u.active == 5150 && i != t.hover {
+      t.hover = i; if t.tool == 0 || (t.tool < 100 && b.m[i] == 0) { put(t, cx, cy) }
+    }
+  }
+  panel(u, t, room.ax, room.ay, room.aw, room.ah)
+}
+fn panel(u: Ui, t: Table, x: Float, y: Float, sw: Float, h: Float) {
+  Ui.fill(u, x, y, sw, h, u.t.panel); Ui.vline(u, x + sw - 1.0, y, h, u.t.line)
+  let pad = px(u, 16.0); let w = sw - 2.0 * pad
+  Ui.scrolled(u, t.sc, 5151, x, y, sw, h, fn(top) {
+    var cy = top + px(u, 14.0); let b = t.b
+    if t.which < 0 {
+      if Ui.button(u, x + pad, cy, if b.run > 0 then "Hold" else "Go", b.run <= 0) {
+        b.run = if b.run > 0 then 0 else 1
+      }
+      if Ui.button(u, x + pad + px(u, 64.0), cy, if b.run < 0 then "Hold" else "Back", false) {
+        b.run = if b.run < 0 then 0 else -1
+      }
+      if Ui.button(u, x + pad + px(u, 128.0), cy, "Step", false) {
+        b.run = 0; b.frac = 0.0; ignore(forth(t)); u.anim = true
+      }
+      cy = cy + px(u, 40.0)
+    } else {
+      let p = List.nth(puzzles, t.which); let busy = t.stage >= 0 && !t.good && t.said == ""
+      if Ui.button(u, x + pad, cy, if busy then "Stop" else "Send the lights", !busy) {
+        if busy { restore(t); t.done = [] }
+        else {
+          if t.stage >= 0 { restore(t) }
+          t.kept = Arr.copy(b.m); t.done = []; t.said = ""; t.good = false; send_(t, p, 0)
+        }
+      }
+      cy = cy + px(u, 40.0)
+    }
+    Ui.label(u, Font.text, 13.0, x + pad, cy + px(u, 13.0), "pace", u.t.faint)
+    t.speed = Ui.slider(u, 5152, x + pad + px(u, 42.0), cy, w - px(u, 42.0), t.speed, 0.0, 1.0)
+    cy = cy + px(u, 32.0)
+    let ts = px(u, 40.0); let gap = px(u, 5.0)
+    List.eachi(
+      if t.which < 0 then [1, 2, 0, 100, 3, 5, 7, 9] else [1, 2, 0, 3, 5, 7, 9],
+      fn(i, k) {
+        let tx = x + pad + (ts + gap) * float(i % 4); let ty = cy + (ts + gap) * float(i / 4)
+        let on = t.tool == k
+        Gfx.round_rect(u.s, tx, ty, ts, ts, px(u, 4.0), if on then u.t.deep else u.t.paper, 256)
+        Ui.rounded_frame(u, tx, ty, ts, ts, px(u, 4.0), if on then u.t.madder else u.t.line)
+        if k == 100 {
+          Gfx.disc(u.s, tx + ts * 0.5, ty + ts * 0.5, ts * 0.24, 0xD9982B, 256)
+          Gfx.disc(u.s, tx + ts * 0.5, ty + ts * 0.5, ts * 0.12, 0xFFFBEE, 256)
+        }
+        else if k == 0 {
+          Font.center(
+            u.s, Font.text, 13.0 * u.k, tx + ts * 0.5, ty + ts * 0.62, "void", u.t.soft
+          )
+        }
+        else { Light.cell(u, tx + ts * 0.1, ty + ts * 0.1, ts * 0.8, k, 0.0, 256) }
+        if Ui.click(u, 5200 + k, tx, ty, ts, ts) { t.tool = k }
+      }
+    )
+    cy = cy + 2.0 * (ts + gap) + px(u, 8.0)
+    if t.which < 0 {
+      cy = Desk.prose(
+        u, Font.text, 13.0, x + pad, cy, w,
+        "Press a cell to put the chosen thing there, once more to swing a vane over, once more to take it away. The light turns when it is pressed.",
+        u.t.faint
+      ) + px(u, 8.0)
+      t.edge = Ui.toggle(u, x + pad, cy, "The edge is a mirror", t.edge); cy = cy + px(u, 30.0)
+      for (l, f) in [
+        ("An empty table", fn() wipe(t)),
+        ("A bit", fn() { wipe(t); place_picture(t, "BIT false", 4, 2); t.b.y = 3 }),
+        ("The gate", fn() { wipe(t); place_picture(t, "CNOT true false", 4, 2); t.b.y = 5 }),
+        ("Anything at all", fn() scatter(t))
+      ] {
+        if Ui.link(
+          u, Font.text, 15.0, x + pad, cy + px(u, 15.0), l, u.t.soft
+        ) { f(); u.again = true }
+        cy = cy + px(u, 22.0)
+      }
+      cy = cy + px(u, 4.0)
+      Ui.label(
+        u, Font.text, 14.0, x + pad, cy + px(u, 14.0), Str.of_int(b.ticks) ++ " ticks",
+        u.t.verdigris
+      )
+      cy = cy + px(u, 26.0)
+    } else {
+      let p = List.nth(puzzles, t.which)
+      cy = Desk.prose(u, Font.text, 15.0, x + pad, cy, w, p.words, u.t.ink) + px(u, 6.0)
+      List.eachi(Str.words(p.lights), fn(k, l) {
+        let st = if k < List.len(t.done) then (if List.nth(t.done, k) then 1 else 2) else 0
+        let s = Str.concat([Str.of_byte(l[0]), " → ", Str.of_byte(l[1]), match st {
+          1 => "  ✓", 2 => "  ✗", _ => ""
+        }])
+        Ui.label(
+          u, Font.italic, 15.0, x + pad + px(u, 58.0) * float(k % 3),
+          cy + px(u, 15.0) + px(u, 21.0) * float(k / 3), s,
+          match st {
+            1 => u.t.verdigris
+            2 => u.t.madder
+            _ => if k == t.stage then u.t.ink else u.t.faint
+          }
+        )
+        ()
+      })
+      cy = cy + px(u, 21.0) * float((List.len(Str.words(p.lights)) + 2) / 3) + px(u, 8.0)
+      if t.said != "" {
+        cy = Desk.prose(
+          u, Font.text, 15.0, x + pad, cy, w, t.said,
+          if t.good then u.t.verdigris else u.t.madder
+        ) + px(u, 8.0)
+      }
+    }
+    Ui.label(u, Font.italic, 14.0, x + pad, cy + px(u, 14.0), "Wishes", u.t.faint)
+    cy = cy + px(u, 24.0)
+    if Ui.link(
+      u, if t.which < 0 then Font.bold else Font.text, 15.0, x + pad, cy + px(u, 14.0),
+      "None: the free table", if t.which < 0 then u.t.ink else u.t.soft
+    ) { open_(t, -1); u.again = true }
+    cy = cy + px(u, 22.0)
+    List.eachi(puzzles, fn(i, p) {
+      let on = i == t.which; let won = Dict.has(t.solved, p.name)
+      if Ui.link(
+        u, if on then Font.bold else Font.text, 15.0, x + pad, cy + px(u, 14.0), p.name,
+        if on then u.t.ink else u.t.soft
+      ) { open_(t, i); u.again = true }
+      if won {
+        Font.right(
+          u.s, Font.text, 14.0 * u.k, x + sw - pad, cy + px(u, 14.0), "✓", u.t.verdigris
+        )
+      }
+      cy = cy + px(u, 22.0)
+    })
+    cy - top + px(u, 20.0)
+  })
+}
+let started = {
+  Shell.register("Table", fn() Shell.Place { title: "The light table", view: view }); true
+}
+test "the table runs backwards" {
+  let t = Table { ..table, b: Light.board(24, 16), which: -1, edge: true, made: true }
+  scatter(t); let m = Arr.copy(t.b.m); let (x, y, d) = (t.b.x, t.b.y, t.b.d)
+  for _ in 0..5000 { ignore(forth(t)) }
+  assert(t.b.ticks == 5000, "the light went out")
+  for _ in 0..5000 { ignore(back(t)) }
+  for i in 0..len(m) { assert(m[i] == t.b.m[i], "matter") }
+  assert(t.b.x == x && t.b.y == y && t.b.d == d, "light")
+}

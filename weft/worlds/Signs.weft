@@ -1,0 +1,568 @@
+-- The sign. How can somebody show that he knows a secret without saying it? Two webs hang on
+-- the wall, the same threads in a different order, taken the same way in the warp and in the
+-- weft. The order is the secret. (After Goldreich, Micali and Wigderson, 1986.) What it takes
+-- to steal it, and what it takes to do without it, is to turn back time.
+import Ui (Ui, px)
+
+let n = 8
+-- a web: n rows of n, 1 where the warp lies on top. An order: for every thread the place it
+-- goes to
+fn under(w: Array<Int>, p: Array<Int>) -> Array<Int> {
+  let r = Arr.raw(n * n, 0)
+  for i in 0..n { for j in 0..n { r[p[i] * n + p[j]] = w[i * n + j] } }
+  r
+}
+fn undo(p: Array<Int>) -> Array<Int> { let r = Arr.raw(n, 0); for i in 0..n { r[p[i]] = i }; r }
+fn before(p: Array<Int>, q: Array<Int>) -> Array<Int> = Arr.init(n, fn(i) q[p[i]])
+fn thrown(r: Math.Rng) -> Array<Int> {
+  let p = Arr.init(n, fn(i) i); var i = n - 1
+  while i > 0 { Arr.swap(p, i, Math.below(r, i + 1)); i -= 1 }
+  p
+}
+fn alike(a: Array<Int>, b: Array<Int>) -> Bool {
+  if len(a) != len(b) { return false }
+  for i in 0..len(a) { if a[i] != b[i] { return false } }
+  true
+}
+fn orders(a: Array<Int>, b: Array<Int>) -> Int { -- how many orders make b out of a?
+  let p = Arr.raw(n, -1); let used = Arr.raw(n, 0)
+  fn go(i: Int) -> Int {
+    if i == n { return 1 }
+    var c = 0
+    for k in 0..n {
+      if used[k] == 0 {
+        var ok = true
+        for j in 0..i { if a[i * n + j] != b[k * n + p[j]] { ok = false } }
+        if ok { used[k] = 1; p[i] = k; c += go(i + 1); used[k] = 0 }
+      }
+    }
+    c
+  }
+  go(0)
+}
+fn draft(r: Math.Rng) -> Array<Int> {
+  -- a web in which no two orders look alike, and no thread gives itself away by being much
+  -- thicker or thinner than others
+  loop {
+    let w = Arr.raw(n * n, 0)
+    for i in 0..n {
+      w[i * n + i] = 1
+      for j in 0..i { let v = Math.below(r, 2); w[i * n + j] = v; w[j * n + i] = v }
+    }
+    var ok = true
+    for i in 0..n {
+      var s = 0; for j in 0..n { s += w[i * n + j] }; if s < 4 || s > 5 { ok = false }
+    }
+    if ok && orders(w, w) == 1 { return w }
+  }
+}
+
+type Round = { web: Array<Int>, asked: Int, answer: Array<Int>, good: Bool }
+type Hall = {
+  -- role: 0 the true one, 1 another one, 2 the visitor
+  mut role: Int, mut a: Array<Int>, mut b: Array<Int>, mut secret: Array<Int>,
+  mut c: Array<Int>, mut dice: Array<Int>, mut from: Int, mut asked: Int,
+  mut answer: Array<Int>, mut good: Bool, mut fly: Float,
+  mut rounds: List<Round>, mut his: List<Round>, mut brought: Array<Int>, mut side: Int,
+  mut joined: Array<Int>, mut join: Float, mut known: Bool, mut coin: Int, mut taken: Bool,
+  note: Edit.Edit, mut seen: Int, sc: Ui.Scroll
+}
+let hall = {
+  let r = Math.rng(23109); let a = draft(r); let p = thrown(r)
+  Hall {
+    role: 0, a: a, b: under(a, p), secret: p, c: #[], dice: #[], from: 0, asked: -1,
+    answer: #[], good: false, fly: 1.0, rounds: [], his: [], brought: #[], side: -1,
+    joined: #[], join: 1.0, known: false, coin: 5, taken: false, note: Edit.new(""), seen: 0,
+    sc: Ui.new_scroll()
+  }
+}
+fn web_of(t: Hall, side: Int) -> Array<Int> = if side == 0 then t.a else t.b
+fn clear(t: Hall) {
+  t.c = #[]; t.asked = -1; t.answer = #[]; t.fly = 1.0; t.joined = #[]; t.join = 1.0
+  t.taken = false
+}
+fn enter(u: Ui, t: Hall, role: Int) {
+  if t.role == 0 && !List.is_empty(t.rounds) { t.his = t.rounds }
+  t.role = role; t.rounds = []; clear(t); t.known = false; t.coin = u.now % 100000 + 7
+  if role == 2 { Out.flag("before you wove") }
+}
+-- a third web is hung up. Whoever does it has to commit himself before he is asked
+fn hang(u: Ui, t: Hall, from: Int) {
+  clear(t); let r = Math.rng(u.now * 31 + trunc(u.time * 1000.0) + List.len(t.rounds))
+  t.dice = thrown(r); t.from = match t.role { 0 => 0, 1 => Math.below(r, 2), _ => from }
+  t.c = under(web_of(t, t.from), t.dice)
+  -- what she asks does not depend on what has been woven
+  if t.role < 2 { Out.flag("before your question") }
+  else { ask(u, t, Math.below(Math.rng(t.coin + 7919 * List.len(t.rounds)), 2)) }
+}
+fn ask(u: Ui, t: Hall, side: Int) {
+  t.asked = side
+  t.answer = match t.role {
+    0 => if side == 0 then t.dice else before(undo(t.secret), t.dice)
+    1 => if side == t.from then t.dice else thrown(Math.rng(u.now + 5))
+    _ => if side == t.from then t.dice else #[]
+  }
+  t.good = len(t.answer) == n && alike(under(web_of(t, side), t.answer), t.c)
+  t.fly = if len(t.answer) == n then 0.0 else 1.0
+}
+fn landed(t: Hall) {
+  t.rounds = [Round { web: t.c, asked: t.asked, answer: t.answer, good: t.good }, ..t.rounds]
+  if t.role == 0 { t.his = t.rounds }
+  else if t.role == 2 { if t.good { Out.flag("before you wove") } }
+}
+fn spoken(p: Array<Int>) -> String =
+  Str.join(List.map(Arr.to_list(p), fn(i) Str.of_int(i + 1)), " ")
+fn heard(s: String) -> Option<(Int, Array<Int>)> {
+  -- an answer brought from another history: which web, and eight places
+  let low = Str.lower(s)
+  let side = if Str.contains(low, "left") then 0
+    else if Str.contains(low, "right") then 1
+    else return None
+  var xs = []
+  for c in low { if c >= '1' && c < '1' + n { xs = [c - '1', ..xs] } }
+  if List.len(xs) != n { return None }
+  let p = Arr.of_list(List.rev(xs))
+  for i in 0..n { if !List.contains(xs, i) { return None } }
+  Some((side, p))
+}
+fn put_together(t: Hall) {
+  -- from the left web to the third, and from there back to the right one
+  let l = if t.asked == 0 then t.answer else t.brought
+  let r = if t.asked == 0 then t.brought else t.answer; t.joined = before(l, undo(r))
+  t.join = 0.0; t.known = false
+}
+
+-- ------------------------------------------------------------------ on the wall
+fn thread_colour(u: Ui, k: Int) -> Int =
+  Gfx.hsv(float(k) / float(n) + 0.02, 0.62, if u.t.night then 0.92 else 0.7)
+let warp_dye = 0xEFE6D2
+let blue = 0x2E4A7D
+let red = 0xA63A28
+fn cloth(u: Ui, x: Float, y: Float, s: Float, w: Array<Int>, weft: Int, name: String) {
+  let k = float(n) * s; let wood = Gfx.mix(0x8A5A34, u.t.paper, 40)
+  for j in 0..n {
+    let a = x + (float(j) + 0.5) * s
+    Ui.fill(u, a - px(u, 0.7), y - s * 0.4, px(u, 1.4), k + s * 0.8, u.t.faint)
+    Gfx.disc(u.s, a, y + k + s * 0.42, s * 0.17, Gfx.mix(0xB9784A, u.t.paper, 30), 256)
+  }
+  Gfx.round_rect(u.s, x - s * 0.5, y - s * 0.55, k + s, s * 0.22, s * 0.1, wood, 256)
+  for i in 0..n {
+    for j in 0..n {
+      let v = w[i * n + j]
+      Web.cell(
+        u, round(x + float(j) * s), round(y + float(i) * s), round(s),
+        if v == 1 then warp_dye else weft, v == 1
+      )
+    }
+  }
+  if name != "" {
+    Font.center(
+      u.s, Font.italic, 15.0 * u.k, x + k * 0.5, y - s * 0.55 - px(u, 9.0), name, u.t.soft
+    )
+  }
+}
+fn strand(
+  u: Ui, x0: Float, y0: Float, x1: Float, y1: Float, m0: Float, m1: Float, c: Int, a: Int
+) {
+  let v = Vec.new()
+  for i in 0..29 {
+    let t = float(i) / 28.0; let q = 1.0 - t
+    Vec.push(v, (q * q * q + 3.0 * q * q * t) * x0 + (3.0 * q * t * t + t * t * t) * x1)
+    Vec.push(v, q * q * q * y0 + 3.0 * q * q * t * m0 + 3.0 * q * t * t * m1 + t * t * t * y1)
+  }
+  Gfx.polyline(u.s, Vec.to_array(v), px(u, 2.2), c, a)
+}
+-- the cells of a web on their way: from the place (x, y), where they stand as they are, to
+-- another place, where they stand in order p
+fn flying(
+  u: Ui, w: Array<Int>, x0: Float, y0: Float, x1: Float, y1: Float, p: Array<Int>, e: Float,
+  s: Float, c0: Int, c1: Int
+) {
+  let c = Gfx.mix(c0, c1, trunc(e * 256.0))
+  for i in 0..n {
+    for j in 0..n {
+      let v = w[i * n + j]; let ax = x0 + float(j) * s; let ay = y0 + float(i) * s
+      let bx = x1 + float(p[j]) * s; let by = y1 + float(p[i]) * s
+      Web.cell(
+        u, round(ax + (bx - ax) * e),
+        round(ay + (by - ay) * e - Math.sin(e * Math.pi) * s * 0.6), round(s),
+        if v == 1 then warp_dye else c, v == 1
+      )
+    }
+  }
+}
+fn wall(u: Ui, t: Hall, x: Float, y: Float, w: Float, h: Float) {
+  let s = Math.near(fmin(w / 36.0, (h - px(u, 34.0)) / 25.0)); let k = s * float(n)
+  let ax = Math.near(x + w * 0.5 - s * 15.5); let bx = Math.near(x + w * 0.5 + s * 7.5)
+  let ay = Math.near(y + px(u, 28.0) + s * 0.6); let cx = Math.near(x + w * 0.5 - s * 4.0)
+  let cy = Math.near(ay + k + s * 7.6); let foot = ay + k + s * 0.6; let roof = cy - s * 0.55
+  fn mid(x: Float, j: Int) -> Float = x + (float(j) + 0.5) * s
+  cloth(u, ax, ay, s, t.a, blue, "the left web")
+  cloth(u, bx, ay, s, t.b, blue, "the right web")
+  if len(t.c) > 0 && !(t.known && t.join >= 1.0) {
+    cloth(u, cx, cy, s, t.c, red, "")
+    fn lines(p: Array<Int>, side: Int, a: Int) {
+      let ox = if side == 0 then ax else bx
+      for i in 0..n {
+        strand(
+          u, mid(ox, i), foot, mid(cx, p[i]), roof, (foot + roof) * 0.5 + s,
+          (foot + roof) * 0.5 - s, thread_colour(u, p[i]), a
+        )
+      }
+    }
+    if len(t.answer) == n { lines(t.answer, t.asked, trunc(fmin(1.0, t.fly * 2.0) * 256.0)) }
+    if len(t.brought) == n && t.side != t.asked && t.role == 0 {
+      lines(t.brought, t.side, if len(t.joined) > 0 then 256 else 150)
+    }
+    if t.fly < 1.0 {
+      let ox = if t.asked == 0 then ax else bx
+      flying(u, web_of(t, t.asked), ox, ay, cx, cy, t.answer, Math.smooth(t.fly), s, blue, red)
+    }
+    else if len(t.answer) == n {
+      let r = under(web_of(t, t.asked), t.answer)
+      for i in 0..n * n {
+        if r[i] != t.c[i] {
+          Gfx.disc(
+            u.s, cx + (float(i % n) + 0.5) * s, cy + (float(i / n) + 0.5) * s, s * 0.22,
+            0xFFD34A, 256
+          )
+        }
+      }
+      Font.center(
+        u.s, Font.text, 17.0 * u.k, cx + k * 0.5, cy + k + s * 1.25,
+        if t.good then "it fits" else "it does not fit",
+        if t.good then u.t.verdigris else u.t.madder
+      )
+    }
+  }
+  if len(t.joined) == n {
+    let e = t.join
+    if e < 1.0 {
+      let l = if t.asked == 0 then t.answer else t.brought
+      if e < 0.5 { flying(u, t.a, ax, ay, cx, cy, l, Math.smooth(e * 2.0), s, blue, red) }
+      else {
+        flying(
+          u, under(t.a, l), cx, cy, bx, ay, before(undo(l), t.joined),
+          Math.smooth(e * 2.0 - 1.0), s, red, blue
+        )
+      }
+    }
+    else if t.known {
+      for i in 0..n {
+        let deep = foot + s * (2.5 + 0.7 * float(i))
+        strand(
+          u, mid(ax, i), foot, mid(bx, t.joined[i]), foot, deep, deep, thread_colour(u, i), 256
+        )
+      }
+      Font.center(
+        u.s, Font.text, 17.0 * u.k, x + w * 0.5, foot + s * 9.5,
+        "this is the secret: " ++ spoken(t.joined), u.t.ink
+      )
+    }
+    else {
+      Font.center(
+        u.s, Font.text, 17.0 * u.k, x + w * 0.5, ay + k * 0.5, "it does not fit", u.t.madder
+      )
+    }
+  }
+}
+fn small(u: Ui, x: Float, y: Float, s: Int, r: Round) {
+  for i in 0..n {
+    for j in 0..n {
+      Gfx.rect(
+        u.s, round(x) + j * s, round(y) + i * s, s, s,
+        if r.web[i * n + j] == 1 then warp_dye else red
+      )
+    }
+  }
+  Ui.label(
+    u, Font.text, 12.0, x, y + float(n * s) + px(u, 13.0),
+    Str.concat([if r.asked == 0 then "left " else "right ", if r.good then "✓" else "✗"]),
+    if r.good then u.t.soft else u.t.madder
+  )
+  ()
+}
+fn record(u: Ui, x: Float, y: Float, w: Float, name: String, rs: List<Round>) {
+  let s = max(3, round(px(u, 4.4))); let step = float(n * s) + px(u, 14.0)
+  Ui.label(u, Font.italic, 13.5, x, y + px(u, 20.0), name, u.t.faint)
+  List.eachi(List.take(List.rev(List.take(rs, trunc((w - px(u, 120.0)) / step))), 24), fn(i, r)
+    small(u, x + px(u, 120.0) + step * float(i), y, s, r)
+  )
+}
+
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let t = hall; let room = Desk.share(u, x0, y0, w0, h0, 292.0); let h = room.h
+  if u.kind == 22 {
+    if t.fly < 1.0 {
+      t.fly = fmin(1.0, t.fly + u.dt / 1.7); if t.fly >= 1.0 { landed(t); u.again = true }
+    }
+    if t.join < 1.0 {
+      t.join = fmin(1.0, t.join + u.dt / 3.0)
+      if t.join >= 1.0 { t.known = alike(under(t.a, t.joined), t.b) }
+    }
+  }
+  if t.fly < 1.0 || t.join < 1.0 { u.anim = true }
+  let x = room.x; let w = room.w; Ui.fill(u, x, y0, w, h, u.t.paper)
+  let two = t.role == 2 && !List.is_empty(t.his); let low = px(u, if two then 128.0 else 72.0)
+  wall(u, t, x, y0, w, h - low)
+  let rx = x + px(u, 24.0); let ry = y0 + h - low + px(u, 6.0)
+  if two {
+    record(u, rx, ry, w - px(u, 40.0), "what he left", t.his)
+    record(u, rx, ry + px(u, 58.0), w - px(u, 40.0), "what you left", t.rounds)
+  }
+  else if !List.is_empty(t.rounds) {
+    record(u, rx, ry, w - px(u, 40.0), "seen so far", t.rounds)
+  }
+  panel(u, t, room.ax, room.ay, room.aw, room.ah)
+}
+fn count_word(k: Int) -> String = match k {
+  1 => "once", 2 => "twice", 3 => "three times", 4 => "four times", 5 => "five times"
+  6 => "six times", _ => Str.of_int(k) ++ " times"
+}
+fn panel(u: Ui, t: Hall, x: Float, y: Float, sw: Float, h: Float) {
+  Ui.fill(u, x, y, sw, h, u.t.panel); Ui.vline(u, x + sw - 1.0, y, h, u.t.line)
+  let pad = px(u, 16.0); let w = sw - 2.0 * pad
+  Ui.scrolled(u, t.sc, 8001, x, y, sw, h, fn(top) {
+    var cy = top + px(u, 12.0)
+    fn say(s: String, c: Int) {
+      cy = Desk.prose(u, Font.text, 15.0, x + pad, cy, w, s, c) + px(u, 9.0)
+    }
+    fn press(s: String, main: Bool) -> Bool {
+      let r = Ui.button(u, x + pad, cy, s, main); cy = cy + px(u, 36.0); r
+    }
+    fn lead(s: String, to: String) {
+      if Ui.link(u, Font.text, 15.0, x + pad, cy + px(u, 15.0), s, u.t.indigo) { Shell.go(to) }
+      cy = cy + px(u, 25.0)
+    }
+    var rx = x + pad
+    List.eachi(["The stranger", "Another one", "You yourself"], fn(i, s) {
+      let on = i == t.role
+      if Ui.link(
+        u, if on then Font.bold else Font.text, 14.5, rx, cy + px(u, 15.0), s,
+        if on then u.t.ink else u.t.soft
+      ) { if !on { enter(u, t, i) } }
+      rx = rx + Ui.measure(u, if on then Font.bold else Font.text, 14.5, s) + px(u, 13.0)
+    })
+    cy = cy + px(u, 30.0)
+    let passed = List.len(List.filter(t.rounds, fn(r) r.good)); let begun = len(t.c) > 0
+    let done = begun && t.asked >= 0 && t.fly >= 1.0
+    if !begun && passed == 0 { match t.role {
+      0 => {
+        cy = Desk.prose(
+          u, Font.italic, 15.5, x + pad, cy, w,
+          "“For we have signs that we two know, and that are hidden from others.”", u.t.ink
+        ) + px(u, 8.0)
+        say(
+          "A stranger says that he is Odysseus. To be sure, Penelope would have to ask him for their secret. But if he says it aloud, everybody in the hall knows it too.",
+          u.t.soft
+        )
+        say(
+          "Let the secret be this. The two webs are the same threads, only in another order, taken the same way in the warp and in the weft. Everybody can see both of them. But which order makes the right one out of the left one, only he and she know.",
+          u.t.soft
+        )
+        say("He can show that he knows it, and give nothing away. Be Penelope.", u.t.soft)
+      }
+      1 => say(
+        "Another man comes and says the same. He does not know the secret and trusts his luck: he guesses beforehand what he will be asked. Find him out.",
+        u.t.soft
+      )
+      _ => {
+        say(
+          "Now be the stranger yourself. You do not know the secret. But you can do what no stranger ever could: turn back time.",
+          u.t.soft
+        )
+        say(
+          "Make a third web out of one of the two. If she asks for the other one, pull the thread of time back to the flag, and weave it differently.",
+          u.t.soft
+        )
+      }
+    } }
+    if done && t.role < 2 && len(t.joined) == 0 {
+      if t.good {
+        say(
+          if passed <= 1 then
+            "It fits. If he did not know the secret, he could have prepared himself for one of the two questions, but not for both. So he had one chance in two."
+          else Str.concat([
+            "It fits again, ", count_word(passed), " now. By luck alone this happens once in ",
+            Str.of_int(1 << passed), "."
+          ]),
+          u.t.verdigris
+        )
+        if t.role == 0 && passed == 1 {
+          say(
+            "Have you learned the secret? You have seen how a web becomes the third one. But that is only dice; you could have thrown them yourself.",
+            u.t.soft
+          )
+        }
+      }
+      else {
+        say(
+          "It does not fit. He had made his web out of the other one, and hoped that you would ask for that. Throw him out.",
+          u.t.madder
+        )
+        say(
+          "Or turn back to the flag and ask him the other thing. That one he can answer. But not both.",
+          u.t.soft
+        )
+      }
+    }
+    if t.role < 2 {
+      if begun && t.asked < 0 {
+        say(
+          "He has thrown dice for a new order and woven the threads in it. Now ask him one thing, whichever you like:",
+          u.t.ink
+        )
+        if press("How does the left web become this?", true) { ask(u, t, 0) }
+        if press("How does the right web become this?", true) { ask(u, t, 1) }
+      }
+      else if t.fly >= 1.0 && t.join >= 1.0 && !t.known {
+        if press(
+          if passed == 0 && !begun then "Let him weave a third web"
+          else "Let him weave another one",
+          !done || passed < 2
+        ) { hang(u, t, 0) }
+      }
+    } else {
+      if !begun || done && t.good {
+        if done {
+          say(
+            Str.concat([
+              "She asked how the ", if t.asked == 0 then "left" else "right",
+              " web becomes this one. You had made it out of that one. ",
+              if passed > 1 then Str.concat(["You have passed ", count_word(passed), "."])
+              else ""
+            ]),
+            u.t.verdigris
+          )
+        }
+        if passed >= 4 {
+          say(
+            "And you know nothing at all. Look at what is left of it: webs, questions, answers that fit. What the true one leaves behind looks just the same.",
+            u.t.ink
+          )
+          say(
+            "So such a record proves nothing to anybody who was not there. And for the same reason it betrays nothing: whatever can be read out of it could have been thrown with dice.",
+            u.t.ink
+          )
+          lead("This is a theorem", "warp:signs#nobody_can_tell")
+        }
+        if press("Weave one out of the left web", true) { hang(u, t, 0) }
+        if press("Weave one out of the right web", true) { hang(u, t, 1) }
+      }
+      else if done {
+        say(
+          Str.concat([
+            "She asks how the ", if t.asked == 0 then "left" else "right",
+            " web becomes this one. But you have made it out of the other one, and have no answer. They throw you out."
+          ]),
+          u.t.madder
+        )
+        say(
+          "Pull the thread of time back, to the flag “before you wove”. It lies at the lower edge of the window.",
+          u.t.ink
+        )
+      }
+    }
+    -- what nobody else can do
+    if t.role == 0 && done && t.good && len(t.joined) == 0 {
+      cy = cy + px(u, 4.0); Ui.hline(u, x + pad, cy, w, u.t.line); cy = cy + px(u, 10.0)
+      if len(t.brought) == n && t.side != t.asked {
+        say(
+          "You have both answers now, for one and the same web. Follow a thread from the left web down to the third, and up again to the right one.",
+          u.t.ink
+        )
+        if press("Put the two together", true) { put_together(t) }
+      }
+      else {
+        say(
+          "You can do what nobody else in this hall can do. Take this answer with you. Pull the thread of time at the lower edge of the window back to the flag, to the moment before your question. And ask him the other thing.",
+          u.t.ink
+        )
+        if press("Take this answer with you", false) {
+          t.taken = true
+          Out.copy(Str.concat([
+            "the ", if t.asked == 0 then "left" else "right", " web becomes it so: ",
+            spoken(t.answer)
+          ]))
+        }
+        if t.taken {
+          say(
+            "It is on your clipboard now. That lies outside of this world, where its time does not reach.",
+            u.t.verdigris
+          )
+        }
+      }
+    }
+    if t.role == 0 && begun && len(t.joined) == 0 {
+      cy = Desk.prose(
+        u, Font.text, 13.0, x + pad, cy, w,
+        "What you bring from another history (paste it here):", u.t.faint
+      ) + px(u, 2.0)
+      t.note.gutter = false; t.note.size = 12.5
+      Ui.fill(u, x + pad, cy, w, px(u, 38.0), u.t.paper)
+      if u.focus == 0 { u.focus = t.note.id }
+      Edit.view(u, t.note, x + pad, cy, w, px(u, 38.0)); cy = cy + px(u, 46.0)
+      if t.note.version != t.seen {
+        t.seen = t.note.version
+        match heard(Edit.text(t.note)) {
+          Some((s, p)) => { t.side = s; t.brought = p; u.again = true }
+          None => { t.brought = #[]; t.side = -1 }
+        }
+      }
+    }
+    if len(t.joined) == n && t.join >= 1.0 {
+      if t.known {
+        say(
+          "Now you know the secret, and nobody has told it to you. He will never find out: in the history in which he lives you have asked him only once.",
+          u.t.verdigris
+        )
+        say(
+          "Whoever can answer both questions has the secret in his hands. That is why he must really know it, and why one must never answer twice for the same web.",
+          u.t.soft
+        )
+        lead("This is a theorem", "warp:signs#two_answers_give_the_secret")
+        lead("How she knew him", "world:Singer#9")
+        if press("Begin again", false) {
+          t.brought = #[]; t.side = -1; Edit.set_text(t.note, ""); enter(u, t, 0)
+        }
+      }
+      else {
+        say(
+          "These two do not belong together. Perhaps you went back too far, and he has woven a different web since.",
+          u.t.madder
+        )
+        if press("Try again", false) {
+          t.joined = #[]; t.brought = #[]; t.side = -1; Edit.set_text(t.note, "")
+        }
+      }
+    }
+    cy = cy + px(u, 6.0); lead("More about signs", "signs"); cy - top + px(u, 14.0)
+  })
+}
+-- for the photograph: a third web, and how the left one becomes it
+fn posed() -> fn() -> () {
+  let t = hall
+  if len(t.c) > 0 { return fn() () }
+  t.dice = thrown(Math.rng(23110)); t.c = under(t.a, t.dice); t.asked = 0; t.answer = t.dice
+  t.good = true; t.fly = 1.0
+  fn() clear(t)
+}
+let started = {
+  Shell.register("Signs", fn() Shell.Place { title: "The sign", view: view }); true
+}
+
+test "two answers give the secret" {
+  let r = Math.rng(7)
+  for _ in 0..20 {
+    let a = draft(r); let p = thrown(r); let b = under(a, p)
+    assert(orders(a, b) == 1, "the secret is not the only one"); let d = thrown(r)
+    let c = under(a, d); let left = d; let right = before(undo(p), d)
+    assert(
+      alike(under(a, left), c) && alike(under(b, right), c), "an honest answer does not fit"
+    )
+    assert(alike(before(left, undo(right)), p), "the secret does not come out")
+    match heard("the right web becomes it so: " ++ spoken(right)) {
+      Some((s, q)) => assert(s == 1 && alike(q, right), "misheard"), None => fail("not heard")
+    }
+  }
+}

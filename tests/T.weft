@@ -1,0 +1,43 @@
+import List (map, fold)
+type Shape = Circle(Float) | Rect(Float, Float) | Dot
+type P = { x: Int, mut y: Int, name: String }
+fn say(s: String) { @sys(1, s) }
+fn fib(n: Int) -> Int = if n < 2 then n else fib(n - 1) + fib(n - 2)
+fn area(s) = match s { Circle(r) => 3.0 * r * r, Rect(w, h) => w * h, Dot => 0.0 }
+fn collatz(n) { var c = 0; var x = n; while x != 1 { x = if x % 2 == 0 then x / 2 else 3 * x + 1; c += 1 }; c }
+fn classify(n) = match n { 0 => "zero", 1 | 2 | 3 => "small", 4..=9 => "medium", -1 => "minus one", _ => "large" }
+fn counter() { var n = 0; fn() { n += 1; n } }
+fn sieve(n: Int) -> Int {
+  let a = Arr.make(n, true); var c = 0
+  for i in 2..n { if a[i] { c += 1; var j = i * i; while j < n { a[j] = false; j += i } } }
+  c
+}
+fn run() {
+  say("hello from inside")
+  say("fib 20 = ${fib(20)}")
+  say("areas ${area(Circle(2.0))} ${area(Rect(1.5, 4.0))} ${area(Dot)}")
+  say("collatz 27 = ${collatz(27)}")
+  for i in [0, 1, 3, 7, 10, -1] { say("${i} is ${classify(i)}") }
+  let c = counter(); c(); c(); say("counter ${c()}")
+  let p = P { x: 3, y: 4, name: "pat" }; p.y = p.x * 10
+  say("record ${p} ${P { ..p, x: 9 }}")
+  say("list ${map([1, 2, 3], fn(x) x * x)} ${List.sort([5, 2, 9, 1], fn(a, b) a <= b)}")
+  say("sieve ${sieve(10000)}")
+  say("opts ${Some((1, "two", [3.5]))} ${Circle(1.25)} ${#[1, 2]}")
+  say("floats ${0.1 + 0.2} ${1.0 / 3.0} ${1.0e30} ${123456.789} ${-0.00012} ${100.0}")
+  say(match attempt(fn() { if fib(5) == 5 { fail("caught it") }; 1 }) { Ok(_) => "no", Err(e) => e })
+  say(match attempt(fn() Str.sub("abc", 2, 5)) { Ok(_) => "no", Err(e) => e })
+  let d = Dict.new(); for i in 0..1000 { Dict.put(d, "k${i}", i * i) }
+  say("dict ${or_else(Dict.get(d, "k999"), -1)} ${Dict.size(d)} ${"abc" < "abd"} ${"x" == "x"}")
+  say(Str.join(Str.split("a,b,,c", ','), "|") ++ " " ++ Str.replace("one two two", "two", "2") ++ " " ++ Str.hex(48879, 6))
+  say("fixed ${Str.fixed(3.14159, 2)} ${Str.fixed(-2.5, 0)} ${Str.fixed(0.999, 2)} mod ${mod(-7, 3)} ${-7 % 3} ${fdiv(-7, 3)}")
+}
+fn churn(n: Int) -> Int { -- allocate a lot, keep a little
+  var keep = []; var s = 0
+  for i in 0..n { let xs = List.range(0, 100); s += fold(xs, 0, fn(a, b) a + b); if i % 1000 == 0 { keep = [xs, ..keep] } }
+  for k in keep { s += List.len(k) }
+  s
+}
+fn gcs() = Gc.count
+test "loop counters do not disturb their start" { let a = 0; let b = 3; var n = 0; for i in a..b { n += i }; assert(a == 0 && n == 3, "a is ${a}, n is ${n}"); for (p, q) in [(1, 4)] { for i in p..q { n += i }; assert(p == 1 && n == 9, "p is ${p}") } }
+test "arithmetic" { assert(1 + 1 == 2, "one and one") }

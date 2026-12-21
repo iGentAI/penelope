@@ -1,0 +1,241 @@
+-- The law of this universe, and what follows from it.
+--
+-- Light moves one cell at a time. Through the void it goes straight. A mirror turns it
+-- aside. A vane sits on a stem and points to one side: light on the stem leaves by the side
+-- the vane points to, and if it came from the foot, the vane swings over.
+
+inductive Dir
+| north | east | south | west
+
+inductive Matter
+| void
+| slash
+| backslash
+| vane (head : Dir) (swung : Bool)
+
+-- one quarter turn with the clock, one against it, and half a turn
+def Dir.next : Dir → Dir
+| north => east
+| east => south
+| south => west
+| west => north
+def Dir.prev (d : Dir) : Dir := d.next.next.next
+def Dir.opp (d : Dir) : Dir := d.next.next
+def Dir.same : Dir → Dir → Bool
+| north, north => true
+| east, east => true
+| south, south => true
+| west, west => true
+| _, _ => false
+
+-- the mirrors / and \
+def Dir.by_slash : Dir → Dir
+| north => east
+| east => north
+| south => west
+| west => south
+def Dir.by_backslash : Dir → Dir
+| north => west
+| east => south
+| south => east
+| west => north
+
+-- the side a vane points to
+def side (head : Dir) (swung : Bool) : Dir := if swung then head.prev else head.next
+
+-- The law: what light moving in direction d does with the matter it meets, and what the
+-- matter does with the light.
+def meet : Matter → Dir → Matter × Dir
+| void, d => (void, d)
+| slash, d => (slash, d.by_slash)
+| backslash, d => (backslash, d.by_backslash)
+| vane h s, d =>
+  if d.opp.same h then (vane h s, side h s)
+  else if d.same h then (vane h (!s), side h s)
+  else if d.opp.same (side h s) then (vane h s, h)
+  else (vane h (!s), h.opp)
+
+@[simp] theorem Dir.opp_opp (d : Dir) : d.opp.opp = d := by cases d <;> rfl
+
+-- Send the light back after it has met something, and it undoes what it did. All forty-four
+-- cases, one by one.
+theorem law_reversible (m : Matter) (d : Dir) :
+    meet (meet m d).1 (meet m d).2.opp = (m, d.opp) := by
+  cases m with
+  | void => cases d <;> rfl
+  | slash => cases d <;> rfl
+  | backslash => cases d <;> rfl
+  | vane h s => cases h <;> cases s <;> cases d <;> rfl
+
+-- ------------------------------------------------------------------ the plane
+-- Whole numbers: 0 1 2 ... and -1 -2 -3 ...
+inductive Int
+| pos (n : Nat)
+| neg (n : Nat)
+def Int.succ : Int → Int
+| pos n => pos (n + 1)
+| neg 0 => pos 0
+| neg (n + 1) => neg n
+def Int.pred : Int → Int
+| pos 0 => neg 0
+| pos (n + 1) => pos n
+| neg n => neg (n + 1)
+@[simp] theorem Int.succ_pred (n : Int) : n.pred.succ = n := by
+  cases n with
+  | pos n => cases n <;> rfl
+  | neg n => rfl
+@[simp] theorem Int.pred_succ (n : Int) : n.succ.pred = n := by
+  cases n with
+  | pos n => rfl
+  | neg n => cases n <;> rfl
+
+def Nat.same : Nat → Nat → Bool
+| 0, 0 => true
+| succ n, succ m => Nat.same n m
+| 0, succ _ => false
+| succ _, 0 => false
+theorem Nat.same_refl (n : Nat) : n.same n = true := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp [ih]
+theorem Nat.eq_of_same {n m : Nat} (h : n.same m = true) : n = m := by
+  induction n generalizing m with
+  | zero =>
+    cases m with
+    | zero => rfl
+    | succ m => contradiction
+  | succ n ih =>
+    cases m with
+    | zero => contradiction
+    | succ m => rw [ih h]
+def Int.same : Int → Int → Bool
+| pos n, pos m => n.same m
+| neg n, neg m => n.same m
+| pos _, neg _ => false
+| neg _, pos _ => false
+theorem Int.same_refl (n : Int) : n.same n = true := by
+  cases n with
+  | pos n => exact Nat.same_refl n
+  | neg n => exact Nat.same_refl n
+theorem Int.eq_of_same {n m : Int} (h : n.same m = true) : n = m := by
+  cases n with
+  | pos n =>
+    cases m with
+    | pos m => rw [Nat.eq_of_same h]
+    | neg m => contradiction
+  | neg n =>
+    cases m with
+    | pos m => contradiction
+    | neg m => rw [Nat.eq_of_same h]
+
+-- a place in the plane; y grows downwards
+structure Place where
+  x : Int
+  y : Int
+def Place.same (p q : Place) : Bool := p.x.same q.x && p.y.same q.y
+def Place.go (p : Place) : Dir → Place
+| north => ⟨p.x, p.y.pred⟩
+| east => ⟨p.x.succ, p.y⟩
+| south => ⟨p.x, p.y.succ⟩
+| west => ⟨p.x.pred, p.y⟩
+-- a step and the step back lead home
+@[simp] theorem Place.go_back (p : Place) (d : Dir) : (p.go d).go d.opp = p := by
+  cases p with
+  | mk x y => cases d <;> simp [Place.go, Dir.opp]
+@[simp] theorem Place.same_refl (p : Place) : p.same p = true := by
+  cases p with
+  | mk x y => simp [Place.same, Int.same_refl]
+theorem Place.eq_of_same {p q : Place} (h : p.same q = true) : p = q := by
+  cases p with
+  | mk a b =>
+    cases q with
+    | mk c d =>
+      simp [Place.same] at h
+      cases hx : a.same c with
+      | false => rw [hx] at h; contradiction
+      | true =>
+        rw [hx] at h
+        rw [Int.eq_of_same hx, Int.eq_of_same h]
+
+-- ------------------------------------------------------------------ worlds
+-- What lies where, and one light: the cell it is about to enter and the direction it moves
+-- in.
+structure World where
+  matter : Place → Matter
+  light : Place
+  dir : Dir
+
+def put (f : Place → Matter) (p : Place) (m : Matter) :
+    Place → Matter := fun q => if q.same p then m else f q
+@[simp] theorem put_here (f : Place → Matter) (p : Place) (m : Matter) :
+    put f p m p = m := by simp [put]
+-- putting back what was there leaves everything as it was
+@[simp] theorem put_back (f : Place → Matter) (p : Place) (m : Matter) :
+    put (put f p m) p (f p) = f := by
+  funext q
+  cases h : q.same p with
+  | false => simp [put, h]
+  | true => simp [put, h, Place.eq_of_same h]
+
+-- One tick: the light meets what lies in the cell, then moves on.
+def step (w : World) : World :=
+  let r := meet (w.matter w.light) w.dir
+  ⟨put w.matter w.light r.1, w.light.go r.2, r.2⟩
+
+-- A flat mirror in front of the light: it goes back the way it came.
+def World.turn (w : World) : World := ⟨w.matter, w.light.go w.dir.opp, w.dir.opp⟩
+
+@[simp] theorem turn_turn (w : World) : w.turn.turn = w := by
+  cases w with
+  | mk f p d =>
+    have h : (p.go d.opp).go d = p := by
+      have k := Place.go_back p d.opp
+      simp at k
+      exact k
+    simp [World.turn, h]
+
+-- Turn the light around, let one tick pass, turn it again: that tick has not happened.
+theorem step_undone (w : World) : (step (step w).turn).turn = w := by
+  cases w with
+  | mk f p d =>
+    have h := law_reversible (f p) d
+    have k : (p.go d.opp).go d = p := by
+      have k := Place.go_back p d.opp
+      simp at k
+      exact k
+    simp [step, World.turn, h, k]
+
+def steps : Nat → World → World
+| 0, w => w
+| n + 1, w => steps n (step w)
+theorem steps_succ (n : Nat) (w : World) : steps (n + 1) w = step (steps n w) := by
+  induction n generalizing w with
+  | zero => rfl
+  | succ n ih => exact ih (step w)
+
+-- However long the light has been at work: a mirror in front of it, and all of it
+-- un-happens.
+theorem everything_can_be_unwoven (n : Nat) (w : World) :
+    (steps n (steps n w).turn).turn = w := by
+  induction n generalizing w with
+  | zero => simp [steps]
+  | succ n ih =>
+    have h : step (steps n (step w)).turn = (steps n w).turn := by
+      have e : steps n (step w) = step (steps n w) := steps_succ n w
+      have k := congrArg World.turn (step_undone (steps n w))
+      rw [turn_turn] at k
+      rw [e]
+      exact k
+    show (steps n (step (steps n (step w)).turn)).turn = w
+    rw [h]
+    exact ih w
+
+-- No two pasts lead to the same present.
+theorem one_past {v w : World} (h : step v = step w) : v = w := by
+  rw [← step_undone v, h, step_undone]
+
+-- A world that rests has always rested. This is why the machine here cannot simply stop:
+-- when it has nothing to do it weaves empty rows into the Cloth instead.
+theorem no_coming_to_rest {v w : World} (rest : step w = w) (h : step v = w) : v = w := by
+  apply one_past
+  rw [h, rest]

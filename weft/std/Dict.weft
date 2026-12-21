@@ -1,0 +1,42 @@
+-- Mutable hash tables with string keys (open addressing, insertion order kept).
+
+type Dict<v> = { mut n: Int, mut idx: Array<Int>, mut keys: Array<String>, mut vals: Array<v> }
+
+fn new() -> Dict<v> =
+  Dict { n: 0, idx: Arr.raw(16, -1), keys: Arr.make(8, ""), vals: Arr.make(8, @cast(0)) }
+
+fn slot(d: Dict<v>, k: String) -> Int {
+  -- position in idx holding k, or the free position for it
+  let m = len(d.idx) - 1
+  let h = Str.hash(k)
+  var i = (h ^ (h >> 15)) & m
+  loop {
+    let j = d.idx[i]
+    if j < 0 || d.keys[j] == k { return i }
+    i = (i + 1) & m
+  }
+}
+fn find(d: Dict<v>, k: String) -> Int = d.idx[slot(d, k)]
+fn has(d: Dict<v>, k: String) -> Bool = find(d, k) >= 0
+fn get(d: Dict<v>, k: String) -> Option<v> {
+  let j = find(d, k); if j < 0 then None else Some(d.vals[j])
+}
+fn grow(d: Dict<v>) {
+  let m = len(d.keys)
+  let ks = Arr.make(2 * m, ""); let vs = Arr.make(2 * m, @cast(0))
+  Arr.blit(d.keys, 0, ks, 0, m); Arr.blit(d.vals, 0, vs, 0, m)
+  d.keys = ks; d.vals = vs
+  d.idx = Arr.raw(4 * m, -1)
+  for j in 0..d.n { d.idx[slot(d, ks[j])] = j }
+}
+fn put(d: Dict<v>, k: String, x: v) {
+  let i = slot(d, k); let j = d.idx[i]
+  if j >= 0 { d.vals[j] = x }
+  else {
+    if d.n == len(d.keys) { grow(d); put(d, k, x) }
+    else { d.idx[i] = d.n; d.keys[d.n] = k; d.vals[d.n] = x; d.n = d.n + 1 }
+  }
+}
+fn size(d: Dict<v>) -> Int = d.n
+fn keys(d: Dict<v>) -> List<String> = List.map(List.range(0, d.n), fn(i) d.keys[i])
+fn each(d: Dict<v>, f: fn(String, v) -> b) { for i in 0..d.n { f(d.keys[i], d.vals[i]) } }

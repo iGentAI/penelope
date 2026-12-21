@@ -1,0 +1,149 @@
+-- The ladder: twenty-four theorems without proofs. Every `sorry` is a place
+-- where you have to put something better.
+--
+-- Put the caret behind `by`, and look to the right. There you see what is known,
+-- and behind the ⊢ what is to be proved. Write a step, go to the next line, and
+-- look again. When the bar on the left turns green, you are one rung higher.
+-- Nothing can go wrong here: a proof is right or it is not, and the kernel
+-- says which.
+
+-- ---------------------------------------------------------- and, or, not
+-- h is the name of what is known.
+-- Try:  exact h
+theorem rung_1 (p : Prop) (h : p) : p := by
+  sorry
+
+-- To prove "and" one has to prove both.
+-- Try:  constructor   and below it  · exact h   and so on.  (Write \. for the dot)
+theorem rung_2 (p q : Prop) (h : p) (k : q) : p ∧ q := by
+  sorry
+
+-- Whoever knows both, knows each of them: h.left and h.right.
+theorem rung_3 (p q : Prop) (h : p ∧ q) : q := by
+  sorry
+
+-- To prove "if p, then ..." one may assume p.
+-- Try:  intro h
+theorem rung_4 (p q : Prop) : p → q → p := by
+  sorry
+
+-- If r is to be proved, and k says that q leads to r, it is enough to prove q.
+-- Try:  apply k      (but first take in p)
+theorem rung_5 (p q r : Prop) (h : p → q) (k : q → r) : p → r := by
+  sorry
+
+-- One of two holds, but which? Look at both cases:
+--   cases h with
+--   | inl x => ...
+--   | inr y => ...
+-- Whoever has to prove "or" may choose:  left  or  right.
+theorem rung_6 (p q : Prop) (h : p ∨ q) : q ∨ p := by
+  sorry
+
+-- ¬p means: p leads to something false. So this begins with  intro, too.
+-- A pair can be taken apart at once:  intro ⟨h, n⟩      (Write \< and \>)
+theorem rung_7 (p : Prop) : ¬(p ∧ ¬p) := by
+  sorry
+
+theorem rung_8 (p q : Prop) (h : p → q) (n : ¬q) : ¬p := by
+  sorry
+
+-- Everything so far, in one.
+theorem rung_9 (p q r : Prop) : p ∧ (q ∨ r) → (p ∧ q) ∨ (p ∧ r) := by
+  sorry
+
+-- ---------------------------------------------------------- all, and some
+-- Somewhere there is an x with both.
+-- Try:  obtain ⟨x, px, qx⟩ := h   and then  exact ⟨x, qx⟩
+theorem rung_10 (P Q : A → Prop) (h : ∃ x, P x ∧ Q x) : ∃ x, Q x := by
+  sorry
+
+-- If one key fits all doors, there is a key for every door.
+-- (The other way round it does not follow.)
+theorem rung_11 (R : A → B → Prop) (h : ∃ x, ∀ y, R x y) : ∀ y, ∃ x, R x y := by
+  sorry
+
+-- ---------------------------------------------------------- equations
+-- With h : a = b one can write b for a in the goal:  rw [h]
+-- and a for b:  rw [← h]
+theorem rung_12 (a b c : A) (h : a = b) (k : b = c) : a = c := by
+  sorry
+
+theorem rung_13 (f : Nat → Nat) (a b : Nat) (h : a = b) : f (f a) = f (f b) := by
+  sorry
+
+-- Sums and products can be put in order by themselves:  ring
+theorem rung_14 (a b c : Nat) : a + b + c = c + b + a := by
+  sorry
+
+-- `succ a` is the number after a. If the numbers after a and b are the same,
+-- so are a and b:  injection h with e
+theorem rung_15 (a b : Nat) (h : succ a = succ b) : b = a := by
+  sorry
+
+-- ---------------------------------------------------------- one after the other
+-- What holds for zero, and with every number for the next one, holds for all:
+--   induction n with
+--   | zero => ...
+--   | succ n ih => ...        (ih is what is already known for n)
+-- What is plainly impossible can be left to  contradiction.
+theorem rung_16 (n : Nat) : ¬(succ n = n) := by
+  sorry
+
+-- A number is even if it is the double of some number.
+-- Try:  obtain  twice, and then  exists x + y
+def Even (n : Nat) : Prop := ∃ k, n = k + k
+theorem rung_17 (a b : Nat) (h : Even a) (k : Even b) : Even (a + b) := by
+  sorry
+
+-- Of two neighbours one is even.
+-- (`Nat.succ_add` says that succ n + m = succ (n + m).)
+theorem rung_18 (n : Nat) : Even n ∨ Even (succ n) := by
+  sorry
+
+-- 1 = 1,  1 + 3 = 4,  1 + 3 + 5 = 9,  1 + 3 + 5 + 7 = 16 ...
+-- (simp only [odds]  puts in what odds means)
+def odds : Nat → Nat
+| 0 => 0
+| succ n => odds n + (n + n + 1)
+theorem rung_19 (n : Nat) : odds n = n * n := by
+  sorry
+
+-- ---------------------------------------------------------- rows and trees
+-- With rows it is as with numbers: they are empty, or begin with something.
+--   | nil => ...
+--   | cons x xs ih => ...
+-- `simp [ih]` simplifies as far as it goes, and uses ih where it can.
+theorem rung_20 (f : A → B) (xs : List A) : (xs.map f).length = xs.length := by
+  sorry
+
+theorem rung_21 (x : A) (xs : List A) : (xs ++ [x]).reverse = x :: xs.reverse := by
+  sorry
+
+-- And with trees. In the mirror of a mirror everything is as it was.
+inductive Tree (A : Type) : Type
+| leaf
+| node (l : Tree A) (x : A) (r : Tree A)
+def Tree.mirror : Tree A → Tree A
+| leaf => leaf
+| node l x r => node (Tree.mirror r) x (Tree.mirror l)
+theorem rung_22 (t : Tree A) : t.mirror.mirror = t := by
+  sorry
+
+-- ---------------------------------------------------------- light
+-- Light that meets the mirror / twice goes on as if nothing had happened.
+-- There are four directions:  cases d
+-- One can also say at once what is to be done in every case:  cases d <;> rfl
+theorem rung_23 (d : Dir) : d.by_slash.by_slash = d := by
+  sorry
+
+-- The last rung. If two worlds are the same after n ticks, they were the same
+-- before, however long ago that is: no two pasts lead to one present.
+-- For a single tick this is known as `one_past`. (Hold Ctrl and press the name:
+-- that leads to where it is proved.)
+-- The beginning:  induction n generalizing v w with
+theorem rung_24 (n : Nat) (v w : World) (h : steps n v = steps n w) : v = w := by
+  sorry
+
+-- There are answers on the last page of the library. But a proof that one has
+-- found oneself is worth more than twenty-four others.

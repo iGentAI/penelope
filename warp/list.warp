@@ -1,0 +1,89 @@
+-- Rows of things.
+
+inductive List (A : Type) : Type
+| nil
+| cons (head : A) (tail : List A)
+
+def List.append {A : Type} : List A → List A → List A
+| [], ys => ys
+| x :: xs, ys => x :: List.append xs ys
+def List.length {A : Type} : List A → Nat
+| [] => 0
+| _ :: xs => succ (List.length xs)
+def List.map {A B : Type} (f : A → B) : List A → List B
+| [] => []
+| x :: xs => f x :: List.map f xs
+def List.reverse {A : Type} : List A → List A
+| [] => []
+| x :: xs => List.reverse xs ++ [x]
+def List.foldl {A B : Type} (f : B → A → B) : B → List A → B
+| b, [] => b
+| b, x :: xs => List.foldl f (f b x) xs
+
+@[simp] theorem List.nil_append (xs : List A) : [] ++ xs = xs := rfl
+@[simp] theorem List.append_nil (xs : List A) : xs ++ [] = xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [ih]
+theorem List.append_assoc (xs ys zs : List A) : (xs ++ ys) ++ zs = xs ++ (ys ++ zs) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [ih]
+theorem List.length_append (xs ys : List A) :
+    (xs ++ ys).length = xs.length + ys.length := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih => simp [ih, Nat.succ_add]
+theorem List.reverse_append (xs ys : List A) :
+    (xs ++ ys).reverse = ys.reverse ++ xs.reverse := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih => simp [ih, List.append_assoc]
+-- turning a row around twice changes nothing
+theorem List.reverse_reverse (xs : List A) : xs.reverse.reverse = xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [List.reverse_append, ih]
+theorem List.map_append (f : A → B) (xs ys : List A) :
+    (xs ++ ys).map f = xs.map f ++ ys.map f := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [ih]
+theorem List.map_map (g : B → C) (f : A → B) (xs : List A) :
+    (xs.map f).map g = xs.map (g ∘ f) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [ih, comp]
+theorem List.foldl_append (f : B → A → B) (b : B) (xs ys : List A) :
+    List.foldl f b (xs ++ ys) = List.foldl f (List.foldl f b xs) ys := by
+  induction xs generalizing b with
+  | nil => rfl
+  | cons x xs ih => simp [ih]
+
+-- something, or nothing
+inductive Option (A : Type) : Type
+| none
+| some (value : A)
+-- the n-th thing in a row, if there is one, and the row with another thing in its place
+def List.nth : List A → Nat → Option A
+| [], _ => none
+| x :: _, 0 => some x
+| _ :: xs, succ n => List.nth xs n
+def List.set : List A → Nat → A → List A
+| [], _, _ => []
+| _ :: xs, 0, y => y :: xs
+| x :: xs, succ n, y => x :: List.set xs n y
+-- to put a thing where the same stood already changes nothing
+theorem List.set_same (x : A) (xs : List A) :
+    ∀ n, List.nth xs n = some x → List.set xs n x = xs := by
+  induction xs with
+  | nil => intro n h; rfl
+  | cons y xs ih =>
+    intro n h
+    cases n with
+    | zero =>
+      injection h with h
+      rw [← h]
+    | succ n =>
+      show y :: List.set xs n x = y :: xs
+      rw [ih n h]

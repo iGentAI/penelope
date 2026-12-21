@@ -1,0 +1,43 @@
+# The Cloth
+
+A computer forgets all the time. It writes 5 into a place, and what was there before is gone. But a law that can run backwards cannot forget anything. How can the one be made of the other?
+
+By keeping what is overwritten. With every pick the Loom weaves a row into the Cloth: eight words, which say where the machine was, where its frame lay, which instruction it did, and what stood, before, in the place that it wrote to. With such a row the pick can be undone, by the same light on the same way in the other direction.
+
+That can be seen. [Go to the light](lens:light), put a mirror in front of it, and choose *to the pick before*. It runs back through the whole Loom and takes back what the machine did last, though it was not the light that had done it: all that it has to go by is the row. In the end the row is gone. You can go on like that, pick for pick, to the beginning of the last moment. There it has to stop, for there something came from outside, and that was you.
+
+The Cloth lies to the right of the memory. It has room for $2^{48}$ rows, more than anybody will ever weave here. [Go and look at it](lens:cloth). Point at a row, and it tells you which line of which program it belongs to.
+
+That such rows are enough, for every machine that writes one word at a time, is [proved](warp:cloth#loom); and that a machine with its Cloth does the same as without, and can be [unwoven](warp:cloth#all_of_it_can_be_unwoven) however long it has been at work.
+
+> Since 1961 it is known that calculating need not cost anything, but forgetting must: every bit that is erased has to leave as heat. (Rolf Landauer) In 1973 Charles Bennett showed that a computer need not erase, if it keeps a record of what it does. This is a machine of that kind. Only that it never throws the record away.
+
+## Pulling the thread
+
+Move the pointer to the lower edge of the window. Every moment since you came here is a thread there, the higher the more work it was. Pull it to the left. Or press *unweave*, and watch.
+
+You can stop anywhere and do something else. Then a new thread of history begins at that place. The old one stays as it is and lies above the new one from now on; press it, and you are back in it.
+
+A universe in which nothing is lost needs little to be remembered by: only what came into it from outside, the keys, the pointer, the time. All the rest can be woven again, pick for pick. *Keep as a file* writes that down, and for a short visit it is no more than a page of text. *As a link* puts it into an address. Give it to somebody who has this same universe, and what they see is what you saw: every page as it was painted for you, and your hand moving over it. They can press into it at any moment and go on by themselves from there.
+
+## Asking why
+
+As nothing is forgotten, the universe can say why it is as it is. Hold *Alt* and press a dot, or choose *ask why* on the thread of time. The Cloth is searched backwards for the last pick that wrote it. You see the instruction, the line of the program it came from, and the values that all names had at that instant.
+
+Then the value itself is followed. Where had that instruction got it from, and who had put it there? From hand to hand it goes back through memory, until it comes to a number that stands in a program, or to the beginning of history, or to the edge of the universe: a key you pressed, a place you pointed at. There the question *why* leaves this world.
+
+## Inside a moment
+
+A moment is what lies between your touch and the page that stands still again. It is over before you have lifted your finger. But [look inside](lens:inside) one. (The thread of time leads there as well: choose *look inside*.)
+
+Some millions of picks lie there side by side, in the order in which they were made, and one below the other as one function called the next. Above them hangs the page. Point at a function, and what it has painted stands out. Point at a letter, and you see who has written it, who had called him, and who had called that one. Go in as far as you like: at the end the single picks lie there, each with its line in a program, and from each of them there is a way to the light.
+
+*Watch it happen*, and the page is painted once more, before your eyes. The further you have gone in, the slower it goes. There is no film of it. But each row of the Cloth says what stood in a place before something else was written there, and that is enough to lead the picture back to any pick, and forth again.
+
+## Disorder
+
+If the law runs both ways, why do cups fall to pieces and never together? Here is a gas of many lights, in the shape of a word. The law is the same as before; where two lights meet head on, they part sideways.
+
+!gas Penelope | Let it go. Wait until nothing is left of the word. Then turn every light round.
+
+The word was in the noise all the time. Nobody could have read it there: that is what disorder means, not that something is lost. And try this: before you turn the lights round, press somewhere into the gas. One light goes the other way then, and the word does not come back whole. Somebody who wanted to put a cup together again by turning time round would have to turn *everything*, and make no mistake.

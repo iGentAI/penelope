@@ -1,0 +1,62 @@
+# How it was made, and what is true
+
+This place was made within twenty-four hours, from noon of the 16th to noon of the 17th of December 2026, by Maestro, a software engineer that is itself a program. Somebody had given it the time, and no other task than to make something worth visiting. There is no thinking machine in here now. Everything you find was written down before you came, and runs without a connection to anywhere. How that [day](diary) went, and what went wrong in it, has a page of its own.
+
+It is one file. In it are seventy-eight [modules](src:Prelude) of Weft, nearly twenty-nine thousand lines, two thousand lines of proofs, and outside a scaffolding, some eighteen thousand lines in the language of browsers: the lens, the quick machine, and the plan of the Loom.
+
+## What has been proved
+
+Proved means here: accepted by the [kernel](src:Kernel) of Warp, which together with [what it computes with](src:Core) has fewer than seven hundred short lines. It leans on two axioms that are not beyond dispute but usual: statements that follow from each other are equal, and so are functions that agree everywhere.
+
+- The law can be undone, in every case, and with it every world and any length of time.
+- A machine that forgets, together with a [Cloth](warp:cloth), forgets nothing, and still does what it did without.
+- The three parts of which the Loom is woven do what they are said to do, and so do the bit and the gate in the chapter on [the law](law).
+- The way in which the Loom adds is right for any number of places.
+- Whatever you weave on the [hand loom](world:Handloom) does what its gates say. That has not been proved beforehand; it is proved each time, before your eyes, if you wish it.
+- A [small compiler](warp:compiler), made in the manner of the large one, is right for everything that can be written in its language.
+- What the [judge](machine#one-program-at-a-time) says about a single program holds for words of 64 bits as well as for numbers without an end: what is cut off on the way might as well have been [cut off once](warp:judge#cut_once), at the end.
+- What is said about [signs](signs): two answers give the secret away, and one tells nobody anything.
+
+## And if the kernel is wrong?
+
+All of that rests on one program. So there is a second one. It stands outside, was written in the language of browsers from the rules alone, and goes its own way where there is more than one. [When you wish it](lens:trial-second), it reads the finished proofs out of memory, yours as well, and goes through them from the beginning. It accepts all of them.
+
+By itself that says little; so would somebody who always nods. Therefore sixty thousand statements, proofs and types were damaged at some place, and both kernels were asked about each of them. Both refused 47,906 and accepted the others, for not every change does harm. They did not disagree once.
+
+What a second opinion is worth you can find out yourself. Go to the place where the kernel [compares](src:Kernel#check) what a proof proves with what was claimed, take the line with *types do not agree* away, and weave it in. Then write `theorem wrong : 0 = 1 := by decide` into one of the cells on the page about [Warp](warp), and run it. In here nobody has anything against it now. The second kernel has.
+
+## For all numbers at once
+
+Does the Loom do what its instructions mean? One can try it with numbers, and that was done, some thousands of times. But two words can be chosen in $2^{128}$ ways.
+
+Nobody has to try them all. A gate does not mind what it is given. So every bit of the operands gets a letter instead of a number. Then every vane of the Loom holds a function of these letters, and a gate makes another one out of it. In the end functions lie in memory, in the registers and in the row of the Cloth, and they are compared with those that ought to be there. (They are kept as pictures of decisions: ask the first letter, go left or right, ask the next. If all of them ask in the same order, and nothing is drawn twice, there is only one picture for every function. Randal Bryant, 1986.)
+
+For eighty-four of the ninety-four instructions everything in the operands can be a letter. They are right for all numbers, and [your machine](lens:trial-letters) needs some seconds to find that out again. For nine more, among them products, quotients and sums of fractions, the pictures grow too large; there some of it has to be a number. Only the square root has been tried with nothing but numbers.
+
+Where things lie in memory was thrown with dice, for the light can go only one way at a time. So were the small numbers that some instructions bring along; but where one of the eighty-four has a number of eight bits in it, all 256 were tried.
+
+This is a proof, but none that the kernel has seen. A program outside makes it, and what the instructions should do is written down in that program as well; so that there is no mistake in this either, it was compared with the plain interpreter five thousand times. And three hundred times a gate was taken out of the Loom. In 299 cases the formulas came out wrong then, and in one they grew too large to say.
+
+## What has only been tested
+
+Some of it you can [try yourself](lens:trial): your machine lives through your whole visit once more and compares every byte, does one of your moments step by step, goes through all proofs, twice, and all tests, gives the Loom its letters, and takes you down to see one instruction done by light, and taken back by it. It takes a minute or two. The rest took hours, and you have to take my word for it.
+
+- **The Loom does what its instructions mean, with numbers.** For all ninety-four: some thousands of random machines were given to the circuit and to a plain interpreter, and memory, registers and the row of the Cloth compared, bit by bit.
+- **One light can do it.** In the complete world a single light was sent through a program in which each of the ninety-four instructions occurs: 127 picks one after the other, 272 million million cells. After every pick the registers and the row of the Cloth were those of the plain interpreter, and at the end so was all of memory. Loops which the light only repeats were taken in one step each; that such a step leaves the same behind as walking was compared for some of them, not for all.
+- **It can go back.** The light did picks out of the middle of visits, was turned round, took them back, and went on into picks that it had not done itself; there it had nothing to go by but their rows in the Cloth. It was turned at a hundred places on the way, too, and found back from each of them. After every pick the Cloth, the registers and memory were what they had been.
+- **The quick machine leaves the same behind.** It compiled the compiler, 73 million picks, and all 256 megabytes were the same as those of the plain interpreter, and it weaves the same rows into the Cloth. When you look closely, the light takes over from it. That the light *would* have done all that came before follows from these comparisons, and from nothing stronger.
+- **It does not need a browser.** A program of 233 lines in C, written after the page [for those who come later](later), takes this universe out of its file and paints its pages, the same dot for dot.
+- **The past is exact.** A session of 267 moments was lived, and then visited at random. After every jump all of memory was what it had been.
+- **What is told about the inside of a moment is so.** The plain interpreter did six of them once more, and somebody beside it noted every call and every return: 281,612, the same that are read from the Cloth. At eighty-four picks in the middle of them the page was held against the one that is shown there, dot for dot.
+- **A hand can turn any vane.** Bits of the screen, of the colour of the paper and of programs were turned from outside, forty jumps through time were made across it, and the past, asked who it was, named the right moment.
+- **A dream is exact.** Ninety events went the same way in a [dream](dreams) and awake, 775 million picks and all of memory. The same was found after a dream had come true, and when time ran back and forth through that moment.
+
+## What is not claimed
+
+That the law is the simplest possible. That the [search](world:Laws) which found it was complete beyond its bounds: boards of three by three cells, with up to seven pieces. That the sky is right to more than a fraction of a degree three thousand years ago: today it agrees with other programs to about one minute of arc. That anybody ever played pebbles by these rules.
+
+## Whose work it stands on
+
+Rolf Landauer and Charles Bennett showed that computing need not forget. Alan Turing knew that a machine can play any other. Steven Cuccaro and others found the adder that needs one spare bit. Edward Fredkin and Tommaso Toffoli thought of computers made of colliding balls; that one light is enough is an idea with a history too. John McCarthy and James Painter were the first to prove a compiler right, in 1967. Per Martin-Löf, Thierry Coquand and Gérard Huet made the logic on which Warp is built, and Lean gave it its manners. Donald Knuth showed how to break lines and set formulas. That the eclipse of 1178 BC may stand in the *Odyssey* was proposed by Carl Schoch, and looked at again by Constantino Baikouzis and Marcelo Magnasco. The stars and the motions of the planets come from [others](licences) as well. The lines of Homer are given in a translation of my own.
+
+And whoever Homer was.

@@ -1,0 +1,42 @@
+-- Raw memory and object construction. Everything above this file is safe.
+
+-- Structural equality of any two values of the same type.
+fn same(a: a, b: a) -> Bool {
+  let x: Int = @cast(a); let y: Int = @cast(b)
+  if x == y { return true }
+  if !@isptr(x) || !@isptr(y) { return false }
+  let h: Int = @ld64(x, 0)
+  if (h ^ @ld64(y, 0)) & -4294901761 != 0 { return false }
+  let kind = (h >> 8) & 255; let n = h >>> 32
+  if kind == 0 {
+    if n == 0 { return true }
+    for i in 1..n { if !same((@ld64(x, i): Int), @ld64(y, i)) { return false } }
+    return same((@ld64(x, n): Int), @ld64(y, n))
+  }
+  let w = if kind == 1 then (n + 7) >> 3 else n
+  for i in 1..w + 1 { if (@ld64(x, i): Int) != @ld64(y, i) { return false } }
+  true
+}
+
+fn peek(addr: Int) -> Int = @ld64(addr, 0)
+fn poke(addr: Int, v: Int) { @st64(addr, 0, v) }
+fn peek32(addr: Int) -> Int = @ld32(addr, 0)
+fn poke32(addr: Int, v: Int) { @st32(addr, 0, v) }
+fn peek8(addr: Int) -> Int = @ld8(addr, 0)
+fn poke8(addr: Int, v: Int) { @st8(addr, 0, v) }
+fn copy(dst: Int, src: Int, n: Int) { @copy(dst, src, n) }
+fn addr(x: a) -> Int { let v: Int = @cast(x); v & 0xFFFFFFFF }
+
+-- Allocate an object with an arbitrary header and n payload bytes (rounded up to words).
+-- Payload is dirty.
+fn alloc(header: Int, bytes: Int) -> a {
+  let size = 8 + ((bytes + 7) & -8)
+  var p = @ld64(0x80, 0)
+  if p + size > @ld64(0x88, 0) {
+    @gc(size)
+    p = @ld64(0x80, 0)
+  }
+  @st64(0x80, 0, p + size)
+  @st64(p, 0, header)
+  @ptr(p)
+}

@@ -1,0 +1,317 @@
+-- The law at a scale for human eyes: small boards of matter with one light on them. A board can
+-- be taken from a definition in Warp, so that what moves on the page is the very thing that the
+-- theorem speaks of.
+import Ui (Ui, px)
+
+-- matter: 0 void, 1 '/', 2 '\', 3 + 2 * head + swung: a vane. Directions: 0 north, 1 east, 2
+-- south, 3 west.
+fn meet(m: Int, d: Int) -> (Int, Int) {
+  if m == 0 { return (0, d) }; if m == 1 { return (1, d ^ 1) }; if m == 2 { return (2, 3 - d) }
+  let t = (m - 3) >> 1; let s = (m - 3) & 1; let from = (d + 2) & 3
+  let side = (t + (if s == 1 then 3 else 1)) & 3; let over = 3 + 2 * t + (s ^ 1)
+  if from == t { (m, side) }
+  else if from == ((t + 2) & 3) { (over, side) }
+  else if from == side { (m, t) }
+  else { (over, (t + 2) & 3) }
+}
+fn dx(d: Int) -> Int = match d { 1 => 1, 3 => -1, _ => 0 }
+fn dy(d: Int) -> Int = match d { 0 => -1, 2 => 1, _ => 0 }
+
+type Board = {
+  -- turned: how much of a vane's last swing is still to be shown
+  w: Int, h: Int, m: Array<Int>, turned: Array<Float>,
+  -- the light: the cell it is about to enter, and its direction
+  mut x: Int, mut y: Int, mut d: Int, mut lit: Bool,
+  mut ticks: Int, mut frac: Float, mut run: Int, trail: Vec.Vec<(Int, Int)>
+}
+fn board(w: Int, h: Int) -> Board = Board {
+  w: w, h: h, m: Arr.raw(w * h, 0), turned: Arr.raw(w * h, 0.0), x: 0, y: h / 2, d: 1,
+  lit: true, ticks: 0, frac: 0.0, run: 0, trail: Vec.new()
+}
+fn inside(b: Board, x: Int, y: Int) -> Bool = x >= 0 && y >= 0 && x < b.w && y < b.h
+fn forth(b: Board) -> Bool { -- one tick; false if the light is not on the board
+  if !inside(b, b.x, b.y) { return false }
+  let i = b.y * b.w + b.x; let (m, d) = meet(b.m[i], b.d)
+  if m != b.m[i] { b.turned[i] = 1.0 }
+  b.m[i] = m
+  Vec.push(b.trail, (b.x, b.y)); b.x = b.x + dx(d); b.y = b.y + dy(d); b.d = d
+  b.ticks = b.ticks + 1; true
+}
+fn back(b: Board) -> Bool {
+  -- the tick before, undone: the light turned round, one tick, turned again
+  let e = (b.d + 2) & 3; let x = b.x + dx(e); let y = b.y + dy(e)
+  if !inside(b, x, y) { return false }
+  let i = y * b.w + x; let (m, d) = meet(b.m[i], e)
+  if m != b.m[i] { b.turned[i] = 1.0 }
+  b.m[i] = m
+  b.x = x; b.y = y; b.d = (d + 2) & 3; b.ticks = b.ticks - 1
+  if Vec.size(b.trail) > 0 { Vec.pop(b.trail); () }
+  true
+}
+
+-- ------------------------------------------------------------------ drawing
+fn cell(u: Ui, x: Float, y: Float, s: Float, m: Int, turn: Float, a: Int) {
+  -- x, y: the corner; s: the side
+  let cx = x + s * 0.5; let cy = y + s * 0.5
+  if m == 1 {
+    Gfx.line(
+      u.s, x + s * 0.12, y + s * 0.88, x + s * 0.88, y + s * 0.12, fmax(1.5, s * 0.11),
+      u.t.indigo, a
+    )
+  }
+  if m == 2 {
+    Gfx.line(
+      u.s, x + s * 0.12, y + s * 0.12, x + s * 0.88, y + s * 0.88, fmax(1.5, s * 0.11),
+      u.t.indigo, a
+    )
+  }
+  if m >= 3 {
+    -- towards the head of the stem
+    let t = (m - 3) >> 1; let sw = (m - 3) & 1; let hx = float(dx(t)); let hy = float(dy(t))
+    -- the stem, thick at its foot
+    Gfx.poly(
+      u.s,
+      #[
+        cx - hx * s * 0.5 - hy * s * 0.11, cy - hy * s * 0.5 + hx * s * 0.11,
+        cx + hx * s * 0.5 - hy * s * 0.03, cy + hy * s * 0.5 + hx * s * 0.03,
+        cx + hx * s * 0.5 + hy * s * 0.03, cy + hy * s * 0.5 - hx * s * 0.03,
+        cx - hx * s * 0.5 + hy * s * 0.11, cy - hy * s * 0.5 - hx * s * 0.11
+      ],
+      Gfx.mix(u.t.paper, u.t.weld, 170), a
+    )
+    -- the vane: a sail from the middle to the side it points to; a swing goes over the head
+    let base = Math.atan2(hy, hx); let q = Math.pi * 0.5
+    let ease = turn * turn * (3.0 - 2.0 * turn)
+    let ang = base + (if sw == 0 then q - 2.0 * q * ease else -q + 2.0 * q * ease)
+    let ax = Math.cos(ang); let ay = Math.sin(ang)
+    Gfx.poly(
+      u.s,
+      #[
+        cx + ax * s * 0.47, cy + ay * s * 0.47, cx - ay * s * 0.2, cy + ax * s * 0.2,
+        cx - ax * s * 0.1, cy - ay * s * 0.1, cx + ay * s * 0.2, cy - ax * s * 0.2
+      ],
+      u.t.madder, a
+    )
+    Gfx.disc(u.s, cx, cy, s * 0.09, u.t.paper, a)
+  }
+}
+fn draw(u: Ui, b: Board, x: Float, y: Float, s: Float) {
+  ground(u, b, x, y, s); lay(u, b, x, y, s)
+}
+fn ground(u: Ui, b: Board, x: Float, y: Float, s: Float) {
+  let w = s * float(b.w); let h = s * float(b.h)
+  Ui.fill(u, x, y, w, h, u.t.panel)
+  if s >= 9.0 {
+    for i in 0..b.w + 1 { Ui.fill_a(u, x + s * float(i), y, 1.0, h, u.t.line, 150) }
+    for j in 0..b.h + 1 { Ui.fill_a(u, x, y + s * float(j), w, 1.0, u.t.line, 150) }
+  }
+}
+-- what lies on it, and the light
+fn lay(u: Ui, b: Board, x: Float, y: Float, s: Float) {
+  -- the way the light came
+  let n = Vec.size(b.trail); let gold = if u.t.night then 0xFFD98A else 0xD9982B; let far = 90
+  -- where the light is
+  let e = (b.d + 2) & 3; let lx = at_x(x, s, b.x) + float(dx(e)) * s * (0.5 - b.frac)
+  let ly = at_x(y, s, b.y) + float(dy(e)) * s * (0.5 - b.frac)
+  var qx = lx; var qy = ly
+  for k in 0..min(n, far) {
+    let (i, j) = Vec.get(b.trail, n - 1 - k); let ax = at_x(x, s, i); let ay = at_x(y, s, j)
+    if k > 0 || b.lit {
+      Gfx.line(u.s, ax, ay, qx, qy, fmax(1.5, s * 0.13), gold, 210 * (far - k) / far)
+    }
+    qx = ax; qy = ay
+  }
+  for i in 0..b.w * b.h {
+    if b.m[i] != 0 {
+      cell(u, x + s * float(i % b.w), y + s * float(i / b.w), s, b.m[i], b.turned[i], 256)
+    }
+  }
+  if b.lit {
+    Gfx.disc(u.s, lx, ly, s * 0.42, gold, 60); Gfx.disc(u.s, lx, ly, s * 0.28, gold, 120)
+    Gfx.disc(u.s, lx, ly, s * 0.17, 0xFFFBEE, 256)
+  }
+}
+fn at_x(x: Float, s: Float, i: Int) -> Float = x + s * (float(i) + 0.5)
+-- let time pass on a board; speed in cells a second
+fn live(u: Ui, b: Board, speed: Float) {
+  if u.kind == 22 {
+    for i in 0..len(b.turned) {
+      if b.turned[i] > 0.0 {
+        b.turned[i] = fmax(0.0, b.turned[i] - u.dt * fmax(6.0, speed * 0.7)); u.anim = true
+      }
+    }
+    if b.run > 0 {
+      b.frac = b.frac + u.dt * speed
+      while b.frac >= 1.0 && b.run > 0 {
+        if forth(b) { b.frac = b.frac - 1.0 } else { b.frac = 0.0; b.run = 0 }
+      }
+      if !inside(b, b.x, b.y) && b.run > 0 { b.run = 0; b.frac = 0.0 }
+    }
+    if b.run < 0 {
+      b.frac = b.frac - u.dt * speed
+      while b.frac < 0.0 && b.run < 0 {
+        if back(b) { b.frac = b.frac + 1.0 } else { b.frac = 0.0; b.run = 0 }
+      }
+    }
+  } else { for i in 0..len(b.turned) { if b.turned[i] > 0.0 { u.anim = true } } }
+  if b.run != 0 { u.anim = true }
+}
+
+-- ------------------------------------------------------------------ pictures from Warp
+import Core (Tm, C, App)
+fn dir_of(s: String) -> Int = match s { "north" => 0, "east" => 1, "south" => 2, _ => 3 }
+fn matter(t: Tm) -> Int = match t {
+  C(c) => match c.cn { "Matter.slash" => 1, "Matter.backslash" => 2, _ => 0 }
+  App(App(_, C(d), _), C(s), _) => 3
+    + 2 * dir_of(Kernel.last_name(d.cn)) + (if s.cn == "Bool.true" then 1 else 0)
+  _ => fail("this is not matter")
+}
+fn items(t: Tm) -> List<Tm> =
+  match Pretty.elements(t) { Some(xs) => xs, None => fail("this is not a picture") }
+let looked_up: Dict.Dict<List<List<Int>>> = Dict.new()
+fn picture(src: String) -> List<List<Int>> =
+  match Dict.get(looked_up, src) { Some(p) => p, None => {
+    if Vec.size(Warp.shelf) > 0 { Warp.read_all(Vec.top(Warp.shelf)) }
+    match Syn.commands("#eval " ++ src) {
+      [(_, Syn.Good(k))] => match k.c {
+        Syn.DEval(e) => {
+          Elab.begin(); let (t, _) = Elab.infer(Core.nowhere, e); Elab.finish()
+          let r = List.map(items(Core.normal(0, Core.eval([], Warp.clean(t)))), fn(row)
+            List.map(items(row), matter)
+          )
+          Dict.put(looked_up, src, r); r
+        }
+        _ => fail("no picture")
+      }
+      _ => fail("Warp cannot read " ++ src)
+    }
+  } }
+fn from_picture(p: List<List<Int>>) -> Board {
+  let h = List.len(p); let w = List.fold(p, 0, fn(m, r) max(m, List.len(r)))
+  let b = board(w, h); List.eachi(p, fn(j, r) List.eachi(r, fn(i, m) { b.m[j * w + i] = m })); b
+}
+fn put_light(b: Board, s: String) {
+  match Str.words(s) {
+    [x, y, d] => {
+      b.x = or_else(Str.to_int(x), 0); b.y = or_else(Str.to_int(y), 0); b.d = dir_of(d)
+    }
+    _ => ()
+  }
+}
+
+-- "CNOT a b @ 0 3 east": the letters are bits that can be turned over by hand; when the light
+-- has left, the picture is compared with what the definition gives for all other values of its
+-- bits
+type Gate = {
+  name: String, bits: List<String>, vals: Array<Int>, start: String, mut b: Board,
+  mut wait: Float, mut said: String
+}
+fn text_of(g: Gate, vals: Array<Int>) -> String = Str.join(
+  [g.name, ..List.mapi(g.bits, fn(i, _) if vals[i] == 1 then "true" else "false")], " "
+)
+fn renew(g: Gate) {
+  g.b = from_picture(picture(text_of(g, g.vals))); put_light(g.b, g.start); g.said = ""
+}
+fn conclude(g: Gate) { -- which values of the bits describe the picture now?
+  let n = len(g.vals); g.said = "something else"
+  for k in 0..1 << n {
+    let v = Arr.init(n, fn(i) (k >> i) & 1); let c = from_picture(picture(text_of(g, v)))
+    if List.all(List.range(0, len(c.m)), fn(i) c.m[i] == g.b.m[i]) {
+      Arr.blit(v, 0, g.vals, 0, n)
+      g.said =
+        Str.join(List.mapi(g.bits, fn(i, s) Str.concat([s, " = ", Str.of_int(v[i])])), ", ")
+    }
+  }
+}
+fn gate(args: String) -> Exhibit.Exhibit {
+  let i = Str.index(args, '@', 0)
+  let head = Str.words(if i < 0 then args else Str.sub(args, 0, i))
+  let start = if i < 0 then "0 0 east" else Str.trim(Str.from(args, i + 1))
+  let g = Gate {
+    name: List.head(head), bits: List.tail(head), vals: Arr.make(List.len(head) - 1, 0),
+    start: start, b: board(1, 1), wait: 0.0, said: ""
+  }
+  renew(g)
+  fn side(w) = fmin(34.0, (w - 24.0) / float(g.b.w))
+  Exhibit.Exhibit {
+    height: fn(w) side(w) * float(g.b.h) + 62.0,
+    view: fn(u, x, y, w, h) {
+      let s = Math.near(side(w / u.k) * u.k)
+      let bx = Math.near(x + (w - s * float(g.b.w)) * 0.5); let by = y + px(u, 8.0)
+      let was = g.b.run
+      live(u, g.b, 16.0); if was > 0 && g.b.run == 0 { conclude(g) }
+      Ui.clip(u, x, y, w, h, fn() draw(u, g.b, bx, by, s))
+      var cx = bx; let cy = by + s * float(g.b.h) + px(u, 12.0); let moving = g.b.run != 0
+      let begun = g.b.ticks != 0
+      if Ui.button(
+        u, cx, cy,
+        if g.b.run > 0 then "Hold" else if g.said != "" then "Once more" else "Send the light",
+        !moving && g.said == ""
+      ) {
+        if g.b.run > 0 { g.b.run = 0 } else { if g.said != "" { renew(g) }; g.b.run = 1 }
+        u.again = true
+      }
+      cx = cx + Ui.button_width(
+        u,
+        if g.b.run > 0 then "Hold" else if g.said != "" then "Once more" else "Send the light"
+      ) + px(u, 8.0)
+      if begun || moving {
+        if Ui.button(u, cx, cy, "Turn it round", false) {
+          g.b.run = if g.b.run >= 0 && begun then -1 else 1; g.said = ""; u.again = true
+        }
+        cx = cx + Ui.button_width(u, "Turn it round") + px(u, 8.0)
+      }
+      else {
+        List.eachi(g.bits, fn(i, n) {
+          let t = Str.concat([n, " = ", Str.of_int(g.vals[i])])
+          if Ui.button(u, cx, cy, t, false) {
+            g.vals[i] = 1 - g.vals[i]; renew(g); u.again = true
+          }
+          cx = cx + Ui.button_width(u, t) + px(u, 6.0)
+        })
+      }
+      if g.said != "" {
+        Ui.label(
+          u, Font.text, 15.0, cx + px(u, 4.0), cy + px(u, 19.0), "It left behind: " ++ g.said,
+          u.t.verdigris
+        )
+        ()
+      }
+      else if begun {
+        Ui.label(
+          u, Font.text, 15.0, cx + px(u, 4.0), cy + px(u, 19.0),
+          Str.of_int(g.b.ticks) ++ " cells", u.t.faint
+        )
+        ()
+      }
+    }
+  }
+}
+let started = { Exhibit.register("gate", gate); true }
+
+test "the law in Weft is the law in Warp" {
+  fn dirs(d) = match d { 0 => "north", 1 => "east", 2 => "south", _ => "west" }
+  fn name(m) = match m {
+    0 => "void"
+    1 => "slash"
+    2 => "backslash"
+    _ => Str.concat(
+      ["(vane ", dirs((m - 3) >> 1), if (m - 3) & 1 == 1 then " true)" else " false)"]
+    )
+  }
+  for m in 0..11 {
+    for d in 0..4 {
+      let (a, e) = meet(m, d); let src = Str.concat(["#eval meet ", name(m), " ", dirs(d)])
+      match Warp.loose_text(src) {
+        [n] => assert(
+          n.text == Str.concat([
+            "(", (if m >= 3 then Str.sub(name(a), 1, len(name(a)) - 2) else name(a)), ", ",
+            dirs(e), ")"
+          ]),
+          Str.concat([src, " gives ", n.text, " but here it is ", name(a), " ", dirs(e)])
+        )
+        _ => fail("no answer")
+      }
+    }
+  }
+}

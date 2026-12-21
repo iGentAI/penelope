@@ -1,0 +1,86 @@
+# Warp
+
+Warp is for things that shall be certain. A statement is written down, a proof is given, and a [small program](src:Kernel) that trusts nobody goes through it step by step. If it agrees, the statement is true.^[As far as that program is right, and the machine it runs on. The program, with what it computes with, has fewer than seven hundred short lines, and there is a [second one](making#and-if-the-kernel-is-wrong) that can be asked. The machine is made of light, and about the light there are theorems, checked by that program. Where the circle can be entered is a good question.]
+
+```warp run
+example (p q : Prop) (h : p ∧ q) : q ∧ p := ⟨h.right, h.left⟩
+```
+
+To the left of `:=` stands what is claimed: if *p* and *q* hold, then *q* and *p* hold. To the right stands the proof. `h` is what we may assume, and the proof puts its two halves together in the other order. Change something, and see what Warp has to say.
+
+## Step by step
+
+Longer proofs are better told as a story. After `by` every line is a step that changes what is still to be shown.
+
+```warp run
+example (p q : Prop) : p ∨ q → q ∨ p := by
+  intro h
+  cases h with
+  | inl hp =>
+    right
+    exact hp
+  | inr hq =>
+    left
+    exact hq
+```
+
+On the [pages of the library](warp:logic) you can put the pointer behind any step and see what was known there and what was left to do. That is the best way to read a proof. Put it on a name, and you see what that name stands for, what it uses, and who uses it. So one can walk from theorem to theorem, from [the last one](warp:law#everything_can_be_unwoven) down to the law.
+
+## Numbers
+
+A number is zero or the successor of a number. There is nothing else to know about them, and so whoever has dealt with zero, and with the step from *n* to *n* + 1, has dealt with all of them.
+
+```warp run
+def double : Nat → Nat
+| 0 => 0
+| succ n => succ (succ (double n))
+
+theorem double_is_twice (n : Nat) : double n = n + n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp [ih]
+    ring
+
+#eval double 21
+```
+
+## Your turn
+
+`sorry` is accepted as a proof of anything, but Warp remembers. Put something better in its place.^[One way: `ring`; `intro ⟨hp, hn⟩` and `exact hn hp`; `rw [h]`.]
+
+```warp run
+theorem swap_ends (a b c : Nat) : a + b + c = c + b + a := by
+  sorry
+
+theorem not_both (p : Prop) : ¬(p ∧ ¬p) := by
+  sorry
+
+theorem add_same {a b : Nat} (h : a = b) : a + a = b + b := by
+  sorry
+```
+
+Signs that are not on your keyboard are spelled with a backslash: `\to`, `\and`, `\or`, `\not`, `\forall`, `\exists`, `\<`, `\>`. Or write `->`, `/\`, `\/`, `forall`.
+
+## What is proved here
+
+!library everything_can_be_unwoven | Every row is a page of the library, every dot something that is defined or proved there: theorems are round. Point at one. Gold is all that it rests on, blue all that rests on it. Press it, and you are there.
+
+| Page | |
+|---|---|
+| [logic](warp:logic) | what and, or, not and equal mean |
+| [bool](warp:bool), [nat](warp:nat), [list](warp:list) | bits, numbers, rows; the sum that Gauss did as a boy |
+| [law](warp:law) | the law of this universe can be undone, and so can everything that follows from it |
+| [cloth](warp:cloth) | a machine that forgets, together with its Cloth, forgets nothing |
+| [compiler](warp:compiler) | a small compiler, and why its instructions do what was written |
+| [judge](warp:judge) | what some instructions of the machine mean, and that it does no harm that words have an end |
+| [loom](warp:loom) | the parts of the Loom do what they should: light is sent through them by the law, inside the proof |
+| [adder](warp:adder) | the adder of the Loom adds, with any number of places |
+| [signs](warp:signs) | one answer gives nothing away, two give everything |
+| [classics](warp:classics) | there are more statements about things than things; there is no such barber |
+| [ladder](warp:ladder) | nothing yet: that is up to you |
+| [woven](world:Handloom) | what you have woven yourself on the hand loom, as soon as you let it be proved |
+
+## The ladder
+
+If you have come to like it: there is a [ladder](warp:ladder) of twenty-four rungs. The first can be taken with two words. The last is a theorem about this universe: no two pasts lead to the same present, however long ago they were. Between them every tool is explained when it is needed, and what is still to be proved stands beside the text while you write. What you have proved there counts as much as anything else in here; and it is kept, if you come back. ([Watch](lens:visit-ladder) how three of the rungs are taken.)

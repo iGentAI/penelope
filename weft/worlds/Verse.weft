@@ -1,0 +1,437 @@
+-- Greek verse: what the letters sound like, which syllables are long, how a hexameter runs, and
+-- which way the voice goes. It is all in the text. The accents were signs for pitch before they
+-- were anything else, and the measure lies in the length of the syllables: a foot is a long one
+-- and two short ones, or two long ones, and six feet are a line.
+
+-- ------------------------------------------------------------------ sounds
+-- vowels: 1 a, 2 e, 3 open e, 4 i, 5 o, 6 open o, 7 u, 8 y (as in French), 9 close e.
+-- Consonants: 20 p 21 t 22 k, 23 24 25 the same with breath, 26 b 27 d 28 g, 30 m 31 n 32 ng,
+-- 33 l 34 r 35 r with breath, 36 s 37 z, 38 h
+type Nuc = { -- the heart of a syllable, and what follows it up to the next
+  -- v2: where a diphthong goes, or 0; long: 0 no, 1 yes, 2 it may be; acc: 1 acute 2 grave 3
+  -- circumflex
+  v1: Int, v2: Int, long: Int, acc: Int,
+  -- the bytes of its letters; the number of its word
+  from: Int, mut upto: Int, wd: Int,
+  -- consonants after it; how many of them belong to its word; is it the last of its word; 1
+  -- comma 2 full stop after it
+  mut cons: List<Int>, mut own: Int, mut last: Bool, mut stop: Int
+}
+type Line = { text: String, onset: List<Int>, ns: Array<Nuc> }
+
+-- a letter without its marks, small, and the marks as in Font.compose
+fn sign(cp: Int) -> (Int, Int) {
+  let (b, m) = Font.compose(cp)
+  let g =
+    if b >= 'A' && b <= 'Z' then (match b {
+      'A' => 0x3B1, 'B' => 0x3B2, 'E' => 0x3B5, 'Z' => 0x3B6, 'H' => 0x3B7, 'I' => 0x3B9
+      'K' => 0x3BA, 'M' => 0x3BC, 'N' => 0x3BD, 'O' => 0x3BF, 'P' => 0x3C1, 'T' => 0x3C4
+      'Y' => 0x3C5, 'X' => 0x3C7, _ => b
+    })
+    else if b >= 0x391 && b <= 0x3A9 then b + 32
+    else if b == 0x3C2 then 0x3C3
+    else b
+  (g, m)
+}
+fn is_vowel(g: Int) -> Bool = g == 0x3B1
+  || g == 0x3B5 || g == 0x3B7 || g == 0x3B9 || g == 0x3BF || g == 0x3C5 || g == 0x3C9
+fn quality(g: Int) -> Int =
+  match g { 0x3B1 => 1, 0x3B5 => 2, 0x3B7 => 3, 0x3B9 => 4, 0x3BF => 5, 0x3C9 => 6, _ => 8 }
+fn consonant(g: Int, m: Int) -> List<Int> = match g {
+  0x3C0 => [20], 0x3C4 => [21], 0x3BA => [22], 0x3C6 => [23], 0x3B8 => [24], 0x3C7 => [25]
+  0x3B2 => [26], 0x3B4 => [27], 0x3B3 => [28], 0x3BC => [30], 0x3BD => [31], 0x3BB => [33]
+  0x3C1 => if m & 16 != 0 then [35] else [34]
+  0x3C3 => [36]
+  0x3B6 => [37, 27]
+  0x3BE => [22, 36]
+  0x3C8 => [20, 36]
+  _ => []
+}
+fn accent(m: Int) -> Int =
+  if m & 4 != 0 then 3 else if m & 1 != 0 then 1 else if m & 2 != 0 then 2 else 0
+
+fn read(s: String) -> Line {
+  -- inside: a word
+  let out = Vec.new(); var onset = []; var tail = []; var wd = 0; var i = 0; let n = len(s)
+  var inside = false
+  fn add(c) { tail = [c, ..tail] }
+  fn close_word() {
+    if inside {
+      inside = false; wd += 1
+      if Vec.size(out) > 0 {
+        let q = Vec.top(out); q.last = true; q.own = List.len(List.filter(tail, fn(c) c != 38))
+      }
+    }
+  }
+  fn settle_() {
+    let c = List.rev(tail); tail = []
+    if Vec.size(out) == 0 { onset = c } else { (Vec.top(out)).cons = c }
+  }
+  while i < n {
+    let (cp, k) = Str.decode(s, i); let (g, m) = sign(cp)
+    if is_vowel(g) {
+      inside = true; var v2 = 0; var m2 = 0; var k2 = 0; var g2 = 0
+      -- two letters, one sound: the marks stand on the second
+      if i + k < n {
+        let (cq, kk) = Str.decode(s, i + k); let (h, hm) = sign(cq)
+        if (h == 0x3B9 || h == 0x3C5) && m & 31 == 0 && hm & 64 == 0 && h != g && (
+          g == 0x3B1
+            || g == 0x3B5 || g == 0x3BF || (h == 0x3B9 && g == 0x3C5)
+            || (h == 0x3C5 && g == 0x3B7)
+        ) { g2 = h; m2 = hm; k2 = kk }
+      }
+      let all = m | m2; if all & 16 != 0 { add(38) }; settle_()
+      var v1 = quality(g)
+      var long = match g { 0x3B7 => 1, 0x3C9 => 1, 0x3B5 => 0, 0x3BF => 0, _ => 2 }
+      if g2 != 0 {
+        long = 1
+        if g == 0x3B5 && g2 == 0x3B9 { v1 = 9 }
+        else if g == 0x3BF && g2 == 0x3C5 { v1 = 7 }
+        else { v2 = if g2 == 0x3B9 then 4 else 7 }
+      }
+      if m & 32 != 0 { long = 1; v2 = 4 }; if all & 4 != 0 { long = 1 }
+      Vec.push(out, Nuc {
+        v1: v1, v2: v2, long: long, acc: accent(all), from: i, upto: i + k + k2, wd: wd,
+        cons: [], own: 0, last: false, stop: 0
+      })
+      i += k + k2
+    } else {
+      match consonant(g, m) {
+        [] => {
+          close_word()
+          if Vec.size(out) > 0 {
+            let q = Vec.top(out)
+            if cp == ',' { q.stop = max(q.stop, 1) }
+            else if cp == '.'
+              || cp == ';' || cp == 0xB7 || cp == 0x387 || cp == ':' { q.stop = 2 }
+          }
+        }
+        cs => {
+          inside = true
+          for c in cs {
+            let c2 = match (tail, c) {
+              ([28, ..r], 28) => { tail = [32, ..r]; 28 }
+              ([28, ..r], 22) => { tail = [32, ..r]; 22 }
+              ([28, ..r], 25) => { tail = [32, ..r]; 25 }
+              _ => c
+            }
+            add(c2)
+          }
+        }
+      }
+      i += k
+    }
+  }
+  close_word(); settle_(); let a = Vec.to_array(out); let m = len(a)
+  if m > 0 { a[m - 1].last = true }
+  Line { text: s, onset: onset, ns: a }
+}
+
+-- ------------------------------------------------------------------ the measure
+-- the hearts a..b (two, if they are drawn together); its place: foot 0..5, part 0 1 2
+type Syl = { a: Int, b: Int, heavy: Bool, foot: Int, part: Int }
+fn is_stop(c: Int) -> Bool = c >= 20 && c <= 28
+fn is_liquid(c: Int) -> Bool = c == 33 || c == 34
+let never = 99.0
+fn heard(n: Nuc) -> List<Int> = List.filter(n.cons, fn(c) c != 38)
+-- what it costs to take a syllable as long, or as short: nothing if that is what it is, a
+-- little for the liberties poets took
+fn as_long(n: Nuc) -> Float {
+  let cs = heard(n); let k = List.len(cs)
+  if n.long == 1 { return if k == 0 && n.last then 0.5 else 0.0 }
+  if k >= 2 { return 0.0 }
+  if n.long == 2 { return 0.1 }
+  if n.last && k == 1 {
+    return if n.own == 1 then 2.0
+      else match cs {
+        [c] if c == 34 || c == 35 || c == 33 || c == 30 || c == 31 || c == 36 => 1.8, _ => 3.0
+      }
+  }
+  4.0
+}
+fn as_short(n: Nuc) -> Float {
+  let cs = heard(n); let k = List.len(cs)
+  if k >= 2 {
+    return if n.long == 1 then never
+      else match cs {
+        [c, d] if is_stop(c) && is_liquid(d) => if n.last && n.own == 0 then 0.7 else 1.6
+        [c, d] if n.last && n.own == 0 && (c == 37 || c == 36) => 3.0
+        [c, d] if is_stop(c) && (d == 31 || d == 30) => 2.6
+        _ => never
+      }
+  }
+  if n.long == 1 { if k == 0 then (if n.last then 0.0 else 1.5) else never } else { 0.0 }
+}
+fn together(ns: Array<Nuc>, i: Int) -> Float { -- two vowels drawn into one long syllable
+  if i + 1 >= len(ns) { return never }
+  let p = ns[i]; let q = ns[i + 1]
+  if !List.is_empty(heard(p)) { return never }
+  if p.wd != q.wd { return 3.2 }
+  if p.v1 == 2 && p.v2 == 0 { if q.long == 1 then 1.3 else 2.2 } else { 3.4 }
+}
+-- the cheapest way to run through six feet; None if there is none
+fn scan(ns: Array<Nuc>) -> Option<(List<Syl>, Float)> {
+  let n = len(ns); let w = 6 * 3 * 2; let cost = Arr.raw((n + 1) * w, never)
+  let from = Arr.raw((n + 1) * w, -1); let how = Arr.raw((n + 1) * w, 0); cost[0] = 0.0
+  var end_ = never; var end_at = -1; var end_how = 0
+  fn at(i, f, p, c) = ((i * 6 + f) * 3 + p) * 2 + c
+  for i in 0..n { for f in 0..6 { for p in 0..3 { for c in 0..2 {
+    let s = at(i, f, p, c); let k0 = cost[s]
+    if k0 < never {
+      fn go(j: Int, heavy: Bool, k: Float) { -- the syllable i..j-1 taken so
+        if k0 + k >= never { return () }
+        let brk = ns[j - 1].last; let hw = (j - i) * 2 + (if heavy then 1 else 0)
+        if f == 5 && p == 1 {
+          if j == n && k0 + k < end_ { end_ = k0 + k; end_at = s; end_how = hw }; return ()
+        }
+        var f2 = f; var p2 = 0; var c2 = c; var x = k0 + k
+        if p == 0 {
+          if !heavy { return () }
+          p2 = 1
+          if brk && (f == 2 || f == 3) { if f == 3 && c == 0 { x = x + 0.4 }; c2 = 1 }
+        }
+        else if p == 1 {
+          if heavy { f2 = f + 1; if f == 4 { x = x + 0.8 } }
+          else { p2 = 2; if brk && f == 2 { c2 = 1 }; if brk && f == 3 { x = x + 0.9 } }
+        }
+        else { if heavy { return () }; f2 = f + 1 }
+        if f2 > 5 { return () }; if f2 == 4 && f == 3 && c2 == 0 { x = x + 1.5 }
+        let t = at(j, f2, p2, c2); if x < cost[t] { cost[t] = x; from[t] = s; how[t] = hw }
+      }
+      let q = ns[i]
+      if i == n - 1 && f == 5 && p == 1 { go(n, true, 0.0) }
+      else { go(i + 1, true, as_long(q)); go(i + 1, false, as_short(q)) }
+      let t = together(ns, i)
+      if t < never {
+        if i + 2 == n && f == 5 && p == 1 { go(n, true, t) }
+        else {
+          go(i + 2, true, t + (
+            if ns[i + 1].long == 1 then 0.0 else fmin(1.0, as_long(ns[i + 1]))
+          ))
+        }
+      }
+    }
+  } } } }
+  if end_at < 0 { return None }
+  var out = []; var s = end_at; var h = end_how
+  loop {
+    let i = s / w; let r = s % w
+    out =
+      [Syl { a: i, b: i + h / 2 - 1, heavy: h & 1 == 1, foot: r / 6, part: (r / 2) % 3 }, ..out]
+    if from[s] < 0 { break }
+    h = how[s]; s = from[s]
+  }
+  Some((out, end_))
+}
+-- if it is no hexameter: every syllable for what it is
+fn plainly(ns: Array<Nuc>) -> List<Syl> = List.mapi(Arr.to_list(ns), fn(i, q) Syl {
+  a: i, b: i, heavy: q.long == 1 || List.len(heard(q)) >= 2, foot: -1, part: 0
+})
+
+-- ------------------------------------------------------------------ the way of the voice
+-- Four strings had the old lyre, tuned to e f a d; the voice moves among them. An accent is a
+-- high place: an acute goes up to it, a circumflex comes down from it, a grave stays below.
+-- Every group of words begins high and sinks. (After Stefan Hagel and Georg Danek, who found
+-- out how much of a melody the accents give away.)
+fn melody(ns: Array<Nuc>, ss: Array<Syl>) -> Array<(Float, Float)> {
+  -- for every syllable: where the voice begins and where it ends; 0 .. 3
+  let n = len(ss)
+  let acc =
+    Arr.init(n, fn(i) { let s = ss[i]; if ns[s.a].acc != 0 then ns[s.a].acc else ns[s.b].acc })
+  let top = Arr.make(n, -1.0); var colon = 0; var first = true; let part = Arr.make(n, 0)
+  for i in 0..n {
+    part[i] = colon; let s = ss[i]; let q = ns[s.b]
+    let half = q.last && (
+      (s.foot == 2 && s.part <= 1 && colon == 0) || (s.foot == 3 && s.part == 0 && colon == 0)
+    )
+    if half || (q.stop == 2 && i < n - 1) { colon += 1 }
+  }
+  var was = -1; var highs = 0
+  let many = fn(c) List.len(List.filter(List.range(0, n), fn(i)
+    part[i] == c && (acc[i] == 1 || acc[i] == 3)
+  ))
+  for i in 0..n {
+    if part[i] != was { was = part[i]; first = true }
+    if acc[i] == 1 || acc[i] == 3 {
+      top[i] = if first && (was == 0 || many(was) > 1 || highs == 0) then 3.0 else 2.0
+      if top[i] == 3.0 { highs += 1 }
+      first = false
+    }
+  }
+  for i in 0..n {
+    if acc[i] == 2 {
+      var j = i + 1
+      while j < n && top[j] < 0.0 { j += 1 }
+      top[i] = if j < n && top[j] == 3.0 then 2.0 else 1.0
+    }
+  }
+  let r = Arr.make(n, (0.0, 0.0))
+  for i in 0..n {
+    let q = ns[ss[i].b]
+    let long = ss[i].heavy && (q.long == 1 || (q.long == 2 && List.len(heard(q)) < 2))
+    r[i] = match acc[i] {
+      1 => if long && i > 0 then (top[i] - 1.0, top[i]) else (top[i], top[i])
+      3 => (top[i], if i == n - 1 then 0.0 else top[i] - 1.0)
+      2 => (top[i], top[i])
+      _ => {
+        var a = i - 1
+        while a >= 0 && top[a] < 0.0 { a -= 1 }
+        var b = i + 1
+        while b < n && top[b] < 0.0 { b += 1 }
+        let fall = if a >= 0 then fmax(0.0, top[a] - 2.0 - float(i - a - 1)) else 1.0
+        let rise = if b < n then fmax(0.0, top[b] - float(b - i)) else 0.0
+        let x =
+          if i == n - 1 then (if q.stop == 2 then 0.0 else if a == i - 1 then 1.0 else 0.0)
+          else if b >= n then fall
+          else if a < 0 then fmax(1.0, rise)
+          else fmax(fall, rise)
+        (x, x)
+      }
+    }
+  }
+  r
+}
+-- semitones above the lowest string
+let strings = #[0.0, 1.0, 5.0, 10.0]
+fn height(x: Float) -> Float {
+  let i = clamp(floor(x), 0, 2); let f = x - float(i)
+  strings[i] + (strings[i + 1] - strings[i]) * f
+}
+
+-- the letters of a syllable, for writing it down: from its first consonant to the first of the
+-- next
+fn written(l: Line, ss: Array<Syl>, i: Int) -> String {
+  fn begin(k: Int) -> Int {
+    -- one consonant goes with the vowel after it; of two the first stays behind
+    if k == 0 { return 0 }; if k >= len(ss) { return len(l.text) }
+    let p = l.ns[ss[k - 1].b]; let v = l.ns[ss[k].a].from
+    let cs = List.filter(split_letters(l.text, p.upto, v), fn(x) { let (_, w) = x; w })
+    let m = List.len(cs)
+    if m == 0 { return if p.wd != l.ns[ss[k].a].wd then after_space(l.text, p.upto, v) else v }
+    let own =
+      if p.last then List.len(
+        List.filter(split_letters(l.text, p.upto, first_space(l.text, p.upto, v)), snd)
+      )
+      else -1
+    if own >= 0 && own < m || (own == m) {
+      return after_space(l.text, first_space(l.text, p.upto, v), v)
+    }
+    fst(List.nth(
+      cs,
+      if m == 1 then 0 else if m == 2 && starts_word(l.text, fst(List.head(cs))) then 0 else 1
+    ))
+  }
+  Str.sub(l.text, begin(i), begin(i + 1) - begin(i))
+}
+-- where every letter begins, and whether it is a consonant
+fn split_letters(s: String, a: Int, b: Int) -> List<(Int, Bool)> {
+  var r = []; var i = a
+  while i < b {
+    let (c, k) = Str.decode(s, i); let (g, m) = sign(c)
+    r = [(i, !List.is_empty(consonant(g, m))), ..r]; i += k
+  }
+  List.rev(r)
+}
+fn first_space(s: String, a: Int, b: Int) -> Int {
+  var i = a; while i < b { if s[i] == ' ' { return i }; i += 1 }; b
+}
+fn after_space(s: String, a: Int, b: Int) -> Int {
+  var i = a; while i < b && s[i] == ' ' { i += 1 }; i
+}
+fn starts_word(s: String, i: Int) -> Bool {
+  -- stop and liquid, or s and a stop, begin a syllable together
+  let (a, k) = Str.decode(s, i); let (g, _) = sign(a)
+  if i + k >= len(s) { return false }
+  let (b, _) = Str.decode(s, i + k); let (h, _) = sign(b)
+  let stop = g == 0x3C0
+    || g == 0x3C4 || g == 0x3BA || g == 0x3C6 || g == 0x3B8 || g == 0x3C7 || g == 0x3B2
+    || g == 0x3B4 || g == 0x3B3
+  stop && (h == 0x3BB || h == 0x3C1)
+}
+
+-- --------------------------------------------------------------- writing with a Latin keyboard
+-- Beta code, as scholars type it: a)/ndra moi e)/nnepe
+let marked = {
+  let d = Ints.new()
+  for r in [(0x370, 0x400), (0x1F00, 0x2000)] {
+    let (a, b) = r
+    for cp in a..b {
+      let (g, m) = Font.compose(cp)
+      let g2 = if g >= 'A' && g <= 'Z' then fst(sign(cp)) - 32 else g
+      if m > 0 && m < 128 && !Ints.has(d, g2 * 256 + m) { Ints.put(d, g2 * 256 + m, cp) }
+    }
+  }
+  d
+}
+fn latin(s: String) -> Bool {
+  for c in s { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return true } }; false
+}
+fn beta(s: String) -> String {
+  if !latin(s) { return s }
+  let b = Buf.new(); let low = Str.lower(s); var i = 0; let n = len(s)
+  let keys = "abgdezhqiklmncoprstufxyw"
+  while i < n {
+    let c = low[i]; let big = c == '*' || (s[i] != c); if c == '*' { i += 1 }; var m = 0
+    fn take() {
+      while i < n && Str.index(")(/\\=|+", low[i], 0) >= 0 {
+        m = m | (match low[i] {
+          ')' => 8, '(' => 16, '/' => 1, '\\' => 2, '=' => 4, '|' => 32, _ => 64
+        })
+        i += 1
+      }
+    }
+    if big { take() }; let k = if i < n then Str.index(keys, low[i], 0) else -1
+    if k < 0 {
+      if i < n {
+        let (cp, z) = Str.decode(s, i)
+        Buf.char(b, if cp == ':' then 0xB7 else if cp == '\'' then 0x2019 else cp); i += z
+      }
+      continue
+    }
+    -- two signs for one s
+    i += 1; take(); let g = 0x3B1 + k + (if k >= 17 then 1 else 0)
+    let ends = !(i < n && Lexer.is_ident(low[i]) && low[i] != '\'')
+    let g3 = if g == 0x3C3 && ends && !big then 0x3C2 else if big then g - 32 else g
+    Buf.char(b, if m == 0 then g3 else Ints.find(marked, g3 * 256 + m, g3))
+  }
+  Buf.to_str(b)
+}
+
+fn picture(l: Line) -> String = match scan(l.ns) {
+  None => "?"
+  Some((ss, _)) => {
+    let b = Buf.new(); var f = 0
+    for s in ss {
+      if s.foot != f { Buf.byte(b, '|'); f = s.foot }; Buf.str(b, if s.heavy then "-" else "u")
+    }
+    Buf.to_str(b)
+  }
+}
+test "hexameters" {
+  fn is(s, w) {
+    let p = picture(read(s)); assert(p == w, Str.concat([s, " is ", p, ", not ", w]))
+  }
+  is(
+    "ἄνδρα μοι ἔννεπε, μοῦσα, πολύτροπον, ὃς μάλα πολλὰ",
+    "-uu|-uu|-uu|-uu|-uu|--"
+  )
+  -- here two vowels are drawn together
+  is(
+    "μῆνιν ἄειδε θεὰ Πηληϊάδεω Ἀχιλῆος",
+    "-uu|-uu|--|-uu|-uu|--"
+  )
+  is(
+    "ἔνθα καὶ ἠματίη μὲν ὑφαίνεσκεν μέγαν ἱστόν,",
+    "-uu|-uu|-uu|--|-uu|--"
+  )
+  is(
+    "ἀλλ’ οὐδ’ ὣς ἑτάρους ἐρρύσατο, ἱέμενός περ·",
+    "--|-uu|--|-uu|-uu|--"
+  )
+  assert(
+    beta(
+      "a)/ndra moi e)/nnepe, mou=sa, polu/tropon, o(\\s ma/la polla\\"
+    ) == "ἄνδρα μοι ἔννεπε, μοῦσα, πολύτροπον, ὃς μάλα πολλὰ",
+    beta("a)/ndra moi e)/nnepe, mou=sa, polu/tropon, o(\\s ma/la polla\\")
+  )
+}

@@ -1,0 +1,328 @@
+-- The tower: a section through everything there is here, from the law at its foot to this page
+-- at the top. Every storey stands on the one below it. None of the pictures is painted: each is
+-- a piece of the thing itself, and it moves while somebody points at it.
+import Ui (Ui, px)
+
+-- the picture, in the rectangle x y w h, after t seconds; is it pointed at?
+type Storey = {
+  title: String, words: String, target: String,
+  pic: fn(Ui, Float, Float, Float, Float, Float, Bool) -> ()
+}
+let small = 10.5                                   -- the size of small print
+
+-- ------------------------------------------------------------------ from the top
+fn worlds(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  -- the photographs of the doors, one after the other
+  let pw = Math.near(h * float(Doors.tw) / float(Doors.th)); let step = pw + px(u, 6.0)
+  let n = List.len(Doors.doors); var k = floor(t * px(u, 36.0) / step)
+  var cx = x - Math.fmod(t * px(u, 36.0), step)
+  while cx < x + w {
+    let d = List.nth(Doors.doors, mod(k, n))
+    match Dict.get(Doors.photos, d.target) {
+      Some(p) => Gfx.stretch(
+        u.s, Mem.addr(p.dots) + 8, Doors.tw, Doors.tw, Doors.th, trunc(cx), trunc(y), trunc(pw),
+        trunc(h)
+      )
+      None => Ui.fill(u, cx, y, pw, h, u.t.panel)
+    }
+    k += 1; cx = cx + step
+  }
+}
+let name_of_hers = "Πηνελόπη"
+fn letters(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  -- one letter shows the way of the pen
+  let f = Font.light; let size = Math.near(h * 0.98); let k = floor(t * 1.4) % 8
+  var cx = x + px(u, 4.0); var i = 0; var j = 0; let by = y + h * 0.78
+  while i < len(name_of_hers) {
+    let (cp, n) = Str.decode(name_of_hers, i); let c = Str.sub(name_of_hers, i, n); i += n
+    Font.draw_a(u.s, f, size, cx, by, c, u.t.ink, if j == k then 60 else 256)
+    if j == k { Pen.bones(u, f, cp, cx, by, size) }
+    cx = cx + Font.advance(f, cp) * 0.001 * size; j += 1
+  }
+}
+fn programs(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  -- the text of this very program, from here on
+  match Dict.get(Boot.world.mods, "Tower") {
+    None => ()
+    Some(m) => match Dict.get(m.vals, "programs") { None => (), Some(g) => {
+      let ls = Str.lines(m.msrc); let (first, _) = Ast.line_col(m.msrc, g.gpos)
+      let n = List.len(ls); let lh = h / 4.0; let at_ = t * 1.6; let top = floor(at_)
+      for i in 0..6 {
+        let l = List.nth(ls, mod(first - 2 + top + i, n))
+        Code.draw_line(u, small, x, y + lh * (float(i) + 0.74 - Math.frac(at_)), l, false)
+      }
+    } }
+  }
+}
+let famous = [
+  "everything_can_be_unwoven", "all_of_it_can_be_unwoven", "the_loom_can_add", "compile_right",
+  "one_past", "law_reversible", "gauss", "cantor"
+]
+fn proofs(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  -- theorems as the kernel has them
+  let k = floor(t / 2.4) % List.len(famous)
+  match Kernel.find(List.nth(famous, k)) {
+    Some(c) => {
+      let m = px(u, 15.0)
+      let e = Desk.text(
+        u, x + m, y, w - m, small, Str.replace(Warp.describe(c), "theorem ", ""), true
+      )
+      Ui.label(u, Font.text, 13.0, x, y + px(u, 11.5), "✓", u.t.verdigris)
+      if e < y + h - px(u, 12.0) {
+        Ui.label(u, Font.text, 12.5, x + m, e + px(u, 12.0), Warp.leaning(c), u.t.verdigris); ()
+      }
+    }
+    None => ()
+  }
+}
+-- something for the compiler to do
+fn next(n: Int) -> Int {
+  if n & 1 == 0 { n / 2 }
+  else { 3 * n + 1 }
+}
+fn compiler(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  -- its instructions, and the word that asked for each
+  match Dict.get(Boot.world.mods, "Tower") {
+    None => ()
+    Some(m) => match Dict.get(m.vals, "next") { None => (), Some(g) => {
+      let ls = Workshop.listing_of(g); let n = len(ls); let i = floor(t * 1.5) % n
+      let (_, pos) = ls[i]; let lh = h / 4.0; let cw = Font.mono_adv * small * u.k * 0.001
+      let src = Str.sub(m.msrc, g.gpos, g.gend - g.gpos + 1)
+      var at_ = g.gpos
+      List.eachi(Str.lines(src), fn(j, l) {
+        let ly = y + lh * float(j)
+        if pos >= at_ && pos <= at_ + len(l) {
+          let c = pos - at_; var e = c + 1
+          if c < len(l) && Lexer.is_ident(l[c]) {
+            while e < len(l) && Lexer.is_ident(l[e]) { e += 1 }
+          }
+          Ui.fill(u, x + cw * float(c) - 1.0, ly, cw * float(e - c) + 2.0, lh, u.t.sel)
+        }
+        Code.draw_line(u, small, x, ly + lh * 0.74, l, false); at_ += len(l) + 1
+      })
+      let rx = x + w * 0.58; let top = clamp(i - 1, 0, max(0, n - 4))
+      for j in 0..4 {
+        if top + j < n {
+          let ly = y + lh * float(j)
+          if top + j == i {
+            Ui.fill(u, rx - px(u, 4.0), ly, w * 0.42 + px(u, 4.0), lh, u.t.sel)
+          }
+          Font.draw(u.s, Font.mono, small * u.k, rx, ly + lh * 0.74, fst(ls[top + j]), u.t.ink)
+          ()
+        }
+      }
+    } }
+  }
+}
+let instructions = List.filter(List.range(0, 256), fn(i) fst(Workshop.ops[i]) != "")
+fn machine(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  -- all their names, in the colours of the mirror
+  let cw = px(u, 47.0); let lh = h / 4.0; let n = (List.len(instructions) + 3) / 4
+  let d = t * px(u, 26.0); let all_ = cw * float(n)
+  List.eachi(instructions, fn(i, op) {
+    var cx = x + cw * float(i / 4) - Math.fmod(d, all_)
+    if cx < x - cw { cx = cx + all_ }
+    if cx < x + w {
+      Font.draw(
+        u.s, Font.mono, small * u.k, cx, y + lh * (float(i % 4) + 0.74), fst(Workshop.ops[op]),
+        Mirror.dye(op, u.t)
+      )
+      ()
+    }
+  })
+}
+-- the clocks: for how long every storey has been pointed at, counted from a time of its own
+let clock = Arr.init(10, dawn)
+fn dawn(i: Int) -> Float = Math.pi * float(i + 1)
+fn memory(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  -- the words in which these clocks are kept, bit by bit
+  let cw = w / 64.0; let rh = h / 8.0; let gold = if u.t.night then 0xFFD98A else 0xC98A2E
+  let pale = Gfx.mix(u.t.paper, u.t.line, 150)
+  for r in 0..8 {
+    let v = Mem.peek(Mem.addr(clock) + 8 + 8 * (r + 2))
+    for b in 0..64 {
+      let x0 = x + cw * float(b)
+      Ui.fill(
+        u, x0, y + rh * float(r), cw - px(u, 1.0), rh - px(u, 1.0),
+        if (v >> (63 - b)) & 1 == 1 then gold else pale
+      )
+    }
+  }
+}
+fn loom(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  -- the gates by which it adds, 11 and 6; threads are thick where they carry a one
+  let gs = Adder.gates; let n = len(gs); let lines = 2 * Adder.places + 1
+  let dy = h / float(lines); let gw = w / float(n)
+  let past = if on then trunc(Math.fmod(t * 9.0, float(n + 9))) else n
+  var s = Adder.load(11, 6, 0); let gold = if u.t.night then 0xFFD98A else 0xD9982B
+  fn wy(k: Int) -> Float = y + dy * (float(k) + 0.5)
+  for i in 0..n {
+    let xa = x + gw * float(i)
+    for k in 0..lines {
+      let one = i <= past && (s >> k) & 1 == 1
+      Ui.fill(
+        u, xa, wy(k) - (if one then px(u, 1.0) else 0.5), gw + 1.0,
+        if one then px(u, 2.0) else 1.0, if one then gold else u.t.line
+      )
+    }
+    let g = gs[i]; let on_ = i < past && Adder.fires(s, g)
+    if on_ { s = s ^ (1 << g.target) }
+    let c = if on_ then u.t.madder else u.t.soft; let gx = xa + gw * 0.5
+    let top = min(g.target, if g.b < 0 then g.a else min(g.a, g.b))
+    let bot = max(g.target, max(g.a, g.b))
+    Ui.fill(u, gx - 0.5, wy(top), 1.0, wy(bot) - wy(top), c)
+    Gfx.disc(u.s, gx, wy(g.a), px(u, 1.7), c, 256)
+    if g.b >= 0 { Gfx.disc(u.s, gx, wy(g.b), px(u, 1.7), c, 256) }
+    Gfx.disc(u.s, gx, wy(g.target), px(u, 3.0), u.t.paper, 256)
+    Gfx.ring(u.s, gx, wy(g.target), px(u, 2.8), px(u, 1.1), c, 256)
+  }
+}
+-- Light on its way, and when it is out, back again the same way, and so on for ever.
+type Track = { b: Light.Board, mut rest: Float }
+fn track(b: Light.Board, start: String, ahead: Int) -> Track {
+  Light.put_light(b, start)
+  for _ in 0..ahead { ignore(Light.forth(b)) }
+  for i in 0..len(b.turned) { b.turned[i] = 0.0 }
+  b.run = 1; Track { b: b, rest: 0.0 }
+}
+fn roll(u: Ui, t: Track, speed: Float) {
+  let b = t.b
+  if u.kind == 22 && b.run == 0 {
+    t.rest = t.rest + u.dt
+    if t.rest > 0.55 { t.rest = 0.0; b.run = if b.ticks > 0 then -1 else 1 }
+  }
+  Light.live(u, b, speed)
+}
+var tracks: List<Track> = []
+fn lay_tracks() {
+  if !List.is_empty(tracks) { return () }
+  let b = Light.board(20, 4)
+  for (x, y, m) in [
+    (2, 2, 1), (2, 0, 1), (5, 0, 2), (5, 3, 2), (8, 3, 6), (8, 0, 1), (11, 0, 5), (11, 2, 2),
+    (14, 2, 6), (14, 1, 1), (17, 1, 2), (17, 3, 2)
+  ] { b.m[y * 20 + x] = m }
+  tracks = [track(b, "0 2 east", 21), ..List.map(
+    [
+      ("TEST true", "0 2 east", 3), ("TEST false", "0 2 east", 5),
+      ("TEST true", "2 0 south", 4), ("CALL false", "0 0 east", 2)
+    ],
+    fn(p) { let (s, l, n) = p; track(Light.from_picture(Light.picture(s)), l, n) }
+  )]
+}
+fn bit(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  let s = Math.near(h / 4.0); var cx = x
+  for k in List.tail(tracks) {
+    if on { roll(u, k, 7.0) }
+    Light.draw(u, k.b, cx, y + (h - s * float(k.b.h)) * 0.5, s)
+    cx = cx + s * float(k.b.w) + px(u, 14.0)
+  }
+}
+fn law(u: Ui, x: Float, y: Float, w: Float, h: Float, t: Float, on: Bool) {
+  let k = List.head(tracks)
+  if on { roll(u, k, 11.0) }
+  Light.draw(u, k.b, x, y, Math.near(fmin(h / 4.0, w / 20.0)))
+}
+
+let storeys = [
+  Storey {
+    title: "The worlds, and this page",
+    words: "Thirteen places to go, a book, and whatever you write yourself.", target: "worlds",
+    pic: worlds
+  },
+  Storey {
+    title: "Letters",
+    words: "One pen has drawn all of them, also the Greek ones and the signs of mathematics.",
+    target: "letters", pic: letters
+  },
+  Storey {
+    title: "Programs",
+    words: "More than twenty thousand lines. The ones you see here draw what you see here.",
+    target: "weft", pic: programs
+  },
+  Storey {
+    title: "Proofs", words: "What is said about the storeys further down is proved up here.",
+    target: "warp", pic: proofs
+  },
+  Storey {
+    title: "The compiler",
+    words: "It makes instructions out of text, and out of its own text as well.",
+    target: "machine#a-compiler-that-compiles-itself", pic: compiler
+  },
+  Storey {
+    title: "Instructions",
+    words: "Ninety-four. Nothing above this storey can do anything else.",
+    target: "machine#the-machine", pic: machine
+  },
+  Storey {
+    title: "Memory",
+    words: "What is here, and beside it what was: nothing is ever lost. These bits are the clocks of the tower itself.",
+    target: "cloth", pic: memory
+  },
+  Storey {
+    title: "The Loom",
+    words: "446,104 gates, woven of the pieces below. With twenty-four of them it adds four bits.",
+    target: "loom", pic: loom
+  },
+  Storey {
+    title: "A bit", words: "Some vanes and mirrors keep it, and can be asked for it.",
+    target: "law#a-bit-that-remembers", pic: bit
+  },
+  Storey {
+    title: "The law", words: "Three sentences. All the rest follows from them.", target: "law",
+    pic: law
+  },
+]
+
+-- ------------------------------------------------------------------ the whole
+var level = 0.0                                    -- up to which storey the light has risen
+fn exhibit(_: String) -> Exhibit.Exhibit {
+  lay_tracks()
+  Exhibit.Exhibit {
+    height: fn(w) float(List.len(storeys)) * (if w < 520.0 then 122.0 else 68.0), view: view
+  }
+}
+fn view(u: Ui, x: Float, y: Float, w: Float, h: Float) {
+  let n = List.len(storeys); let slim = w < px(u, 520.0); let sh = Math.near(h / float(n))
+  var hot = -1
+  for i in 0..n { if Ui.over(u, x, y + sh * float(i), w, sh) { hot = i } }
+  if hot >= 0 { u.anim = true; if u.kind == 22 { clock[hot] = clock[hot] + u.dt } }
+  let goal = if hot < 0 then 0.0 else float(n - 1 - hot)
+  if u.kind == 22 { level = level + (goal - level) * (1.0 - Math.exp(-u.dt * 9.0)) }
+  if fabs(goal - level) > 0.01 { u.anim = true } else { level = goal }
+  -- the light, which goes through all of it
+  let gold = if u.t.night then 0xFFD98A else 0xD9982B; let bx = x + px(u, 9.0)
+  let foot = y + sh * (float(n) - 0.5); let ly = foot - sh * level
+  Ui.fill(u, bx - 0.5, y + sh * 0.5, fmax(1.0, u.k), foot - y - sh * 0.5, u.t.line)
+  Ui.fill(u, bx - px(u, 1.0), ly, px(u, 2.0), foot - ly, gold)
+  let ph = Math.near(px(u, 56.0)); let left = x + px(u, 26.0)
+  let pw = Math.near(if slim then x + w - left else (x + w - left) * 0.44)
+  List.eachi(storeys, fn(i, s) {
+    let sy = y + sh * float(i); let on = i == hot
+    if i > 0 { Ui.fill(u, left, sy, x + w - left, 1.0, u.t.line) }
+    let py = Math.near(sy + (if slim then px(u, 7.0) else (sh - ph) * 0.5)); let f = s.pic
+    Ui.clip(u, left, py, pw, ph, fn() f(u, left, py, pw, ph, clock[i] - dawn(i), on))
+    let tx = if slim then left else left + pw + px(u, 20.0)
+    let ty = if slim then py + ph + px(u, 17.0) else py + px(u, 16.0)
+    Ui.label(u, Font.text, 17.0, tx, ty, s.title, if on then u.t.madder else u.t.ink)
+    Desk.prose(u, Font.text, 13.5, tx, ty + px(u, 5.0), x + w - tx, s.words, u.t.soft)
+    u.name = Str.concat([s.title, ". ", s.words])
+    if Ui.click(u, Ui.ident(s.target) + 21, x, sy, w, sh) { Shell.go(s.target) }
+  })
+  for (r, a) in [(6.5, 60), (4.6, 130), (3.0, 256)] {
+    Gfx.disc(u.s, bx, ly, px(u, r), if a == 256 then 0xFFFBEE else gold, a)
+  }
+  Gfx.ring(u.s, bx, ly, px(u, 3.4), px(u, 1.0), gold, 256)
+}
+let started = { Exhibit.register("tower", exhibit); true }
+
+test "light goes up and comes back" {
+  -- on the track at the foot of the tower: out at the right side, and then all is as it was
+  lay_tracks(); let b = (List.head(tracks)).b
+  while Light.back(b) { () }
+  let m = Arr.copy(b.m); assert(b.x == 0 && b.y == 2 && b.d == 1, "where it began"); var n = 0
+  while Light.forth(b) { n += 1 }
+  assert(b.x == 20 && b.y == 3, "it is out at ${b.x}, ${b.y} after ${n}")
+  assert(Arr.to_list(m) != Arr.to_list(b.m), "no vane has swung")
+  while Light.back(b) { () }
+  assert(Arr.to_list(m) == Arr.to_list(b.m) && b.ticks == 0, "not as before"); tracks = []
+}

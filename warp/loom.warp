@@ -1,0 +1,231 @@
+-- The parts of the Loom, drawn cell by cell, and proofs that they do what they should. The
+-- proofs are nothing but computing: the kernel lets the light run through the picture by
+-- the law and looks where it comes out.
+
+-- A vane is drawn as the way that light coming from its foot takes.
+def ╱ : Matter := slash
+def ╲ : Matter := backslash
+def ↱ : Matter := vane north false
+def ↰ : Matter := vane north true
+def ⬎ : Matter := vane east false
+def ⬏ : Matter := vane east true
+def ↲ : Matter := vane south false
+def ↳ : Matter := vane south true
+def ⬑ : Matter := vane west false
+def ⬐ : Matter := vane west true
+
+def Picture : Type := List (List Matter)
+def Picture.at (g : Picture) (x y : Nat) : Option Matter := match List.nth g y with
+| none => none
+| some row => List.nth row x
+def Picture.put (g : Picture) (x y : Nat) (m : Matter) : Picture := match List.nth g y with
+| none => g
+| some row => List.set g y (List.set row x m)
+
+-- the next cell; there is nothing to the left of 0 and nothing above it
+def walk (x y : Nat) : Dir → Option (Nat × Nat)
+| north => match y with
+  | 0 => none
+  | succ k => some (x, k)
+| east => some (succ x, y)
+| south => some (x, succ y)
+| west => match x with
+  | 0 => none
+  | succ k => some (k, y)
+
+-- How light leaves a picture: what it has made of it, the last cell, and the direction.
+structure Exit where
+  picture : Picture
+  x : Nat
+  y : Nat
+  dir : Dir
+
+-- Let light into cell x y and follow it for at most n cells.
+def shine : Nat → Picture → Nat → Nat → Dir → Option Exit
+| 0, _, _, _, _ => none
+| succ n, g, x, y, d => match Picture.at g x y with
+  | none => none
+  | some m =>
+    let r := meet m d
+    let h := Picture.put g x y r.1
+    match walk x y r.2 with
+    | none => some ⟨h, x, y, r.2⟩
+    | some p => match Picture.at h p.1 p.2 with
+      | none => some ⟨h, x, y, r.2⟩
+      | some _ => shine n h p.1 p.2 r.2
+
+-- ------------------------------------------------------------------ the three crosspoints
+-- A bit is a column that light can run down. Where a line crosses the column, one of three
+-- things stands.
+
+-- FLIP turns over whenever light comes down the column.
+def FLIP : Bool → Picture
+| false => ⟦
+    ╱ · ╲
+    ╲ ↱ ╱ ⟧
+| true => ⟦
+    ╱ · ╲
+    ╲ ↰ ╱ ⟧
+
+-- TEST turns over too. Light on the line goes up if the bit is set and down if it is not,
+-- and changes nothing.
+def TEST : Bool → Picture
+| false => ⟦
+    · ╱ · ·
+    ╱ ↰ · ╲
+    ⬐ ⬏ ↲ ╱
+    ╲ · · · ⟧
+| true => ⟦
+    · ╱ · ·
+    ╱ ↰ · ╲
+    ⬑ ⬎ ↳ ╱
+    ╲ · · · ⟧
+
+-- CALL sends light from the line down the column and lets it out again when it comes back
+-- from above.
+def CALL : Bool → Picture
+| false => ⟦
+    ↱ ↰ ·
+    ╲ ⬎ ╱
+    · ╲ ╲ ⟧
+| true => ⟦
+    ↰ ↰ ·
+    ╲ ⬏ ╱
+    · ╲ ╲ ⟧
+
+theorem flip_flips (b : Bool) :
+    shine 20 (FLIP b) 1 0 south = some ⟨FLIP (!b), 1, 1, south⟩ := by cases b <;> rfl
+theorem test_flips (b : Bool) :
+    shine 20 (TEST b) 2 0 south = some ⟨TEST (!b), 2, 3, south⟩ := by cases b <;> rfl
+theorem test_answers (b : Bool) :
+    shine 20 (TEST b) 0 2 east = some ⟨TEST b, 3, if b then 0 else 3, east⟩ := by
+  cases b <;> rfl
+theorem call_enters : shine 20 (CALL false) 0 0 east = some ⟨CALL true, 2, 2, south⟩ := rfl
+theorem call_leaves : shine 20 (CALL true) 2 0 south = some ⟨CALL false, 2, 0, east⟩ := rfl
+theorem call_lets_pass :
+    shine 20 (CALL false) 2 0 south = some ⟨CALL false, 2, 2, south⟩ := rfl
+
+-- LLAC is CALL in the mirror, for light that comes from the right.
+def LLAC : Bool → Picture
+| false => ⟦
+    · ↱ ↰
+    ╲ ⬐ ╱
+    ╱ ╱ · ⟧
+| true => ⟦
+    · ↱ ↱
+    ╲ ⬑ ╱
+    ╱ ╱ · ⟧
+theorem llac_enters : shine 20 (LLAC false) 2 0 west = some ⟨LLAC true, 0, 2, south⟩ := rfl
+theorem llac_leaves : shine 20 (LLAC true) 0 0 south = some ⟨LLAC false, 0, 0, west⟩ := rfl
+theorem llac_lets_pass :
+    shine 20 (LLAC false) 0 0 south = some ⟨LLAC false, 0, 2, south⟩ := rfl
+
+-- --------------------------------------------------------------- putting pictures together
+def lay_row : List Matter → Nat → List Matter → List Matter
+| [], _, _ => []
+| m :: row, succ x, new => m :: lay_row row x new
+| m :: row, 0, [] => m :: row
+| _ :: row, 0, n :: new => n :: lay_row row 0 new
+-- lay a small picture on a large one, its corner at x y
+def lay : Picture → Nat → Nat → Picture → Picture
+| [], _, _, _ => []
+| row :: big, x, succ y, small => row :: lay big x y small
+| row :: big, _, 0, [] => row :: big
+| row :: big, x, 0, new :: small => lay_row row x new :: lay big x 0 small
+
+-- A bit that remembers: its column is closed to a ring. One line calls it, another asks it.
+def BIT (b : Bool) : Picture := lay (lay ⟦
+    · · ╱ · · ╲
+    · · · · · ·
+    · · · · · ·
+    · · · · · ·
+    · · · · · ·
+    · · · · · ·
+    · · · · · ·
+    · · · · · ·
+    · · ╲ · · ╱ ⟧ 0 1 (CALL false)) 0 4 (TEST b)
+
+-- Light on the upper line turns the bit over; light on the lower line learns what it is.
+theorem bit_turns (b : Bool) :
+    shine 60 (BIT b) 0 1 east = some ⟨BIT (!b), 5, 1, east⟩ := by cases b <;> rfl
+theorem bit_answers (b : Bool) :
+    shine 60 (BIT b) 0 6 east = some ⟨BIT b, 5, if b then 4 else 7, east⟩ := by
+  cases b <;> rfl
+
+-- Two bits, a and b. The line asks a. If a is set the light takes the upper way and calls
+-- b, whose ring holds a FLIP; then both ways lead back to a second TEST of a, run
+-- backwards, which joins them into one line again.
+def CNOT (a b : Bool) : Picture := lay (lay (lay (lay ⟦
+    · · · · · · · ╱ · ╲ · ·
+    · · · · · · · · · · · ╲
+    · · · · · · · · · · · ·
+    · · · · · · · · · · · ·
+    · · · · · · · · · · ╲ ·
+    · · · · · · · · · · · ╱
+    · · · · · · · · · · · ·
+    · · · · · · · · · · · ·
+    · · · · · · · · · · ╱ ·
+    · · · · · · · ╲ · ╱ · · ⟧ 0 1 (TEST a)) 0 5 (TEST a)) 5 1 (CALL false)) 6 6 (FLIP b)
+
+-- It is the gate of which the whole machine is made: b is turned over exactly if a is set.
+theorem cnot_works (a b : Bool) :
+    shine 120 (CNOT a b) 0 3 east = some ⟨CNOT a (b ^^ a), 0, 7, west⟩ := by
+  cases a <;> cases b <;> rfl
+
+-- ------------------------------------------------------------------ larger pictures
+-- many small pictures on a large one, one after the other, each with its corner
+def lay_all : Picture → List (Nat × Nat × Picture) → Picture
+| big, [] => big
+| big, (x, y, small) :: rest => lay_all (lay big x y small) rest
+
+theorem Picture.put_same (g : Picture) (x y : Nat) (m : Matter)
+    (h : Picture.at g x y = some m) : Picture.put g x y m = g := by
+  cases r : List.nth g y with
+  | none => simp only [Picture.put, r]
+  | some row =>
+    simp only [Picture.at, r] at h
+    simp only [Picture.put, r]
+    rw [List.set_same m row x h, List.set_same row g y r]
+
+-- A quicker way to follow the light, for whoever has to do it in a large picture: where
+-- nothing stands nothing is written down, and what stands in a cell is asked only once.
+def leave (g : Picture) (x y : Nat) (new : Matter) : Matter → Picture
+| void => g
+| _ => Picture.put g x y new
+def cross : Nat → Picture → Matter → Nat → Nat → Dir → Option Exit
+| 0, _, _, _, _, _ => none
+| succ n, g, m, x, y, d =>
+  let h := leave g x y (meet m d).1 m
+  match walk x y (meet m d).2 with
+  | none => some ⟨h, x, y, (meet m d).2⟩
+  | some p => match Picture.at h p.1 p.2 with
+    | none => some ⟨h, x, y, (meet m d).2⟩
+    | some k => cross n h k p.1 p.2 (meet m d).2
+
+-- It is the same light.
+theorem leave_is_put {g : Picture} {x y : Nat} {m : Matter} (d : Dir)
+    (h : Picture.at g x y = some m) :
+    leave g x y (meet m d).1 m = Picture.put g x y (meet m d).1 := by
+  cases m with
+  | void => exact (Picture.put_same g x y void h).symm
+  | slash => rfl
+  | backslash => rfl
+  | vane a b => rfl
+theorem cross_is_shine (n : Nat) : ∀ (g : Picture) (m : Matter) (x y : Nat) (d : Dir),
+    Picture.at g x y = some m → cross n g m x y d = shine n g x y d := by
+  induction n with
+  | zero => intro g m x y d h; rfl
+  | succ n ih =>
+    intro g m x y d h
+    simp only [cross, shine, h]
+    rw [leave_is_put d h]
+    cases w : walk x y (meet m d).2 with
+    | none => rfl
+    | some p =>
+      cases k : Picture.at (Picture.put g x y (meet m d).1) p.1 p.2 with
+      | none => simp only [k]
+      | some q => simp only [k]; exact ih _ q _ _ _ k
+theorem by_crossing {n x y : Nat} {g : Picture} {d : Dir} {e : Option Exit} (m : Matter)
+    (here : Picture.at g x y = some m) (run : cross n g m x y d = e) :
+    shine n g x y d = e := by
+  rw [← cross_is_shine n g m x y d here, run]

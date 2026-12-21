@@ -1,0 +1,409 @@
+-- What you have woven. The band on the first page shows only what happened last. Here is all of
+-- it, from the moment you came: a thread for everything that has happened to this universe, one
+-- below the other. The warp is the same for everybody. Every place has its own way of treading,
+-- and so a pattern of its own; and everything one does has its colour.
+import Ui (Ui, px)
+
+-- what the shell remembers of a thread: what happened, where, how many times in a row, and how
+-- many things had happened before it
+type Thread = { kind: Int, spot: Int, times: Int, first: Int }
+fn thread(i: Int) -> Thread {
+  let t = Vec.get(Shell.web, i)
+  Thread { kind: t & 255, spot: (t >> 8) & 0xFFFF, times: (t >> 24) & 255, first: t >>> 32 }
+}
+fn count() -> Int = Vec.size(Shell.web)
+
+-- ------------------------------------------------------------------ the pattern
+-- Eight shafts, threaded to and fro. Which of them a treadle lifts: one row of bits, moved on
+-- by one from treadle to treadle. In what order they are trodden: straight on, to and fro,
+-- slowly, backwards, or with a leap
+let lifts = #[
+  0b00010111, 0b00001111, 0b01010011, 0b00100111, 0b01001101, 0b00110101, 0b00011011, 0b01000111
+]
+fn step_of(order: Int, j: Int) -> Int = match order {
+  0 => Band.sway(j, 8)
+  1 => j
+  2 => Band.sway(j / 2, 8)
+  3 => 7 - (j & 7)
+  _ => (j & 3) + ((j >> 3) & 1) * 4
+}
+fn on_top(look: Int, r: Int, j: Int) -> Bool =
+  (lifts[look & 7] >> ((Band.sway(r, 8) + step_of(look / 8, j)) & 7)) & 1 == 1
+-- the look of a place hangs on nothing but its name; the first page has that of its band
+fn look_of(place: String) -> Int = if place == "home" then 0 else 1 + mod(Str.hash(place), 39)
+let looks: Vec.Vec<Int> = Vec.new()
+fn look(spot: Int) -> Int {
+  while Vec.size(looks) < Vec.size(Shell.spots) {
+    Vec.push(looks, look_of(fst(Vec.get(Shell.spots, Vec.size(looks)))))
+  }
+  Vec.get(looks, spot)
+}
+
+-- ------------------------------------------------------------------ the cloth
+let turn = 14                                      -- after so many threads the warp repeats
+type Dyed = { wool: Array<Int>, weft: Array<Array<Int>> }
+-- for wool and for every colour three words: as it is, in the light, and where it dives
+fn three(c: Int) -> Array<Int> = #[
+  Gfx.word(c), Gfx.word(Gfx.mix(c, 0xFFFFFF, 60)), Gfx.word(Gfx.mix(c, 0, 90))
+]
+fn dyed(t: Ui.Theme) -> Dyed = Dyed {
+  wool: three(if t.night then 0xCFC4AE else 0xF6EEDC),
+  weft: Arr.init(33, fn(k) three(Band.dye(t, k)))
+}
+-- thread i on a surface, z dots high, from x to x + w; the first repeat dot by dot, the rest is
+-- copied
+fn weave(s: Gfx.Surf, d: Dyed, i: Int, x: Int, y: Int, w: Int, z: Int) {
+  let t = thread(i); let l = look(t.spot); let c = d.weft[min(t.kind, 32)]
+  let once = min(w, turn * z)
+  for b in 0..z {
+    if y + b >= s.cy0 && y + b < s.cy1 {
+      let p = s.base + 4 * ((y + b) * s.stride + x); var a = 0
+      -- the weft is round from above to below, the warp from left to right
+      let flat =
+        if z < 3 then c[0] else if b == 0 then c[1] else if b == z - 1 then c[2] else c[0]
+      while a < once {
+        let up = on_top(l, a / z, i); let e = a % z
+        let v = if !up then flat
+          else if z >= 3 && e == z - 1 then d.wool[2]
+          else if z >= 4 && e == 1 then d.wool[1]
+          else d.wool[0]
+        @st32(p + 4 * a, 0, v); a += 1
+      }
+      var full = once
+      while full < w { let n = min(full, w - full); @copy(p + 4 * full, p, 4 * n); full += n }
+    }
+  }
+}
+
+-- ------------------------------------------------------------------ as a picture
+-- The whole cloth, laid in folds side by side, on the part of the screen that nobody sees; the
+-- world outside takes it from there. How thick the threads are and how many folds there are:
+-- the first of these for which all of it fits. If none does, it becomes several pictures.
+let sheets = [
+  (6, 1), (5, 2), (4, 2), (4, 3), (3, 3), (3, 4), (2, 4), (2, 6), (1, 6), (1, 8), (1, 12),
+  (1, 16),
+  (1, 24)
+]
+let tall = 1536 - 2 * 48 - 56
+fn sheet(n: Int) -> (Int, Int) = match List.find(sheets, fn(p) snd(p) * (tall / fst(p)) >= n) {
+  Some(p) => p, None => List.last(sheets)
+}
+fn pages(n: Int) -> Int {
+  let (z, folds) = sheet(n); let most = folds * (tall / z); max(1, (n + most - 1) / most)
+}
+fn poster(u: Ui, n: Int, page: Int) { -- the first n threads; which of the pictures
+  let s = Gfx.surf(Gfx.screen_base + 4 * 2048, 4096, 2048, 1536); let m = 48
+  let (z, folds) = sheet(n); let many = tall / z; let gap = max(4, 40 / folds)
+  let fw = min(900, (2048 - 2 * m - gap * (folds - 1)) / folds) / (turn * z) * (turn * z)
+  let first = page * folds * many; let used = min(n - first, folds * many)
+  let w = max(720, 2 * m + folds * fw + gap * (folds - 1))
+  let h = min(used, many) * z + 2 * m + 56; let d = dyed(Ui.day)
+  Gfx.rect(s, 0, 0, w, h, Ui.day.paper)
+  for i in 0..used {
+    weave(s, d, first + i, m + (i / many) * (fw + gap), m + (i % many) * z, fw, z)
+  }
+  let places = Vec.size(Shell.spots); let all_ = pages(n)
+  let which =
+    if all_ == 1 then "" else Str.concat([", ", Str.of_int(page + 1), " of ", Str.of_int(all_)])
+  Font.draw(
+    s, Font.light, 26.0, float(m), float(h - m + 4),
+    Str.concat(["What I have woven in Penelope", which]), Ui.day.ink
+  )
+  Font.right(
+    s, Font.text, 15.0, float(w - m), float(h - m + 4),
+    Str.concat([
+      Sky.day_name(2440587.5 + float(u.now) / 86400000.0), "  ·  ",
+      times(n, "thread", "threads"),
+      ", ", times(places, "place", "places")
+    ]),
+    Ui.day.soft
+  )
+  Out.picture(s.base, w, h, 4096, Str.concat(["what I have woven", which, ".png"]))
+  -- when it has been seen it is put away: nobody shall have to remember it
+  Out.afterwards = Some(fn() {
+    for y in 0..h { @fill32(s.base + 16384 * y, 0, w) }
+  })
+}
+
+-- ------------------------------------------------------------------ the place
+type Bolt = {
+  sc: Ui.Scroll, ps: Ui.Scroll, mut begun: Bool, mut low: Bool, mut play: Int, mut beat: Float,
+  -- page: which picture is to be made next, or -1; upto: of so many threads
+  mut size: Float, mut page: Int, mut upto: Int
+}
+let bolt = Bolt {
+  sc: Ui.new_scroll(), ps: Ui.new_scroll(), begun: false, low: true, play: -1, beat: 0.0,
+  size: 4.0, page: -1, upto: 0
+}
+let scale = #[0, 2, 4, 7, 9]
+fn strike(i: Int) { -- the thread as it would sound: the shafts that it lifts
+  let t = thread(i); let l = look(t.spot); let root = 98.0 * Math.pow(2.0, float(l % 5) / 12.0)
+  let hard = match t.kind { 17 | 19 => 1.0, 32 | 16 => 1.2, 22 => 0.45, _ => 0.6 }
+  let q = step_of(l / 8, i) & 7; Sound.quiet = 0.0
+  Sound.pluck(Sound.note(root, scale, q), 0.34 * hard, 0.5, 1.3, false)
+  if t.kind != 22 || i % 4 == 0 {
+    for k in 0..3 {
+      if (lifts[l & 7] >> ((q + 2 * k) & 7)) & 1 == 1 {
+        Sound.pluck(
+          Sound.note(root * 2.0, scale, q + 2 * k), 0.16 * hard, 0.25 + 0.25 * float(k), 0.8,
+          false
+        )
+      }
+    }
+  }
+}
+fn hush() { bolt.play = -1; Sound.silence() }
+
+fn view(u: Ui, x0: Float, y0: Float, w0: Float, h0: Float) {
+  let q = bolt; let room = Desk.share(u, x0, y0, w0, h0, 250.0); let n = count()
+  let z = max(2, round(px(u, q.size))); let fz = float(z); let slim = Desk.narrow(u, w0)
+  let margin = if slim then px(u, 14.0) else px(u, 150.0)
+  let right = px(u, if slim then 14.0 else 34.0)
+  let x = round(room.x + margin); let w = trunc(room.w - margin - right); let h = room.h
+  if q.play >= 0 {
+    u.anim = true
+    if u.kind == 22 {
+      q.beat = q.beat + u.dt * 9.0
+      if q.beat >= 1.0 {
+        q.beat = Math.frac(q.beat); q.play = q.play + 1
+        if q.play < n { strike(q.play) } else { q.play = -1 }
+      }
+      Sound.flow(u.dt)
+    }
+  }
+  else if Sound.quiet < 1.5 && u.kind == 22 { Sound.flow(u.dt); u.anim = true }
+  -- one picture in a moment
+  if q.page >= 0 {
+    u.anim = true
+    if u.kind == 22 {
+      poster(u, q.upto, q.page); q.page = if q.page + 1 < pages(q.upto) then q.page + 1 else -1
+    }
+  }
+  Ui.fill(u, room.x, y0, room.w, h, u.t.paper); let d = dyed(u.t)
+  -- it hangs down as far as it has been woven; below that the warp is bare
+  let bare = h * 0.3; let most = fz * float(n) + bare + px(u, 24.0) - h
+  if !q.begun {
+    q.begun = true; q.sc.size = most + h; q.sc.pos = fmax(0.0, most); q.sc.goal = q.sc.pos
+  }
+  else if q.low && q.play < 0 { q.sc.goal = fmax(0.0, most) }
+  if q.play >= 0 {
+    let at_ = fz * float(q.play)
+    if at_ < q.sc.goal || at_ > q.sc.goal + h * 0.7 { q.sc.goal = fmax(0.0, at_ - h * 0.3) }
+  }
+  Ui.scrolled(u, q.sc, 7702, room.x, y0, room.w, h, fn(t0) {
+    let top = t0 + px(u, 24.0); let line = Gfx.mix(u.t.paper, u.t.ink, 60)
+    let foot = top + fz * float(n); var a = z / 2
+    while a < w { Ui.fill(u, float(x + a), foot, fmax(1.0, fz * 0.25), bare, line); a += z }
+    let i0 = clamp(floor((y0 - top) / fz), 0, n)
+    let i1 = clamp(floor((y0 + h - top) / fz) + 1, 0, n)
+    for i in i0..i1 { weave(u.s, d, i, x, round(top) + i * z, w, z) }
+    if n > 0 { Ui.fill(u, float(x), foot, float(w), 1.0, Gfx.mix(u.t.paper, u.t.ink, 150)) }
+    -- where it was: a name beside every piece that is high enough to bear one, further down in
+    -- it if the name above takes its place
+    var from = i0
+    while from > 0 && (thread(from - 1)).spot == (thread(min(from, n - 1))).spot { from -= 1 }
+    var free = -1.0e9; var i = from
+    while i < i1 {
+      let spot = (thread(i)).spot; var e = i + 1
+      while e < n && (thread(e)).spot == spot && e < i1 { e += 1 }
+      let ly = fmax(free, fmax(top + fz * float(i), y0) + px(u, 13.0))
+      if i == from
+        || ly <= fmax(top + fz * float(i) + px(u, 13.0), top + fz * float(e) + px(u, 4.0)) {
+          free = ly + px(u, 15.0); let s = snd(Vec.get(Shell.spots, spot))
+          if slim {
+            let lw = Ui.measure(u, Font.text, 12.0, s) + px(u, 10.0)
+            Ui.fill_a(u, float(x), ly - px(u, 13.0), lw, px(u, 18.0), u.t.paper, 215)
+            Ui.label(u, Font.text, 12.0, float(x) + px(u, 5.0), ly, s, u.t.ink); ()
+          }
+          else {
+            Ui.fill(u, float(x) - px(u, 10.0), top + fz * float(i), px(u, 7.0), 1.0, u.t.faint)
+            Ui.clip(u, room.x, y0, margin - px(u, 12.0), h, fn()
+              Font.right(u.s, Font.text, 13.0 * u.k, float(x) - px(u, 14.0), ly, s, u.t.soft)
+            )
+            ()
+          }
+        }
+      i = e
+    }
+    if q.play >= 0 && q.play < n {
+      Ui.rounded_frame(
+        u, float(x) - px(u, 4.0), top + fz * float(q.play) - 2.0, float(w) + px(u, 8.0),
+        fz + 4.0,
+        1.0, u.t.madder
+      )
+    }
+    -- back to where a thread was woven
+    let o =
+      n > 0 && Ui.over(u, float(x), fmax(top, y0), float(w), fmin(foot, y0 + h) - fmax(top, y0))
+    let hit = if o then clamp(floor((u.my - top) / fz), 0, n - 1) else n - 1
+    if n > 0 {
+      let t = thread(hit); let ago = Shell.woven() - t.first - t.times
+      if o {
+        Ui.rounded_frame(
+          u, float(x) - px(u, 3.0), top + fz * float(hit) - 1.0, float(w) + px(u, 6.0),
+          fz + 2.0, 1.0,
+          u.t.ink
+        )
+        Ui.tooltip(u, Str.concat([
+          snd(Vec.get(Shell.spots, t.spot)), ": ", Band.said(t.kind),
+          if t.times > 1 then Str.concat([", ", Str.of_int(t.times), " times"]) else ""
+        ]))
+      }
+      u.name = "the cloth: back to the last thread"
+      if Ui.click(
+        u, 7703, float(x), fmax(top, y0), float(w),
+        fmax(1.0, fmin(foot, y0 + h) - fmax(top, y0))
+      ) { hush(); Out.back(ago) }
+    }
+    fz * float(n) + bare + px(u, 24.0)
+  })
+  if u.kind != 22 || q.sc.pos != q.sc.goal { q.low = q.sc.goal >= most - 2.0 }
+  panel(u, room.ax, room.ay, room.aw, room.ah, n, most)
+}
+fn times(n: Int, one: String, more: String) -> String =
+  Str.concat([Str.of_int(n), " ", if n == 1 then one else more])
+fn panel(u: Ui, x: Float, y: Float, sw: Float, h: Float, n: Int, most: Float) {
+  Ui.fill(u, x, y, sw, h, u.t.panel); Ui.vline(u, x + sw - 1.0, y, h, u.t.line)
+  let q = bolt; let pad = px(u, 16.0); let w = sw - 2.0 * pad; let l = x + pad
+  let sum = Arr.make(256, 0); let places = Arr.make(Vec.size(Shell.spots), 0)
+  let first = Arr.make(Vec.size(Shell.spots), -1)
+  for i in 0..n {
+    let t = thread(i); sum[t.kind] = sum[t.kind] + t.times; places[t.spot] = places[t.spot] + 1
+    if first[t.spot] < 0 { first[t.spot] = i }
+  }
+  Ui.scrolled(u, q.ps, 7704, x, y, sw, h, fn(top) {
+    var cy = top + px(u, 14.0)
+    if Ui.button(u, l, cy, if q.play >= 0 then "Hush" else "Hear it", q.play < 0) {
+      if q.play >= 0 { hush() }
+      else {
+        q.play = clamp(trunc(q.sc.pos / fmax(2.0, px(u, q.size))), 0, max(0, n - 1))
+        q.beat = 0.0
+      }
+    }
+    if Ui.button(
+      u, l + Ui.button_width(u, "Hear it") + px(u, 8.0), cy, "Keep it as a picture", false
+    ) { q.page = 0; q.upto = n }
+    cy = cy + px(u, 40.0)
+    Ui.label(u, Font.text, 13.0, l, cy + px(u, 13.0), "thread", u.t.faint)
+    let z = Ui.slider(u, 7705, l + px(u, 48.0), cy, w - px(u, 48.0), q.size, 2.0, 9.0)
+    if z != q.size {
+      -- what stands in the middle stays there
+      let mid = (q.sc.pos + most * 0.0 + h * 0.4) / q.size; q.size = z
+      q.sc.goal = fmax(0.0, mid * z - h * 0.4)
+      q.sc.pos = q.sc.goal
+    }
+    cy = cy + px(u, 32.0)
+    cy = Desk.prose(
+      u, Font.text, 14.5, l, cy, w,
+      Str.concat([
+        "Everything that has happened in here since you came has gone into this cloth, ",
+        times(n, "thread", "threads"),
+        " so far. Every place has a pattern of its own, and everything you do a colour of its own. Press a thread, and you are back where it was woven."
+      ]),
+      u.t.soft
+    ) + px(u, 12.0)
+    for (k, s) in [
+      (18, times(sum[18], "move of your hand", "moves of your hand")),
+      (19, times(sum[19], "time you pressed", "times you pressed")),
+      (17, times(sum[17] + sum[23], "key", "keys")),
+      (21, times(sum[21], "turn of the wheel", "turns of the wheel")),
+      (32, times(sum[32], "way through a link", "ways through links")),
+      (22, times(
+        sum[22] / 60, "second in which something moved by itself",
+        "seconds in which something moved by itself"
+      ))
+    ] {
+      Gfx.round_rect(
+        u.s, l, cy + px(u, 4.0), px(u, 12.0), px(u, 12.0), px(u, 2.0), Band.dye(u.t, k), 256
+      )
+      cy = Desk.prose(u, Font.text, 14.0, l + px(u, 20.0), cy, w - px(u, 20.0), s, u.t.soft)
+        + px(u, 2.0)
+    }
+    cy = cy + px(u, 10.0); Ui.hline(u, l, cy, w, u.t.line); cy = cy + px(u, 8.0)
+    for i in 0..len(places) {
+      let s = snd(Vec.get(Shell.spots, i)); let c = Str.of_int(places[i])
+      let room = w - Ui.measure(u, Font.text, 13.0, c) - px(u, 10.0)
+      var t = s
+      while len(t) > 4 && Ui.measure(u, Font.text, 14.5, t) > room {
+        t = Str.sub(t, 0, Edit.byte_at(t, Code.columns(t, len(t)) - 5)) ++ " …"
+      }
+      if Ui.link(u, Font.text, 14.5, l, cy + px(u, 14.0), t, u.t.indigo) {
+        q.low = false
+        q.sc.goal = fmax(0.0, float(first[i] * max(2, round(px(u, q.size)))) - px(u, 40.0))
+      }
+      Font.right(u.s, Font.text, 13.0 * u.k, x + sw - pad, cy + px(u, 14.0), c, u.t.faint)
+      cy = cy + px(u, 21.5)
+    }
+    cy = cy + px(u, 10.0)
+    if Ui.link(u, Font.text, 14.0, l, cy + px(u, 14.0), "Weave one yourself", u.t.indigo) {
+      hush(); Shell.go("world:Web")
+    }
+    cy = cy + px(u, 24.0)
+    if Ui.link(u, Font.text, 14.0, l, cy + px(u, 14.0), "How it is done", u.t.indigo) {
+      hush(); Shell.go("src:Visit#weave")
+    }
+    cy - top + px(u, 34.0)
+  })
+}
+
+-- for the photograph: somebody has been here, for a while, and in several places
+fn posed() -> fn() -> () {
+  let web = Vec.to_array(Shell.web); let spots = Vec.to_array(Shell.spots); let r = Math.rng(5)
+  Vec.clear(Shell.web); Vec.clear(Shell.spots); Vec.clear(looks); var n = 0
+  for (p, t) in [
+    ("home", "Penelope"), ("law", "The law"), ("world:Web", "The great web"),
+    ("cloth", "The Cloth"), ("world:Sky", "The sky above Ithaca")
+  ] {
+    Vec.push(Shell.spots, (p, t)); let spot = Vec.size(Shell.spots) - 1
+    for i in 0..34 {
+      let k = Math.below(r, 12)
+      let kind = if i == 0 then 32
+        else if k < 7 then 18
+        else if k < 9 then 22
+        else if k == 9 then 19
+        else if k == 10 then 21
+        else 17
+      for _ in 0..1 + Math.below(r, 5) {
+        Vec.push(Shell.web, kind | (spot << 8) | (1 << 24) | (n << 32)); n += 1
+      }
+    }
+  }
+  bolt.begun = false; bolt.size = 5.0
+  fn() {
+    Vec.clear(Shell.web); Vec.clear(Shell.spots); Vec.clear(looks)
+    for t in web { Vec.push(Shell.web, t) }
+    for p in spots { Vec.push(Shell.spots, p) }
+    bolt.begun = false; bolt.size = 4.0
+  }
+}
+let started = {
+  Shell.register("Visit", fn() {
+    bolt.begun = false; bolt.low = true
+    Shell.Place { title: "What you have woven", view: view }
+  })
+  true
+}
+
+test "every place has a pattern in which both threads can be seen" {
+  for l in 0..40 {
+    for r in 0..turn {
+      var n = 0; for j in 0..112 { if on_top(l, r, j) { n += 1 } }
+      assert(n >= 28 && n <= 84, "look ${l}, thread ${r}: ${n} of 112 on top")
+    }
+    for j in 0..112 {
+      var n = 0; for r in 0..turn { if on_top(l, r, j) { n += 1 } }
+      assert(n >= 2 && n <= 12, "look ${l}, pick ${j}: ${n} of 14 on top")
+    }
+  }
+  -- and no thread is missing in the pictures, however many there are
+  for n in [1, 230, 231, 1000, 8304, 8305, 33216, 33217, 100000] {
+    let (z, folds) = sheet(n); let most = folds * (tall / z)
+    assert(
+      pages(n) * most >= n && (pages(n) - 1) * most < n, "${n} threads on ${pages(n)} pictures"
+    )
+    assert(
+      (2048 - 96 - max(4, 40 / folds) * (folds - 1)) / folds >= turn * z, "folds of nothing"
+    )
+  }
+  assert(look_of("home") == 0 && look_of("law") > 0 && look_of("law") < 40, "looks")
+}

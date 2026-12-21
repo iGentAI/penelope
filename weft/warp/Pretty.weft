@@ -1,0 +1,185 @@
+-- Terms as mathematicians write them.
+import Core (..)
+
+let infix = {
+  let d = Dict.new()
+  for (n, s, p, side) in [
+    ("Eq", "=", 50, 0), ("Ne", "≠", 50, 0), ("And", "∧", 35, 2), ("Or", "∨", 30, 2),
+    ("Iff", "↔", 20, 0), ("Prod", "×", 71, 2), ("List.cons", "::", 67, 2),
+    ("and", "&&", 36, 1), ("or", "||", 31, 1), ("xor", "^^", 55, 1), ("comp", "∘", 90, 2)
+  ] { Dict.put(d, n, (s, p, side)) }
+  d
+}
+let suffix = {
+  let d = Dict.new()
+  for (n, s, p, side) in [
+    ("add", "+", 66, 1), ("sub", "-", 66, 1), ("mul", "*", 70, 1), ("div", "/", 70, 1),
+    ("mod", "%", 70, 1), ("pow", "^", 75, 2), ("append", "++", 65, 1), ("lt", "<", 50, 0),
+    ("le", "≤", 50, 0)
+  ] { Dict.put(d, n, (s, p, side)) }
+  d
+}
+fn sign(n: String) -> Option<(String, Int, Int)> = match Dict.get(infix, n) {
+  Some(x) => Some(x)
+  None => {
+    let i = Str.index(n, '.', 0)
+    if i < 0 || (n[0] >= 'a' && n[0] <= 'z') then None else Dict.get(suffix, Str.from(n, i + 1))
+  }
+}
+var all_shown = false                              -- also what is usually left out
+fn fresh(ns: List<String>, s0: String) -> String {
+  let s = if s0 == "" || s0 == "_" || s0[0] == 0xC2 then "x" else s0
+  if !List.any(ns, fn(n) n == s) { return s }
+  var k = 1
+  loop { let t = s ++ sub_digits(k); if !List.any(ns, fn(n) n == t) { return t }; k += 1 }
+}
+fn sub_digits(k: Int) -> String =
+  if k >= 10 then sub_digits(k / 10) ++ Str.of_char(0x2080 + k % 10)
+  else Str.of_char(0x2080 + k)
+fn number(t: Tm) -> Int = match t {
+  C(c) => if c.cn == "Nat.zero" then 0 else -1
+  App(C(c), a, _) =>
+    if c.cn == "Nat.succ" then { let n = number(a); if n < 0 then -1 else n + 1 } else -1
+  _ => -1
+}
+fn elements(t: Tm) -> Option<List<Tm>> {
+  var xs = []; var r = t
+  loop {
+    let (h, as_) = unapp(r)
+    match h {
+      C(c) => {
+        if c.cn == "List.nil" { return Some(List.rev(xs)) }
+        match as_ {
+          [_, (x, _), (q, _)] if c.cn == "List.cons" => { xs = [x, ..xs]; r = q }
+          _ => return None
+        }
+      }
+      _ => return None
+    }
+  }
+}
+
+fn show(ns: List<String>, t: Tm) -> String { let b = Buf.new(); go(b, ns, t, 0); Buf.to_str(b) }
+fn paren(b: Buf.Buf, on: Bool, f: fn() -> a) {
+  if on { Buf.str(b, "(") }; f(); if on { Buf.str(b, ")") }
+}
+fn go(b: Buf.Buf, ns: List<String>, t: Tm, p: Int) {
+  if Buf.size(b) > 6000 { return Buf.str(b, "…") }
+  match t {
+    V(i) => Buf.str(b, if i < List.len(ns) then List.nth(ns, i) else "#" ++ Str.of_int(i))
+    F(i) => Buf.str(b, "f" ++ Str.of_int(i))
+    U(0) => Buf.str(b, "Prop")
+    U(1) => Buf.str(b, "Type")
+    U(n) => paren(b, p > 90, fn() { Buf.str(b, "Type "); Buf.int(b, n - 1) })
+    M(m) => {
+      Buf.str(b, "?"); Buf.str(b, if m.mname == "" then Str.of_int(m.mid) else m.mname)
+    }
+    C(c) => Buf.str(b, if c.cn == "Nat.zero" then "0" else name_of(c))
+    Let(x, a, v, c) => paren(b, p > 0, fn() {
+      let n = fresh(ns, x.bn); Buf.str(b, Str.concat(["let ", n, " := "])); go(b, ns, v, 0)
+      Buf.str(b, "; "); go(b, [n, ..ns], c, 0)
+    })
+    Lam(_, _, _) => paren(b, p > 0, fn() {
+      Buf.str(b, "fun"); var q = t; var ms = ns
+      loop {
+        match q {
+          Lam(x, _, c) => {
+            let n = if uses_var(c, 0) then fresh(ms, x.bn) else "_"; Buf.str(b, " " ++ n)
+            ms = [n, ..ms]; q = c
+          }
+          _ => break
+        }
+      }
+      Buf.str(b, " => "); go(b, ms, q, 0)
+    })
+    Pi(x, a, c) =>
+      if !uses_var(c, 0) && !x.bi {
+        paren(b, p > 25, fn() {
+          go(b, ns, a, 26); Buf.str(b, " → "); go(b, ["_", ..ns], c, 25)
+        })
+      }
+      else { paren(b, p > 0, fn() { Buf.str(b, "∀"); pis(b, ns, t) }) }
+    App(_, _, _) => {
+      let n = number(t)
+      if n >= 0 { return Buf.int(b, n) }
+      let (h, xs) = unapp(t); apply(b, ns, t, h, xs, p)
+    }
+  }
+}
+fn pis(b: Buf.Buf, ns: List<String>, t: Tm) { -- binders of the same type share it
+  var q = t; var ms = ns; var last = ""
+  loop { match q {
+    Pi(x, a, c) if uses_var(c, 0) || x.bi => {
+      let n = fresh(ms, x.bn); let ty = show(ms, a)
+      if last != "" && last != ty { Buf.str(b, " : " ++ last ++ if x.bi then "}" else ")") }
+      if last != ty { Buf.str(b, if x.bi then " {" else " (") } else { Buf.str(b, " ") }
+      Buf.str(b, n); last = ty; ms = [n, ..ms]; q = c
+      (match q {
+        Pi(y, _, d) if (uses_var(d, 0) || y.bi) && y.bi == x.bi => ()
+        _ => { Buf.str(b, " : " ++ last ++ if x.bi then "}" else ")"); last = "" }
+      })
+    }
+    _ => break
+  } }
+  Buf.str(b, ", "); go(b, ms, q, 0)
+}
+fn name_of(c: Const) -> String = match c.ck { KCon(_, _) => Kernel.last_name(c.cn), _ => c.cn }
+fn apply(b: Buf.Buf, ns: List<String>, t: Tm, h: Tm, xs: List<(Tm, Bool)>, p: Int) {
+  let seen = if all_shown then xs else List.filter(xs, fn(x) !snd(x))
+  match h {
+    C(c) => {
+      match (sign(c.cn), seen) {
+        (Some((s, q, side)), [(x, _), (y, _)]) => {
+          match elements(t) {
+            Some(es) => {
+              Buf.str(b, "[")
+              List.eachi(es, fn(i, e) { if i > 0 { Buf.str(b, ", ") }; go(b, ns, e, 0) })
+              return Buf.str(b, "]")
+            }
+            None => ()
+          }
+          return paren(b, p > q, fn() {
+            go(b, ns, x, if side == 1 then q else q + 1); Buf.str(b, Str.concat([" ", s, " "]))
+            go(b, ns, y, if side == 2 then q else q + 1)
+          })
+        }
+        _ => ()
+      }
+      match (c.cn, seen) {
+        ("Not", [(x, _)]) =>
+          return paren(b, p > 40, fn() { Buf.str(b, "¬"); go(b, ns, x, 41) })
+        ("not", [(x, _)]) => return paren(b, p > 92, fn() { Buf.str(b, "!"); go(b, ns, x, 93) })
+        ("Exists", [(Lam(x, a, c2), _)]) => return paren(b, p > 0, fn() {
+          let n = fresh(ns, x.bn); Buf.str(b, Str.concat(["∃ ", n]))
+          if all_shown { Buf.str(b, " : "); go(b, ns, a, 0) }
+          Buf.str(b, ", "); go(b, [n, ..ns], c2, 0)
+        })
+        ("Prod.mk", [(x, _), (y, _)]) => {
+          Buf.str(b, "("); go(b, ns, x, 0); Buf.str(b, ", "); go(b, ns, y, 0)
+          return Buf.str(b, ")")
+        }
+        ("cond", [(c1, _), (x, _), (y, _)]) => return paren(b, p > 0, fn() {
+          Buf.str(b, "if "); go(b, ns, c1, 0); Buf.str(b, " then "); go(b, ns, x, 0)
+          Buf.str(b, " else "); go(b, ns, y, 0)
+        })
+        _ => ()
+      }
+    }
+    M(m) if !all_shown => return go(b, ns, h, p) -- the names a hole may use are not interesting
+    _ => ()
+  }
+  if List.is_empty(seen) { return go(b, ns, h, p) }
+  paren(b, p > 90, fn() {
+    go(b, ns, h, 90)
+    for (x, i) in seen {
+      Buf.str(b, if i then " {" else " "); go(b, ns, x, if i then 0 else 91)
+      if i { Buf.str(b, "}") }
+    }
+  })
+}
+fn names(cx: Cx) -> List<String> {
+  let xs = List.rev(cx.locs); var r = []
+  for l in xs { r = [if l.limp then l.ln else l.ln, ..r] }
+  r
+}
+fn val(cx: Cx, v: Val) -> String = show(names(cx), quote(cx.n, v))

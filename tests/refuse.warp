@@ -1,0 +1,51 @@
+theorem r1 : False := True.intro
+theorem r2 (p q : Prop) : p → q := fun h => h
+theorem r3 (p q : Prop) (h : p ∨ q) : p := by
+  cases h with
+  | inl a => exact a
+  | inr b => exact b
+theorem r4 (p q : Prop) : p ∧ q := by
+  constructor
+theorem r5 (p q : Prop) (h : p) : p ∧ q := by
+  constructor
+  · exact h
+theorem r6 (A : Type) (x y : A) : x = y := rfl
+theorem r7 (A : Type) (x y : A) : x = y := by rfl
+theorem r8 : ∃ x : True, False := ⟨True.intro, True.intro⟩
+theorem r9 (p q : Prop) (h : p) : q := by
+  simp [h]
+theorem r10 (p q : Prop) (h : p = q) : p := by
+  rw [h]
+theorem r11 (A : Type) (x y : A) (h : x = y) : y = x := h
+theorem r12 (A : Type) (x : A) : x = z := rfl
+theorem r13 (p : Prop) : p := by assumption
+theorem r14 (p : Prop) : p := by contradiction
+inductive Bad1 : Type
+| mk (f : Bad1 → False) : Bad1
+inductive Bad2 : Type
+| mk (f : (Bad2 → True) → True) : Bad2
+inductive Bad3 : Type
+| mk (A : Type) (a : A) : Bad3
+inductive Bad4 (A : Type) : Type
+| mk (x : Bad4 (Bad4 A)) : Bad4 A
+def r15 : Type := Type
+theorem r16 (p q : Prop) (h : p ∨ q) : Unit := Or.rec (fun _ => Unit) (fun _ => Unit.unit) (fun _ => Unit.unit) h
+def r17 (p q : Prop) (h : p ∨ q) : Unit := Or.rec (fun _ => Unit) (fun _ => Unit.unit) (fun _ => Unit.unit) h
+def r18 {A : Type} {P : A → Prop} (h : Exists P) : A := match h with | ⟨x, _⟩ => x
+theorem True.intro : True := True.intro
+theorem r19 : (fun (p : Prop) => p) = (fun (p : Prop) => ¬p) := rfl
+theorem r20 (p q : Prop) : (p ∨ q) = (q ∧ p) := by simp
+theorem r21 (p : Prop) (h : ¬¬p) : p := h h
+def r22 (A : Type) : A := r22 A
+theorem r23 (p : Prop) : p := r23 p
+theorem r24 (A : Type) (P : A → Prop) (x : A) (h : ∃ y, P y) : P x := by
+  obtain ⟨y, hy⟩ := h
+  exact hy
+theorem r25 (A : Type) (P : A → Prop) (h : ∀ x, P x) : ∃ x, P x := by
+  refine ⟨?_, ?_⟩
+theorem r26 (p q : Prop) (h : p ↔ q) : p := by
+  apply h
+theorem r27 (p : Prop) : p ∨ ¬p := by
+  right
+  intro h
+  exact h

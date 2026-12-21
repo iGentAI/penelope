@@ -1,0 +1,516 @@
+-- The Workshop: every program of this universe as text, open to change while it runs. What is
+-- woven in replaces what was there, together with everything that was built upon it; if
+-- something no longer fits, all stays as it was.
+import Ui (Ui, px)
+import Edit (Pt)
+
+type Room = {
+  name: String, ed: Edit.Edit, mut was: String, mut msg: String, mut other: String,
+  mut bad: Bool, sc: Ui.Scroll, mut busy: Int
+}
+let rooms: Dict.Dict<Room> = Dict.new()
+-- Texts that have been changed and not woven in, while something else is: they are taken up
+-- again by the next workshop.
+let drafts: Dict.Dict<Option<String>> = {
+  let d: Dict.Dict<Option<String>> = Dict.new(); Boot.kept("Workshop.drafts", @typeof(d), d)
+}
+fn draft(n: String) -> Option<String> = match Dict.get(drafts, n) { Some(d) => d, None => None }
+fn is_changed(n: String, src: String) -> Bool = match Dict.get(rooms, n) {
+  Some(r) => r.ed.version > 0 && Edit.text(r.ed) != r.was
+  None => match draft(n) { Some(t) => t != src, None => false }
+}
+let list_sc = Ui.new_scroll()
+var show_code = false
+let own =
+  """
+-- A world of your own. Change anything, weave it in with Ctrl+Enter, and visit it.
+-- This one is a thread: the pointer holds one end, the rest hangs down and swings.
+import Ui (Ui, px)
+
+let n = 70
+let xs = Arr.make(n, 500.0)      -- where every bead of the thread is
+let ys = Arr.init(n, fn(i) 100.0 + 7.0 * float(i))
+let us = Arr.copy(xs)            -- and where it was a moment ago
+let vs = Arr.copy(ys)
+
+fn swing(dt: Float) {
+  for i in 1..n {
+    let x = xs[i]; let y = ys[i]
+    xs[i] = x + (x - us[i]) * 0.99
+    ys[i] = y + (y - vs[i]) * 0.99 + 1500.0 * dt * dt
+    us[i] = x; vs[i] = y
+  }
+}
+-- every bead keeps its distance from the ones beside it
+fn hold(long: Float) {
+  for _ in 0..40 {
+    for i in 1..n {
+      let dx = xs[i] - xs[i - 1]; let dy = ys[i] - ys[i - 1]
+      let k = 0.5 * (1.0 - long / (Math.hypot(dx, dy) + 0.001))
+      if i > 1 { xs[i - 1] = xs[i - 1] + dx * k; ys[i - 1] = ys[i - 1] + dy * k }
+      let m = if i > 1 then k else 2.0 * k
+      xs[i] = xs[i] - dx * m; ys[i] = ys[i] - dy * m
+    }
+  }
+}
+fn view(u: Ui, x: Float, y: Float, w: Float, h: Float) {
+  u.anim = true
+  if Ui.over(u, x, y, w, h) { xs[0] = u.mx; ys[0] = u.my }
+  if u.kind == 22 { swing(fmin(u.dt, 0.02)) }
+  hold(px(u, 7.0))
+  for i in 1..n {
+    let c = Gfx.hsv(float(i) / float(n), 0.55, 0.75)
+    Gfx.line(u.s, xs[i - 1], ys[i - 1], xs[i], ys[i], px(u, 4.0), c, 256)
+  }
+}
+let woven = { Shell.register("Mine", fn() Shell.Place { title: "Mine", view: view }); true }
+"""
+
+fn module(n: String) -> Option<Infer.Mod> = Dict.get(Boot.world.mods, n)
+fn room(n: String) -> Room = match Dict.get(rooms, n) {
+  Some(r) => r
+  None => {
+    let src = match module(n) { Some(m) => m.msrc, None => own }; let e = Edit.new(src)
+    e.size = 13.5
+    match draft(n) { Some(t) if t != src => Edit.set_text(e, t), _ => () }
+    Dict.put(drafts, n, None)
+    let r = Room {
+      name: n, ed: e, was: src, msg: "", other: "", bad: false, sc: Ui.new_scroll(), busy: 0
+    }
+    Dict.put(rooms, n, r); r
+  }
+}
+
+-- ------------------------------------------------------------------ what there is
+-- a group begins with the module named here
+let groups = [
+  ("Prelude", "The language"), ("Ast", "Its compiler"), ("Boot", "The first thing alive"),
+  ("Core", "Proofs"), ("Gfx", "Drawing and reading"), ("Light", "Worlds")
+]
+fn listing() -> List<Desk.Group> {
+  var gs = []; var cur = []; var title = ""
+  fn done() {
+    if !List.is_empty(cur) {
+      gs = [Desk.Group { title: title, items: List.rev(cur) }, ..gs]; cur = []
+    }
+  }
+  for n in Dict.keys(Boot.world.mods) {
+    if n != "Cell" && n != "Mine" {
+      match List.find(groups, fn(g) fst(g) == n) {
+        Some((_, t)) => { done(); title = t }, None => ()
+      }
+      let changed = is_changed(n, (unwrap(module(n), n)).msrc)
+      cur = [
+        Desk.Item {
+          label: n, target: "src:" ++ n, note: if changed then "changed" else "", role: 6
+        },
+        ..cur
+      ]
+    }
+  }
+  done()
+  List.append(List.rev(gs), [Desk.Group {
+    title: "Yours", items: [Desk.Item { label: "Mine", target: "src:Mine", note: "", role: 0 }]
+  }])
+}
+-- the definition in whose text a line stands: the nearest one above that begins at the left
+fn enclosing(e: Edit.Edit, ln: Int) -> String {
+  var i = ln
+  while i >= 0 {
+    let l = Edit.line(e, i)
+    for k in ["fn ", "let ", "var ", "type "] {
+      if Str.starts(l, k) {
+        var j = len(k); let a = j
+        while j < len(l) && Lexer.is_ident(l[j]) { j += 1 }
+        return Str.sub(l, a, j - a)
+      }
+    }
+    if i < ln && Str.starts(l, "}") { return "" }
+    i -= 1
+  }
+  ""
+}
+-- what a name means inside a module: its own things first, then what it imports, then the
+-- Prelude
+fn find(m: String, w: String) -> Option<(String, Ast.Global)> {
+  let i = Str.index(w, '.', 0)
+  if i > 0 {
+    let q = Str.sub(w, 0, i)
+    return match module(q) {
+      Some(md) =>
+        (match Dict.get(md.vals, Str.from(w, i + 1)) { Some(g) => Some((q, g)), None => None })
+      None => None
+    }
+  }
+  for q in [m, ..List.append(
+    match module(m) {
+      Some(md) => List.map(
+        List.filter(Parser.parse(m, md.msrc), fn(t) match t {
+          Ast.MImport(_, _, _, _) => true, _ => false
+        }),
+        fn(t) match t { Ast.MImport(_, n, _, _) => n, _ => "" }
+      )
+      None => []
+    },
+    ["Prelude"]
+  )] {
+    match module(q) {
+      Some(md) => match Dict.get(md.vals, w) { Some(g) => return Some((q, g)), None => () }
+      None => ()
+    }
+  }
+  None
+}
+
+-- ------------------------------------------------------------------ machine code
+let ops = {
+  let a = Arr.make(256, ("", ""))
+  for t in Str.words(
+    "00HALT: 01MOV:da 02LDI:di 03LDW:dl 04LDC:dq 05LEA:db 10ADD:dab 11SUB:dab 12MUL:dab 13DIV:dab 14REM:dab 15AND:dab 16OR:dab 17XOR:dab 18SHL:dab 19SHR:dab 1ASAR:dab 1BMULHU:dab 1CEQ:dab 1DNE:dab 1ELT:dab 1FLE:dab 20LTU:dab 28ADDI:dai 29MULI:dai 2AANDI:dai 2BSHLI:dai 2CSHRI:dai 2DSARI:dai 2EEQI:dai 2FNEI:dai 30LTI:dai 31LEI:dai 32GTI:dai 33GEI:dai 38NEG:da 39NOT:da 3AISZ:da 3BCLZ:da 3CCTZ:da 3DPOPC:da 40FADD:dab 41FSUB:dab 42FMUL:dab 43FDIV:dab 44FEQ:dab 45FLT:dab 46FLE:dab 47FMIN:dab 48FMAX:dab 50FNEG:da 51FABS:da 52FSQRT:da 53FFLOOR:da 54FCEIL:da 55FTRUNC:da 56FNEAR:da 57I2F:da 58F2I:da 60LD8:m1 61LD16:m2 62LD32:m4 63LD32S:m4 64LD:m8 65ST8:m1 66ST16:m2 67ST32:m4 68ST:m8 69LDX8:dab 6ALDX32:dab 6BLDX:dab 6CSTX8:dab 6DSTX32:dab 6ESTX:dab 70AGET:dab 71ASET:dab 72BGET:dab 73BSET:dab 74LEN:da 75TAG:da 76NEW:new 80JMP:j 81JZ:dj 82JNZ:dj 87SWITCH:sw 88CALL:call 89CALLC:da 8ARET:a 8BTRY:dj 8CENDTRY:d 8DTHROW:a 90SYS:dai 91COPY:dab 92FILL32:dab"
+  ) {
+    let i = Str.index(t, ':', 0)
+    a[Lexer.digit_val(t[0] + (if t[0] >= 'A' then 32 else 0)) * 16 + Lexer.digit_val(
+      t[1] + (if t[1] >= 'A' then 32 else 0)
+    )] = (Str.sub(t, 2, i - 2), Str.from(t, i + 1))
+  }
+  a
+}
+let names: Ints.Ints<String> = Ints.new()
+var known = 0
+fn name_at(a: Int) -> String {
+  let v = Boot.world.fninfo
+  while known < Vec.size(v) {
+    let f = Vec.get(v, known); Ints.put(names, f.iaddr, Str.concat([f.imodn, ".", f.iname]))
+    known += 1
+  }
+  Ints.find(names, a, "0x" ++ Str.hex(a, 1))
+}
+fn sx(x: Int, bits: Int) -> Int = (x << (64 - bits)) >> (64 - bits)
+fn instruction(pc: Int) -> (String, Int) { -- its text and how many bytes it takes
+  let w = Mem.peek32(pc); let (n, f) = ops[w & 255]; let d = (w >> 8) & 255
+  let a = (w >> 16) & 255; let b = (w >> 24) & 255; let i = Str.of_int
+  let nm = Str.pad_right(n, 7, ' ')
+  match f {
+    "" => (n, 4)
+    "d" => (Str.concat([nm, "s", i(d)]), 4)
+    "a" => (Str.concat([nm, "s", i(a)]), 4)
+    "da" => (Str.concat([nm, "s", i(d), ", s", i(a)]), 4)
+    "db" => (Str.concat([nm, "s", i(d), ", &s", i(b)]), 4)
+    "dab" => (Str.concat([nm, "s", i(d), ", s", i(a), ", s", i(b)]), 4)
+    "dai" => (Str.concat([nm, "s", i(d), ", s", i(a), ", ", i(sx(b, 8))]), 4)
+    "di" => (Str.concat([nm, "s", i(d), ", ", i(sx(w >> 16, 16))]), 4)
+    "dl" => (Str.concat([nm, "s", i(d), ", ", i(sx(Mem.peek32(pc + 4), 32))]), 8)
+    "dq" => (
+      Str.concat(
+        [nm, "s", i(d), ", 0x", Str.hex(Mem.peek32(pc + 4) | (Mem.peek32(pc + 8) << 32), 1)]
+      ),
+      12
+    )
+    "new" => (Str.concat([nm, "s", i(d), ", tag ", i(a), ", ", i(b), " words"]), 4)
+    "j" => (Str.concat([nm, "0x", Str.hex(pc + 4 + 4 * sx(w >> 8, 24), 1)]), 4)
+    "dj" => (Str.concat([nm, "s", i(d), ", 0x", Str.hex(pc + 4 + 4 * sx(w >> 16, 16), 1)]), 4)
+    "sw" => (Str.concat([nm, "s", i(d), ", ", i(w >>> 16), " ways"]), 4 + 4 * (w >>> 16))
+    "call" => (Str.concat([nm, "+", i(d), ", ", name_at(Mem.peek32(pc + 4))]), 8)
+    _ =>
+      if len(f) == 2 && f[0] == 'm' then
+        (Str.concat([nm, "s", i(d), ", [s", i(a), " + ", i(b * (f[1] - '0')), "]"]), 4)
+      else ("? " ++ Str.hex(w, 8), 4)
+  }
+}
+-- the instructions of a function: text and the place in the source that asked for them
+let listings: Dict.Dict<(Int, Array<(String, Int)>)> = Dict.new()
+fn listing_of(g: Ast.Global) -> Array<(String, Int)> {
+  let key = g.gmod ++ "." ++ g.gname
+  match Dict.get(listings, key) { Some((a, r)) if a == g.gaddr => return r, _ => () }
+  let v = Boot.world.fninfo; var info = None; var i = Vec.size(v) - 1
+  while i >= 0 {
+    let f = Vec.get(v, i); if f.iaddr == g.gaddr { info = Some(f); i = 0 }; i -= 1
+  }
+  let out = Vec.new()
+  match info { Some(f) => {
+    let l = f.ilines; var p = 0; var word = 0; var pos = 0; var nextw = 0; var nextp = 0
+    fn num() -> Int {
+      var x = 0; var s = 0
+      loop { let c = l[p]; p += 1; x = x | ((c & 127) << s); s += 7; if c < 128 { return x } }
+    }
+    fn more() {
+      if p < len(l) {
+        nextw += num(); let z = num(); nextp += if z & 1 == 1 then -((z + 1) / 2) else z / 2
+      }
+      else { nextw = 1 << 40 }
+    }
+    more(); var pc = f.iaddr
+    while pc < f.iaddr + 4 * f.isize {
+      word = (pc - f.iaddr) / 4
+      while nextw <= word { pos = nextp; more() }
+      let (t, n) = instruction(pc); Vec.push(out, (t, if pos == 0 then f.ipos else pos))
+      pc += n
+    }
+  }, None => () }
+  let r = Vec.to_array(out); Dict.put(listings, key, (g.gaddr, r)); r
+}
+
+-- ------------------------------------------------------------------ weaving in
+-- a function of a module that may have been compiled a moment ago
+fn fresh1(m: String, n: String, a: x) {
+  let g = Boot.global(m, n); let c = @new(250, 1); @st64(c, 1, g.gaddr | (g.gword << 32))
+  let f: fn(x) -> () = @cast(c); f(a)
+}
+fn fresh2(m: String, n: String, a: x, b: y) {
+  let g = Boot.global(m, n); let c = @new(250, 1); @st64(c, 1, g.gaddr | (g.gword << 32))
+  let f: fn(x, y) -> () = @cast(c); f(a, b)
+}
+fn weave(name: String, src: String) -> Result<Int, String> {
+  -- the number of modules that were woven anew
+  let w = Boot.world
+  let olds = List.map(
+    List.filter(Dict.keys(w.mods), fn(n) n != "Cell"), fn(n) (n, unwrap(Dict.get(w.mods, n), n))
+  )
+  let isnew = !Dict.has(w.mods, name); let order = List.map(olds, fst)
+  fn place(n) = List.index_of(order, fn(x) x == n)
+  let core = !isnew && place(name) <= place("Boot")
+  let vectors = List.map([0x40, 0x48, 0x50, 0x78], fn(a) (a, Mem.peek(a))); var on = false
+  var handed = false; var count = 0; var at_ = name
+  fn put_in(n, s) {
+    at_ = n
+    if handed { fresh2("Boot", "install", n, s) } else { Boot.install(n, s) }
+    count += 1
+    if n == "Boot" { Boot.succeed(); handed = true }
+  }
+  match attempt(fn() {
+    if isnew { put_in(name, src) }
+    else {
+      for (n, m) in olds {
+        if n == name { on = true }; if on { put_in(n, if n == name then src else m.msrc) }
+      }
+    }
+  }) {
+    Err(e) => { -- as if nothing had happened
+      for (n, m) in olds { Dict.put(w.mods, n, m) }
+      for (a, v) in vectors { Mem.poke(a, v) }
+      Shell.start()
+      Err(if at_ == name then e else Str.concat([at_, " no longer fits: ", e]))
+    }
+    Ok(_) => {
+      if !isnew && place(name) <= place("Warp") {
+        for i in 0..Vec.size(Warp.shelf) {
+          let p = Vec.get(Warp.shelf, i); fresh2("Warp", "promise", p.pname, p.text)
+        }
+      }
+      if !isnew && place(name) <= place("Shell") {
+        for k in Dict.keys(Shell.texts) {
+          fresh2("Shell", "add_page", k, unwrap(Dict.get(Shell.texts, k), k))
+        }
+      }
+      Ok(count)
+    }
+  }
+}
+fn weave_in(r: Room) {
+  let src = Edit.text(r.ed); let e = r.ed; let at_ = Shell.at_; let night = Shell.u.t.night
+  for n in Dict.keys(rooms) {
+    match Dict.get(rooms, n) {
+      Some(q) if n != r.name
+        && is_changed(n, q.was) => Dict.put(drafts, n, Some(Edit.text(q.ed)))
+      _ => ()
+    }
+  }
+  match weave(r.name, src) {
+    Ok(n) => {
+      r.was = src; r.bad = false
+      let say = Str.concat(
+        ["Woven in: ", if n == 1 then "one module" else Str.of_int(n) ++ " modules", "."]
+      )
+      r.msg = say; fresh2("Shell", "take_over", at_, night)
+      fresh2("Workshop", "resume", r.name, #[
+        Str.of_int(e.cur.ln), Str.of_int(e.cur.col), Str.of_int(trunc(e.sc.pos)), say
+      ])
+      fresh1("Shell", "handle", 16)
+    }
+    Err(m) => { r.bad = true; r.msg = m; r.other = ""; complain(r, m); Shell.handle(16) }
+  }
+}
+fn resume(n: String, s: Array<String>) {
+  let r = room(n); let k = fn(i) or_else(Str.to_int(s[i]), 0)
+  Edit.go_to(Shell.u, r.ed, k(0), k(1)); r.ed.sc.pos = float(k(2)); r.ed.sc.goal = r.ed.sc.pos
+  r.msg = s[3]; r.bad = false
+}
+fn complain(r: Room, m: String) { -- "Module:line:column: words" goes to where it belongs
+  let i = Str.find(m, ": ", 0)
+  let tail =
+    if Str.contains(m, " no longer fits: ") then
+      Str.from(m, Str.find(m, " no longer fits: ", 0) + 17)
+    else m
+  ignore(i)
+  match Str.split(tail, ':') {
+    [md, l, c, ..rest] => {
+      let ln = or_else(Str.to_int(l), 1) - 1; let words = Str.trim(Str.join(rest, ":"))
+      if md == r.name {
+        r.ed.hint = [(ln, words, 6)]
+        Edit.go_to(Shell.u, r.ed, ln, max(0, or_else(Str.to_int(c), 1) - 1))
+      }
+      else { r.other = Str.concat(["src:", md, "#", l]) }
+    }
+    _ => ()
+  }
+}
+
+-- ------------------------------------------------------------------ the place
+fn view(u: Ui, r: Room, x0: Float, y: Float, w0: Float, h: Float) {
+  var x = x0; var w = w0; let e = r.ed
+  if w > px(u, 780.0) {
+    let cw = px(u, 168.0)
+    Desk.column(u, list_sc, 92, x, y, cw, h, listing(), "src:" ++ r.name, Shell.go); x = x + cw
+    w = w - cw
+  }
+  let wide = w > px(u, 860.0); let iw = if wide then fmin(px(u, 440.0), w * 0.4) else w
+  let ih = if wide then h else h * 0.34; let ew = if wide then w - iw else w
+  let eh = if wide then h else h - ih
+  if u.focus == 0 { u.focus = e.id }
+  if u.kind == 17
+    && !u.used && u.focus == e.id && u.key == Ui.kEnter
+    && u.mods & Ui.mCtrl != 0 { r.busy = 3; u.used = true }
+  if u.pressed && !u.used && u.mods & Ui.mCtrl != 0 && Ui.over(u, x, y, ew, eh) {
+    let p = Edit.under_mouse(u, e, x, y); u.used = true
+    open_name(r.name, Desk.word_at(Edit.line(e, p.ln), p.col))
+  }
+  let v = e.version; Edit.view(u, e, x, y, ew, eh); if e.version != v { e.hint = [] }
+  let ix = if wide then x + ew else x; let iy = if wide then y else y + eh
+  Ui.fill(u, ix, iy, iw, ih, u.t.panel)
+  if wide { Ui.vline(u, ix, iy, ih, u.t.line) } else { Ui.hline(u, ix, iy, iw, u.t.line) }
+  let pad = px(u, 16.0); let changed = Edit.text(e) != r.was || !is_some(module(r.name))
+  let top = px(u, 50.0)
+  -- the row of buttons
+  let by = iy + px(u, 11.0); let bl = if r.busy > 0 then "Weaving …" else "Weave it in"
+  if Ui.button(u, ix + pad, by, bl, changed || r.busy > 0) && r.busy == 0 { r.busy = 3 }
+  var bx = ix + pad + Ui.button_width(u, bl) + px(u, 8.0)
+  if changed && is_some(module(r.name)) {
+    if Ui.button(u, bx, by, "Take it back", false) {
+      Edit.set_text(e, r.was); e.hint = []; r.msg = ""; u.again = true
+    }
+    bx = bx + Ui.button_width(u, "Take it back") + px(u, 8.0)
+  }
+  else if r.name == "Mine" && is_some(module("Mine")) {
+    if Ui.button(u, bx, by, "Visit it", false) { Shell.go("world:Mine") }
+  }
+  else { Ui.label(u, Font.text, 13.0, bx, by + px(u, 18.0), "Ctrl+Enter", u.t.faint); () }
+  if r.busy > 0 {
+    u.anim = true
+    if u.kind == 22 {
+      r.busy = r.busy - 1; if r.busy == 1 { r.busy = 0; Shell.after = Some(fn() weave_in(r)) }
+    }
+  }
+  Ui.hline(u, ix, iy + top, iw, u.t.line)
+  Ui.scrolled(u, r.sc, e.id + 77, ix, iy + top, iw, ih - top, fn(t) {
+    let end_ = about(u, r, ix + pad, t + px(u, 8.0), iw - 2.0 * pad); end_ - t + px(u, 20.0)
+  })
+}
+fn open_name(m: String, wd: String) {
+  match find(m, wd) {
+    Some((q, g)) => {
+      let r = room(q); Shell.go("src:" ++ q); let (l, _) = Ast.line_col(r.was, g.gpos)
+      Edit.go_to(Shell.u, r.ed, l - 1, 0)
+    }
+    None => if is_some(module(wd)) { Shell.go("src:" ++ wd) }
+  }
+}
+fn about(u: Ui, r: Room, x: Float, y0: Float, w: Float) -> Float {
+  var y = y0; let e = r.ed
+  if r.msg != "" {
+    y = Desk.prose(
+      u, Font.text, 14.5, x, y, w, r.msg, if r.bad then u.t.madder else u.t.verdigris
+    ) + px(u, 6.0)
+    if r.other != "" {
+      if Ui.link(
+        u, Font.text, 14.5, x, y + px(u, 14.0), "Go there", u.t.indigo
+      ) { Shell.go(r.other) }
+      y = y + px(u, 28.0)
+    }
+  }
+  let wd = Desk.word_at(Edit.line(e, e.cur.ln), e.cur.col); let en = enclosing(e, e.cur.ln)
+  if wd != "" && wd != en {
+    match find(r.name, wd) {
+      Some((q, g)) => {
+        y = Desk.title(
+          u, x, y, if q == r.name then wd else Str.concat([q, ".", g.gname]), u.t.indigo
+        )
+        y = Desk.text(u, x, y, w, 13.0, Ast.show_ty(g.gsch.sty), false) + px(u, 2.0)
+        if g.gdoc != "" { y = Desk.prose(u, Font.text, 14.5, x, y, w, g.gdoc, u.t.soft) }
+        y = y + px(u, 10.0)
+      }
+      None => ()
+    }
+  }
+  match module(r.name) { None => y, Some(m) => match Dict.get(m.vals, en) {
+    None => {
+      if en == "" && m.mdoc != "" {
+        y = Desk.prose(u, Font.text, 14.5, x, y, w, m.mdoc, u.t.soft)
+      }
+      y
+    }
+    Some(g) => {
+      y = Desk.title(u, x, y, en, u.t.madder)
+      y = Desk.text(u, x, y, w, 13.0, Ast.show_ty(g.gsch.sty), false) + px(u, 2.0)
+      if g.gdoc != "" {
+        y = Desk.prose(u, Font.text, 14.5, x, y, w, g.gdoc, u.t.soft) + px(u, 4.0)
+      }
+      if g.gkind == 1 {
+        y = Desk.title(u, x, y, "is now", u.t.faint)
+        let s = Show.show(g.gsch.sty, (@cast(Mem.peek(g.gaddr)): Int))
+        y = Desk.text(
+          u, x, y, w, 12.5,
+          if len(s) > 1500 then Str.sub(s, 0, Edit.byte_at(s, 1400)) ++ " …" else s, false
+        )
+      }
+      else {
+        let ls = listing_of(g); y = y + px(u, 6.0)
+        let t = Str.concat(
+          [if show_code then "Hide" else "Show", " its ", Str.of_int(len(ls)), " instructions"]
+        )
+        if Ui.button(u, x, y, t, false) { show_code = !show_code; u.again = true }
+        y = y + px(u, 38.0)
+        if show_code { -- the instructions that come from the line of the caret are marked
+          let lh = Math.near(12.5 * u.k * 1.45)
+          let from = Edit.offset(e, Pt { ln: e.cur.ln, col: 0 })
+          let upto = from + len(Edit.line(e, e.cur.ln)); let same = Edit.text(e) == r.was
+          let cy0 = float(u.s.cy0); let cy1 = float(u.s.cy1)
+          for i in 0..len(ls) {
+            let ly = y + lh * float(i)
+            if ly + lh > cy0 && ly < cy1 {
+              let (s, p) = ls[i]
+              if same && p >= from && p <= upto {
+                Ui.fill(u, x - px(u, 6.0), ly, w + px(u, 12.0), lh, u.t.sel)
+              }
+              Font.draw(u.s, Font.mono, 12.5 * u.k, x, ly + lh * 0.74, s, u.t.ink); ()
+            }
+          }
+          y = y + lh * float(len(ls))
+        }
+      }
+      y
+    }
+  } }
+}
+fn place(a: String) -> Shell.Place {
+  let n = if a == "" then "Prelude" else a; let r = room(n)
+  Shell.Place { title: "Workshop: " ++ n, view: fn(u, x, y, w, h) view(u, r, x, y, w, h) }
+}
+let started = {
+  let before = Shell.landing; Shell.register("src", fn() place(Shell.arg))
+  Shell.landing = fn(p, l) {
+    if Str.starts(p, "src:") {
+      match Str.to_int(l) {
+        Some(n) => { let r = room(Str.from(p, 4)); Edit.go_to(Shell.u, r.ed, n - 1, 0) }
+        None => match find(Str.from(p, 4), l) {
+          Some((q, g)) if q == Str.from(p, 4) => {
+            let r = room(q); let (k, _) = Ast.line_col(r.was, g.gpos)
+            Edit.go_to(Shell.u, r.ed, k - 1, 0)
+          }
+          _ => ()
+        }
+      }
+    }
+    else { before(p, l) }
+  }
+  true
+}

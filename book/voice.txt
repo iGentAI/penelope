@@ -1,0 +1,25 @@
+# The voice
+
+The lines of Homer on the first page were made to be heard. It is thought that such lines were sung for centuries before anybody wrote them down. How that sounded, nobody knows. But the letters say more about it than one would think.
+
+## Long and short
+
+Greek syllables are long or short, as notes are. A line of Homer has six feet. A foot is a long syllable and two short ones, or two long ones, and two short ones last as long as one long one. So the line has a beat, and one can count it out from the letters alone. A [program](src:Verse) does it here. It takes liberties only where the poets took them, and as few as it can. It has been sent through the whole Odyssey: all 12,107 lines go into six feet. There are thirty-two ways to fill them, and thirty-one of them occur.
+
+## High and low
+
+The signs above the letters were put there centuries after Homer, it is said to help foreigners. They tell where the voice went up: ά where it rises, ᾶ where it rises and sinks again, ὰ where it does not quite rise. So the text holds a tune as well, though only its peaks. Stefan Hagel and Georg Danek have shown how a singer with a lyre of four strings could get from peak to peak. The [singer](world:Singer) here follows them, though not in everything.
+
+## A throat
+
+What is left is the voice itself. Two folds in the throat part and close, some two hundred times a second, and make a buzz. Above them lie two hollows, one behind the tongue and one before it, and they let some tones of the buzz through better than others. That is all there is to a vowel.
+
+!vowels | Press into the field and pull. Below: the tones of the buzz, and what throat and mouth leave of them.
+
+Consonants are what gets in the way: lips that close, a tongue that flutters, air that hisses past the teeth. The [throat](src:Throat) that sings here is a program of some four hundred lines. Nothing in it was ever recorded.
+
+## What is guessed
+
+The pace, the way from one peak to the next, the lyre, the colour of the voice: all that is guessed. Whether one can understand it was tried out while this place was being made. A program that writes down the sounds of any language, and had never been told that it would be Greek, was made to listen,^[It stayed outside. There is no such thing in here.] and the throat was tuned until it understood more. Then it was given sixty lines that it had not heard before. Of a hundred sounds it wrote down eighty as they were meant, and took six more for their nearest neighbours.
+
+He sings [in the hall](world:Singer) now. Write him a line, if you like.

@@ -1,0 +1,241 @@
+-- The garbage collector: conservative roots, exact object layout, mark and sweep, nothing
+-- moves.  The heap is a parseable sequence of objects and free blocks. Allocation bumps a
+-- pointer through one free block after another (HP..HL). A word is a pointer when its top 16
+-- bits are 0x7EED and it names the start of an object, which a bitmap built at the start of
+-- each collection can tell. Most of what is young is dead when the collector comes. It is
+-- walked over once, to find where things begin; after that only what lives is looked at.
+
+let heap_base = 0x03000000
+let heap_end = 0x0F800000
+-- the workspace. One bit per 8 heap bytes: does something begin there? 3.2 MB
+let bitmap = 0x0F800000
+-- one bit per 64 heap bytes: does anything that lives begin in there? 400 KB
+let blocks = 0x0FB20000
+-- the large holes there were before, place and size: they are empty already. The last entry
+-- stays 0
+let large = 0x0FB84000
+let large_end = 0x0FBC3FF0
+let stack_base = 0x0FBC4000 -- mark stack
+let stack_top = 0x0FFF0000
+var budget = 32000000      -- collect after this much allocation even if memory is left
+-- How many collections there have been in this moment. A moment in which so much happens is
+-- given more room after each, up to three times as much: then the collector comes less often,
+-- and what is old does not have to be searched so many times. In all others what survives shall
+-- lie close together, or the past would grow large.
+var rounds = 0
+fn thrifty() { budget = 16000000 } -- while the universe is built: survivors lie closer together
+fn generous() { budget = 32000000 }
+-- of a large hole no more than this is handed out at once: otherwise the first collection would
+-- come only when
+let portion = 4000000
+                           -- all memory has been walked through, and what survived would lie
+                           -- scattered over all of it
+
+-- the first free block, linked through its first payload word; it has a fixed place (0xA0) so
+-- that a universe can be folded from outside before it is packed
+fn holes() -> Int = Mem.peek(0xA0)
+fn set_holes(p: Int) { Mem.poke(0xA0, p) }
+-- What the universe was packed with lives nearly for ever. It ends here (0xA8); it is searched
+-- for pointers but never swept, so that collecting takes as long as what is young, not as long
+-- as what there is.
+var young = 0x03000000
+fn old_end() -> Int { let p = Mem.peek(0xA8); if p == 0 then heap_base else p }
+var allocated = 0          -- bytes handed out since the last collection
+var run_start = 0          -- where the current run began
+var live = 0               -- bytes that survived the last collection
+var count = 0              -- number of collections
+
+fn free_block(p: Int, bytes: Int, next: Int) {
+  @st64(p, 0, ((bytes - 8) << 32) | 0x3FF); if bytes >= 16 { @st64(p, 1, next) }
+}
+fn size_of(h: Int) -> Int {
+  let n = h >>> 32; match (h >> 8) & 255 { 1 => 8 + ((n + 7) & -8), 3 => 8 + n, _ => 8 + 8 * n }
+}
+
+-- called by the machine when HP..HL cannot hold `size` bytes
+fn more(size: Int) {
+  let hp = Mem.peek(0x80); let hl = Mem.peek(0x88)
+  -- 0: no run has begun since the last housekeeping, or since the universe was packed
+  if hp != 0 { allocated += hp - run_start }
+  if hl - hp >= 8 { free_block(hp, hl - hp, 0) }
+  if allocated > budget * min(3, rounds + 1) || !take_hole(size) {
+    rounds += 1
+    -- this runs on a stack of its own; the frame that asked is found through the link, and may
+    -- be up to 256 words tall
+    let me = @fp(); collect(me - 8 * (@ld64(me, 0) >>> 32) + 2048)
+    if !take_hole(size) {
+      Mem.poke(0x80, heap_end); Mem.poke(0x88, heap_end); run_start = heap_end; oom()
+    }
+  }
+}
+fn oom() { set_holes(0); @throw("out of memory") }
+fn take_hole(size: Int) -> Bool {
+  while holes() != 0 {
+    let p = holes(); let n = 8 + (@ld64(p, 0) >>> 32); let next = @ld64(p, 1)
+    let most = ((size + 7) & -8) + portion; var take = n
+    if n > most + 64 { take = most; free_block(p + most, n - most, next); set_holes(p + most) }
+    else { set_holes(next) }
+    if n >= size {
+      @fill32(p, 0, 4) -- the rest of a hole is zero already
+      Mem.poke(0x80, p); Mem.poke(0x88, p + take); run_start = p
+      return true
+    }
+  }
+  false
+}
+
+-- a moment of housekeeping, asked for by the host when nothing else happens
+fn tidy() {
+  let hp = Mem.peek(0x80); let hl = Mem.peek(0x88)
+  if hp != 0 { allocated += hp - run_start }
+  if hl - hp >= 8 { free_block(hp, hl - hp, 0) }
+  Mem.poke(0x80, 0); Mem.poke(0x88, 0); run_start = 0
+  if allocated > 0 { collect(@fp()) }
+}
+
+fn setup() { -- one hole: everything
+  free_block(heap_base, heap_end - heap_base, 0); set_holes(heap_base); allocated = 0
+  Mem.poke(0x80, 0); Mem.poke(0x88, 0); run_start = 0
+}
+
+fn is_start(p: Int) -> Bool = p >= young
+  && p < heap_end && p & 7 == 0
+  && (@ld8(bitmap + ((p - heap_base) >> 6), 0) >> ((p >> 3) & 7)) & 1 == 1
+
+fn collect(top: Int) { -- top: the end of the part of the stack that is in use
+  count += 1; young = old_end(); let base = heap_base; let e = heap_end; let y = young
+  -- 1. which addresses are object starts? 64 answers are written at once
+  let bits = bitmap; var a = bits; var w = 0; var p = y; var big = large
+  while p < e {
+    let h = @ld64(p, 0); let i = p - base; let kind = h & 0xFF00
+    if kind != 0x0300 {
+      let b = bits + ((i >>> 9) << 3)
+      if b != a { @st64(a, 0, w); a = b; w = 0 }
+      w = w | (1 << (i >>> 3))
+      p += if kind == 0x0100 then 8 + (((h >>> 32) + 7) & -8) else 8 + ((h >>> 32) << 3)
+    }
+    else {
+      let n = 8 + (h >>> 32)
+      if n >= 4096 && big < large_end { @st64(big, 0, p); @st64(big, 1, n); big += 16 }
+      p += n
+    }
+  }
+  @st64(a, 0, w)
+  -- 2. mark from the system page, static data and the stack
+  mark_range(0x40, 0x400)
+  mark_range(0x02800000, Mem.peek(0x68))
+  mark_range(0x02A00000, top)
+  mark_range(base, y)
+  -- 3. sweep: from one that lives to the next, and what lies between them becomes a hole
+  first_hole = 0; last_hole = 0; next_large = large; var end_ = y; var sum = y - base
+  var b = blocks + (((y - base) >>> 12) << 3); let be = blocks + ((e - base) >>> 9)
+  while b < be {
+    var v = @ld64(b, 0)
+    while v != 0 {
+      -- the place of a block, counted from the beginning of the heap
+      let i = ((b - blocks) << 9) + (@ctz(v) << 6); v = v & (v - 1)
+      var s = @ld8(bits + (i >>> 6), 0)
+      while s != 0 {
+        let q = base + i + (@ctz(s) << 3); s = s & (s - 1); let h = @ld64(q, 0)
+        if h & 0x10000 != 0 {
+          @st64(q, 0, h & -65537); if q > end_ { hole(end_, q) }
+          let n = size_of(h); end_ = q + n; sum += n
+        }
+      }
+    }
+    b += 8
+  }
+  if end_ < e { hole(end_, e) }
+  set_holes(first_hole); live = sum; allocated = 0
+  -- leave no trace of the workspace
+  @fill32(bits, 0, (e - base) >> 8); @fill32(blocks, 0, (e - base) >> 11)
+  @fill32(large, 0, (big - large) >> 2)
+  @fill32(stack_base, 0, (deepest - stack_base) >> 2); deepest = stack_base
+}
+var deepest = 0x0FBC4000   -- how far the mark stack has been used
+var first_hole = 0
+var last_hole = 0
+var next_large = 0
+-- Nobody needs what lies from a to b any more. It is cleared; only the large holes in it are
+-- empty already, but for their first two words.
+fn hole(a: Int, b: Int) {
+  var p = a; var x = @ld64(next_large, 0)
+  while x != 0 && x < b {
+    @fill32(p, 0, (x + 16 - p) >> 2); p = x + @ld64(next_large, 1); next_large += 16
+    x = @ld64(next_large, 0)
+  }
+  @fill32(p, 0, (b - p) >> 2); free_block(a, b - a, 0)
+  if b - a >= 64 {
+    if last_hole == 0 { first_hole = a } else { @st64(last_hole, 1, a) }
+    last_hole = a
+  }
+}
+
+-- Look for pointers from a to b, eight words at a turn. This goes over everything old at every
+-- collection, and most of what is there points to what is old as well; so it asks as little as
+-- possible of every word: is its upper half the mark of a pointer? is it young?
+fn mark_range(a: Int, b: Int) {
+  let tag = 0x7EED0000; let y = young; var p = a; let e = b - 56
+  while p < e {
+    if @ld32(p, 1) == tag { let q = @ld32(p, 0); if q >= y { mark(q) } }
+    if @ld32(p, 3) == tag { let q = @ld32(p, 2); if q >= y { mark(q) } }
+    if @ld32(p, 5) == tag { let q = @ld32(p, 4); if q >= y { mark(q) } }
+    if @ld32(p, 7) == tag { let q = @ld32(p, 6); if q >= y { mark(q) } }
+    if @ld32(p, 9) == tag { let q = @ld32(p, 8); if q >= y { mark(q) } }
+    if @ld32(p, 11) == tag { let q = @ld32(p, 10); if q >= y { mark(q) } }
+    if @ld32(p, 13) == tag { let q = @ld32(p, 12); if q >= y { mark(q) } }
+    if @ld32(p, 15) == tag { let q = @ld32(p, 14); if q >= y { mark(q) } }
+    p += 64
+  }
+  while p < b { if @ld32(p, 1) == tag { let q = @ld32(p, 0); if q >= y { mark(q) } }; p += 8 }
+}
+-- something lives at q
+fn alive(q: Int, h: Int) {
+  let i = q - heap_base; let b = blocks + (i >>> 9); @st64(q, 0, h | 0x10000)
+  @st8(b, 0, @ld8(b, 0) | (1 << ((i >>> 6) & 7)))
+}
+-- mark everything reachable from the object at p0 with an explicit stack
+fn mark(p0: Int) {
+  if !is_start(p0) { return () }
+  let h0 = @ld64(p0, 0)
+  if h0 & 0x10000 != 0 { return () }
+  alive(p0, h0)
+  if (h0 >> 8) & 255 != 0 { return () }
+  var sp = stack_base; let tag = 0x7EED0000; let y = young; let base = heap_base
+  let bits = bitmap; let own = blocks; let past = heap_end; let bottom = stack_base
+  @st64(sp, 0, p0); sp += 8; if sp > deepest { deepest = sp }
+  while sp > bottom {
+    sp -= 8
+    var p = @ld64(sp, 0); let e = p + 8 * (@ld64(p, 0) >>> 32) + 8; p += 8
+    while p < e {
+      if @ld32(p, 1) == tag {
+        -- is_start and alive, written out: this is where the time goes
+        let q = @ld32(p, 0); let i = q - base
+        if q >= y && q < past && q & 7 == 0
+          && (@ld8(bits + (i >>> 6), 0) >>> ((i >>> 3) & 7)) & 1 == 1 {
+            let h = @ld64(q, 0)
+            if h & 0x10000 == 0 {
+              let b = own + (i >>> 9); @st64(q, 0, h | 0x10000)
+              @st8(b, 0, @ld8(b, 0) | (1 << ((i >>> 6) & 7)))
+              if h & 0xFF00 == 0 {
+                if sp >= stack_top { mark_deep(q) }
+                else { @st64(sp, 0, q); sp += 8; if sp > deepest { deepest = sp } }
+              }
+            }
+          }
+      }
+      p += 8
+    }
+  }
+}
+-- the mark stack is full: go on with ordinary recursion for this object
+fn mark_deep(p: Int) {
+  let n = @ld64(p, 0) >>> 32
+  for i in 1..n + 1 { let v = @ld64(p, i); if v >>> 48 == 0x7EED { deep(v & 0xFFFFFFFF) } }
+}
+fn deep(q: Int) {
+  if is_start(q) {
+    let h = @ld64(q, 0)
+    if h & 0x10000 == 0 { alive(q, h); if (h >> 8) & 255 == 0 { mark_deep(q) } }
+  }
+}

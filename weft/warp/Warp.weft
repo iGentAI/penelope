@@ -1,0 +1,696 @@
+-- Reading a page of Warp: definitions, theorems and questions, one after the other.
+import Core (..)
+import Syn (
+  Rx, RK, RVar, RHole, RApp, RFun, RPi, RArrow, REx, RLet, RBin, RUn, RAnn, RProj, RField, RIf,
+  RMatch, RTup, RPair, RList, RHave, RShow, RB, Alt, Cmd, DBody, BTerm, BAlts, DAxiom, DInd,
+  DDef, DExample, DCheck, DEval, DPrint, DOpen, DRec, oops
+)
+import Elab (check, infer, bind, bind_dark, sort, settle, finish, begin, zonk, Pn, NV, NC, Row)
+import Tactic (freeze, thaw, frozen)
+
+-- 0 an answer, 1 accepted, 2 refused, 3 a warning
+type Note = { from: Int, upto: Int, kind: Int, text: String }
+type Tel = List<(Bind, Tm)>                        -- binders, the last first
+fn telescope(cx0: Cx, bs: List<RB>) -> (Cx, Tel) {
+  var cx = cx0; var t = []
+  for b in bs {
+    let a = match b.btype { Some(e) => fst(sort(cx, e)), None => Elab.hole(cx, VU(1), b.bpos) }
+    t = [(Bind { bn: b.bname, bi: b.bimp }, a), ..t]; let k = bind(cx, b.bname, eval(cx.env, a))
+    cx =
+      if b.bimp then
+        Cx { ..k, locs: match k.locs { [l, ..r] => [Loc { ..l, lbi: true }, ..r], ls => ls } }
+      else k
+  }
+  (cx, t)
+}
+fn pis(t: Tel, b: Tm) -> Tm = List.fold(t, b, fn(r, p) { let (x, a) = p; Pi(x, a, r) })
+fn lams(t: Tel, b: Tm) -> Tm = List.fold(t, b, fn(r, p) { let (x, a) = p; Lam(x, a, r) })
+fn clean(t: Tm) -> Tm = zonk(0, [], t)
+
+-- Names of one letter that nobody has introduced stand for types: `theorem t (x : A) : x = x`.
+fn letter_name(s: String) -> Bool {
+  let (c, k) = Str.decode(s, 0); let up = (c >= 'A' && c <= 'Z') || (c >= 0x3B1 && c <= 0x3C9)
+  if !up { return false }
+  var i = k
+  while i < len(s) {
+    let (d, j) = Str.decode(s, i)
+    if !((d >= '0' && d <= '9') || (d >= 0x2080 && d <= 0x2089) || d == '\'') { return false }
+    i += j
+  }
+  true
+}
+fn loose(e: Rx, own: List<String>, out: Vec.Vec<String>) {
+  fn go(x) { loose(x, own, out) }
+  fn binders(bs, body) {
+    var o = own
+    for b in bs {
+      match b.btype { Some(t) => loose(t, o, out), None => () }; o = [b.bname, ..o]
+    }
+    match body { Some(x) => loose(x, o, out), None => () }
+  }
+  match e.k {
+    RVar(s) => if letter_name(s)
+      && !List.any(own, fn(x) x == s) && !is_some(Elab.global(s))
+      && !List.any(Vec.to_list(out), fn(x) x == s) { Vec.push(out, s) }
+    RApp(f, xs) => { go(f); for (_, x) in xs { go(x) } }
+    RFun(bs, b) => binders(bs, Some(b))
+    RPi(bs, b) => binders(bs, Some(b))
+    REx(bs, b) => binders(bs, Some(b))
+    RArrow(a, b) => { go(a); go(b) }
+    RBin(_, a, b) => { go(a); go(b) }
+    RUn(_, a) => go(a)
+    RAnn(a, b) => { go(a); go(b) }
+    RPair(xs) => List.each(xs, go)
+    RTup(xs) => List.each(xs, go)
+    RList(xs) => List.each(xs, go)
+    RProj(a, _) => go(a)
+    RField(a, _) => go(a)
+    RIf(a, b, c) => { go(a); go(b); go(c) }
+    _ => ()
+  }
+}
+fn auto(bs: List<RB>, ty: List<Rx>) -> List<RB> {
+  let out = Vec.new(); var own = []
+  for b in bs {
+    match b.btype { Some(t) => loose(t, own, out), None => () }; own = [b.bname, ..own]
+  }
+  for t in ty { loose(t, own, out) }
+  List.append(
+    List.map(Vec.to_list(out), fn(n) RB {
+      bname: n, btype: Some(Rx { p: 0, e: 0, k: Syn.RSort(1) }), bimp: true, bpos: 0
+    }),
+    bs
+  )
+}
+
+-- ------------------------------------------------------------------ definitions by lines
+fn bind_pat(cx: Cx, q: Pn, ty: Val) -> (Cx, Val, Pt) = match q {
+  NV(n) => (if n == "_" then bind_dark(cx, "x", ty) else bind(cx, n, ty), var_(cx.n), PtV)
+  NC(c, qs) => {
+    let i = match c.ck { KCon(i, _) => i, _ => fail("pattern") }; let ps = Elab.params(i, ty)
+    var t = type_of(c); var v = con(c)
+    for a in ps {
+      t = match whnf(t) { VPi(_, _, r) => inst(r, a.av), _ => t }; v = vapp(v, a.av, true)
+    }
+    var k = cx; var pts = []
+    for q2 in qs {
+      match whnf(t) {
+        VPi(_, a, r) => {
+          let (k2, x, pt) = bind_pat(k, q2, a); k = k2; v = vapp(v, x, false); t = inst(r, x)
+          pts = [pt, ..pts]
+        }
+        _ => fail("pattern")
+      }
+    }
+    (k, v, PtC(c, List.rev(pts)))
+  }
+}
+fn clause(cx: Cx, tv: Val, a: Alt) -> Eqn {
+  var k = cx; var ty = tv; var pts = List.repeat(cx.n, PtV)
+  fn dark() {
+    loop {
+      match whnf(ty) {
+        VPi(b, d, c) if b.bi => {
+          ty = inst(c, var_(k.n)); k = bind_dark(k, b.bn, d); pts = [PtV, ..pts]
+        }
+        _ => break
+      }
+    }
+  }
+  for p in a.pats {
+    dark()
+    match whnf(ty) {
+      VPi(_, d, c) => {
+        let (k2, v, pt) = bind_pat(k, Elab.pattern(k, p, d), d); k = k2; pts = [pt, ..pts]
+        ty = inst(c, v)
+      }
+      _ => oops(p.p, "one pattern too many")
+    }
+  }
+  let r = check(k, a.rhs, ty); finish()
+  Eqn { ep: List.rev(pts), en: k.n, er: zonk(k.n, k.env, r) }
+}
+fn vars_in(p: Pt) -> Int =
+  match p { PtV => 1, PtC(_, ps) => List.fold(ps, 0, fn(n, q) n + vars_in(q)) }
+fn number_pt(p: Pt, n: Int) -> (Pn, Int) = match p {
+  PtV => (NV(Str.of_int(n)), n + 1)
+  PtC(c, ps) => {
+    var k = n; var r = []
+    for q in ps { let (x, j) = number_pt(q, k); k = j; r = [x, ..r] }
+    (NC(c, List.rev(r)), k)
+  }
+}
+fn number_all(ps: List<Pt>) -> List<Pn> {
+  var k = 0; var r = []
+  for q in ps { let (x, j) = number_pt(q, k); k = j; r = [x, ..r] }
+  List.rev(r)
+}
+-- calls of f inside t: their arguments and how many binders deep they are
+fn calls(t: Tm, f: Const, d: Int, out: Vec.Vec<(List<Tm>, Int)>) {
+  let (h, xs) = unapp(t)
+  (match h {
+    C(c) if same(c, f) => Vec.push(out, (List.map(xs, fst), d))
+    App(_, _, _) => ()
+    Lam(_, a, b) => { calls(a, f, d, out); calls(b, f, d + 1, out) }
+    Pi(_, a, b) => { calls(a, f, d, out); calls(b, f, d + 1, out) }
+    Let(_, a, v, b) => { calls(a, f, d, out); calls(v, f, d, out); calls(b, f, d + 1, out) }
+    _ => ()
+  })
+  for (x, _) in xs { calls(x, f, d, out) }
+}
+-- The kernel knows no recursion, only recursors. So find an argument of which every call takes
+-- a direct part, and let the recursor of its type do the walking; the other arguments that
+-- change are carried along inside.
+fn compile(f: Const, eqs: List<Eqn>, na: Int, pos: Int) -> Tm {
+  var cx = nowhere; var ty = type_of(f); var lam = []; var tl = []
+  for _ in 0..na {
+    match whnf(ty) {
+      VPi(b, a, c) => {
+        lam = [(b, quote(cx.n, a)), ..lam]; tl = [a, ..tl]; ty = inst(c, var_(cx.n))
+        cx = bind(cx, if b.bn == "" then "a" else b.bn, a)
+      }
+      _ => oops(pos, "too many patterns")
+    }
+  }
+  let tys = Arr.of_list(List.rev(tl)); let n = na; let res = ty
+  let infos =
+    List.map(eqs, fn(e) { let v = Vec.new(); calls(e.er, f, 0, v); (e, Vec.to_list(v)) })
+  let any_call = List.any(infos, fn(p) !List.is_empty(snd(p)))
+  for (_, cs) in infos {
+    for (xs, _) in cs {
+      if List.len(xs) < na {
+        oops(pos, f.cn ++ " must be given all its arguments when it calls itself")
+      }
+    }
+  }
+  fn first_var(e: Eqn, k: Int) -> Int =
+    List.fold(List.take(e.ep, k), 0, fn(s, p) s + vars_in(p))
+  fn is_var(e: Eqn, x: Tm, d: Int, no: Int) -> Bool =
+    match x { V(i) => i - d == e.en - 1 - no, _ => false }
+  fn direct(e: Eqn, k: Int, x: Tm, d: Int) -> Bool = match List.nth(e.ep, k) {
+    PtC(c, ps) => {
+      let rf = match c.ck { KCon(i, j) => List.nth(i.recf, j), _ => [] }
+      var no = first_var(e, k)
+      for (p, r) in List.zip(ps, rf) {
+        if r && (match p { PtV => true, _ => false }) && is_var(e, x, d, no) { return true }
+        no += vars_in(p)
+      }
+      false
+    }
+    PtV => false
+  }
+  var k = -1
+  if any_call {
+    for j in 0..na {
+      if k < 0 && List.all(infos, fn(p) {
+        let (e, cs) = p
+        List.all(cs, fn(c) { let (xs, d) = c; direct(e, j, List.nth(xs, j), d) })
+      }) { k = j }
+    }
+    if k < 0 {
+      oops(pos, Str.concat([
+        "it is not clear that ", f.cn,
+        " ends: every call must take a direct part of one and the same argument"
+      ]))
+    }
+  }
+  fn leaf_of(ihs: List<(Int, Int)>, rest: List<Int>) -> Elab.Goal = fn(q, r, w) {
+    let e = List.nth(eqs, r.rid); var env = []
+    for no in 0..e.en {
+      let nm = Str.of_int(no)
+      match List.find(r.rgot, fn(g) {
+        let (x, _, _) = g; x == nm
+      }) { Some((_, v, _)) => { env = [v, ..env] }, None => fail("lost a name") }
+    }
+    ignore(w); let ts = Arr.of_list(List.map(env, fn(v) quote(q.n, v)))
+    fix(
+      map_tm(e.er, 0, fn(x, d) match x {
+        V(i) if i >= d => Some(Tactic.lift(ts[i - d], d)), _ => None
+      }),
+      q.n, 0, ihs, rest
+    )
+  }
+  fn fix(t: Tm, l: Int, d: Int, ihs: List<(Int, Int)>, rest: List<Int>) -> Tm {
+    -- calls become uses of what is known by induction
+    let (h, xs) = unapp(t); let ys = List.map(xs, fn(x) (fix(fst(x), l, d, ihs, rest), snd(x)))
+    match h {
+      C(c) if same(c, f) => {
+        let lv = match fst(List.nth(xs, k)) {
+          V(i) => l + d - 1 - i, _ => oops(pos, "a call does not take a direct part")
+        }
+        match List.find(ihs, fn(p) fst(p) == lv) {
+          Some((_, ih)) => apps(
+            apps(V(l + d - 1 - ih), List.map(rest, fn(j) (fst(List.nth(ys, j)), false))),
+            List.drop(ys, na)
+          )
+          None => oops(pos, "a call does not take a direct part")
+        }
+      }
+      Lam(b, a, c) => apps(Lam(b, fix(a, l, d, ihs, rest), fix(c, l, d + 1, ihs, rest)), ys)
+      Pi(b, a, c) => Pi(b, fix(a, l, d, ihs, rest), fix(c, l, d + 1, ihs, rest))
+      Let(b, a, v, c) => apps(
+        Let(b, fix(a, l, d, ihs, rest), fix(v, l, d, ihs, rest), fix(c, l, d + 1, ihs, rest)),
+        ys
+      )
+      _ => apps(h, ys)
+    }
+  }
+  fn rows(vals: List<(Val, Val)>) -> List<Row> = List.mapi(eqs, fn(i, e) Row {
+    rps: List.map2(number_all(e.ep), vals, fn(q, v) (q, fst(v), snd(v))), rgot: [], rid: i
+  })
+  fn miss(c: Cx) -> a = oops(pos, "not every case is covered")
+  if k < 0 {
+    let vals = List.map(List.range(0, na), fn(i) (var_(i), tys[i]))
+    return lams(lam, Elab.cases(cx, rows(vals), res, leaf_of([], []), pos, miss))
+  }
+  -- the arguments that never change stay outside
+  var p = 0
+  while p < k && List.all(infos, fn(q) {
+    let (e, cs) = q
+    (match List.nth(e.ep, p) { PtV => true, _ => false })
+      && List.all(cs, fn(c) { let (xs, d) = c; is_var(e, List.nth(xs, p), d, first_var(e, p)) })
+  }) { p += 1 }
+  let rest = List.filter(List.range(p, na), fn(j) j != k)
+  let i = match whnf(tys[k]) {
+    VN(HC(c), _) =>
+      match c.ck { KInd(i) => i, _ => oops(pos, "recursion needs an inductive type") }
+    _ => oops(pos, "recursion needs an inductive type")
+  }
+  if i.ni > 0 { oops(pos, "recursion over a type with indices is not known here") }
+  let ps = Elab.params(i, tys[k]); let tk = frozen(cx, tys[k])
+  for r in rest {
+    if r < k && Tactic.has(tk, F(-1 - r)) {
+      oops(pos, "the type of the argument that gets smaller depends on one that changes")
+    }
+  }
+  var g = frozen(cx, res)
+  for r in List.rev(rest) {
+    g = Pi(ex((Tactic.loc_at(cx, r)).ln), frozen(cx, tys[r]), close(g, -1 - r))
+  }
+  let mot = thaw(n, Lam(ex("t"), tk, close(g, -1 - k))); let mv = eval(cx.env, mot)
+  let rec = unwrap(i.rec, "recursor")
+  var t = List.fold(ps, C(rec), fn(t, a) App(t, quote(n, a.av), true)); var rt = type_of(rec)
+  for a in ps { rt = match whnf(rt) { VPi(_, _, c) => inst(c, a.av), _ => rt } }
+  t = App(t, mot, false); rt = match whnf(rt) { VPi(_, _, c) => inst(c, mv), _ => rt }
+  List.eachi(i.cons, fn(j, c) { match whnf(rt) { VPi(_, a, r) => {
+    let nf = List.nth(i.nf, j); let rf = List.nth(i.recf, j); var q = cx; var mt = a
+    var ls = []; var fs = []; var ihs = []; var vs = []
+    fn one() -> (Int, Val) {
+      match whnf(mt) {
+        VPi(b, d, e) => {
+          ls = [(Bind { bn: b.bn, bi: false }, quote(q.n, d)), ..ls]; let l = q.n
+          mt = inst(e, var_(l)); q = bind_dark(q, b.bn, d); (l, d)
+        }
+        _ => fail("minor")
+      }
+    }
+    for _ in 0..nf { let (l, d) = one(); fs = [(var_(l), d), ..fs] }; let fl = List.rev(fs)
+    for (x, isr) in List.zip(fl, rf) {
+      if isr {
+        let (l, _) = one()
+        match fst(x) { VN(HV(fv), _) => { ihs = [(fv, l), ..ihs] }, _ => () }
+      }
+    }
+    for _ in rest { let (l, d) = one(); vs = [(var_(l), d), ..vs] }
+    let whole =
+      vapps(vapps(con(c), List.rev(ps)), List.map(fs, fn(x) Arg { av: fst(x), ai: false }))
+    var others = List.rev(vs); var vals = []
+    for m in 0..na {
+      if m < p { vals = [(var_(m), tys[m]), ..vals] }
+      else if m == k { vals = [(whole, tys[k]), ..vals] }
+      else { vals = [List.head(others), ..vals]; others = List.tail(others) }
+    }
+    let mine = List.filter_map(rows(List.rev(vals)), fn(r) Elab.special(r, whole, whole, c, fl))
+    let body = Elab.cases(q, mine, mt, leaf_of(ihs, rest), pos, miss)
+    t = App(t, lams(ls, body), false); rt = inst(r, VU(0))
+  }, _ => () } })
+  t = App(t, V(n - 1 - k), false)
+  for r in rest { t = App(t, V(n - 1 - r), false) }
+  lams(lam, t)
+}
+fn by_lines_(n: String, cx: Cx, fty: Tm, tv: Val, as_: List<Alt>, thm: Bool, pos: Int) -> Const {
+  let mark = Kernel.log; let draft = Kernel.enter(Kernel.make(n, KAxiom, fty, None, 0, []))
+  let (eqs, na, def) = match attempt(fn() {
+    let eqs = List.map(as_, fn(a) { let e = clause(cx, tv, a); begin(); e })
+    let na = List.len((List.head(eqs)).ep); (eqs, na, compile(draft, eqs, na, pos))
+  }) { Ok(r) => { Kernel.rollback(mark); r }, Err(e) => { Kernel.rollback(mark); fail(e) } }
+  let c = Kernel.define(n, fty, def, thm)
+  if !thm {
+    c.narg = na
+    c.eqs = List.map(eqs, fn(e) Eqn {
+      ..e,
+      er: map_tm(e.er, 0, fn(t, _) match t { C(d) if same(d, draft) => Some(C(c)), _ => None })
+    })
+  }
+  c
+}
+
+-- ------------------------------------------------------------------ commands
+fn define(c: Cmd, n: String, bs0: List<RB>, ty: Option<Rx>, b: DBody, thm: Bool) -> Const {
+  begin(); let bs = auto(bs0, match ty { Some(t) => [t], None => [] })
+  let (cx, tel) = telescope(nowhere, bs)
+  match ty {
+    Some(t) => {
+      let (tt, _) = sort(cx, t); finish(); let fty = clean(pis(tel, tt))
+      let tv = eval(cx.env, zonk(cx.n, cx.env, tt)); begin()
+      -- an unproved theorem may be used further down, but whoever uses it leans on it
+      match attempt(fn() match b {
+        BTerm(e) => {
+          let x = check(cx, e, tv); finish()
+          Kernel.define(n, fty, clean(lams(tel, zonk(cx.n, cx.env, x))), thm)
+        }
+        BAlts(as_) => by_lines_(n, cx, fty, tv, as_, thm, c.cp)
+      }) {
+        Ok(k) => k
+        Err(e) => {
+          if thm && !is_some(live(n)) { let k = Kernel.axiom(n, fty); k.doc = "not proved" }
+          fail(e)
+        }
+      }
+    }
+    None => match b {
+      BTerm(e) => {
+        let (x, t) = infer(cx, e); finish()
+        Kernel.define(n, clean(pis(tel, quote(cx.n, t))), clean(lams(tel, x)), thm)
+      }
+      _ => oops(c.cp, "a definition by lines needs its type")
+    }
+  }
+}
+fn live(n: String) -> Option<Const> =
+  match Kernel.find(n) { Some(k) if !same(k, Kernel.gone) => Some(k), _ => None }
+fn short(full: String) {
+  let s = Kernel.last_name(full); let old = or_else(Dict.get(Elab.shorts, s), [])
+  if !List.any(old, fn(x) x == full) { Dict.put(Elab.shorts, s, [full, ..old]) }
+}
+fn full_name(ty: String, c: String) -> String =
+  if Str.starts(c, ty ++ ".") then c else Str.concat([ty, ".", c])
+fn inductive(
+  n: String, bs0: List<RB>, ty: Option<Rx>, cs: List<(String, List<RB>, Option<Rx>, Int)>
+) -> Const {
+  begin(); let bs = auto(bs0, match ty { Some(t) => [t], None => [] })
+  let (cx, tel) = telescope(nowhere, bs)
+  let tt = match ty { Some(t) => fst(sort(cx, t)), None => U(1) }; finish()
+  let fty = clean(pis(tel, tt)); let np = List.len(tel)
+  let hid = List.map(tel, fn(p) (Bind { ..fst(p), bi: true }, snd(p)))
+  let k = Kernel.inductive(n, fty, np, fn(me) List.map(cs, fn(c) {
+    let (cn, as_, ct, pos) = c; begin(); let (q, t2) = telescope(cx, as_)
+    let r = match ct {
+      Some(e) => fst(sort(q, e))
+      None => apps(C(me), List.mapi(List.repeat(np, 0), fn(i, _) (V(q.n - 1 - i), false)))
+    }
+    finish(); ignore(pos)
+    (full_name(n, cn), clean(pis(hid, pis(t2, r))))
+  }))
+  for (cn, _, _, _) in cs { short(full_name(n, cn)) }; k
+}
+fn structure(
+  c: Cmd, n: String, bs: List<RB>, ty: Option<Rx>, ctor: String, fs: List<(String, Rx)>
+) -> Const {
+  let pos = c.cp
+  fn mk(k: RK) -> Rx = Rx { p: pos, e: pos, k: k }
+  let all_ = auto(bs, List.map(fs, snd))
+  let k = inductive(n, all_, ty, [(
+    ctor, List.map(fs, fn(f) RB { bname: fst(f), btype: Some(snd(f)), bimp: false, bpos: pos }),
+    None, pos
+  )])
+  let own = mk(match all_ {
+    [] => RVar(n), _ => RApp(mk(Syn.RAt(n)), List.map(all_, fn(b) (false, mk(RVar(b.bname)))))
+  })
+  let hid = List.map(all_, fn(b) RB { ..b, bimp: true }); var before = []
+  let prop =
+    (match ty { Some(e) => (match e.k { Syn.RSort(0) => true, _ => false }), None => false })
+  for (f, t) in fs {
+    -- a part may speak of the parts before it
+    let t2 = List.fold(before, t, fn(r, g) mk(
+      RLet(g, None, mk(RApp(mk(RVar(Str.concat([n, ".", g]))), [(false, mk(RVar("self")))])), r)
+    ))
+    let body = mk(RMatch([mk(RVar("self"))], [Alt {
+      apos: pos, pats: [mk(RTup(List.map(fs, fn(g) mk(RVar(fst(g))))))], rhs: mk(RVar(f))
+    }]))
+    ignore(define(
+      c, Str.concat([n, ".", f]),
+      List.append(hid, [RB { bname: "self", btype: Some(own), bimp: false, bpos: pos }]),
+      Some(t2), BTerm(body), prop
+    ))
+    before = [f, ..before]
+    -- so that (mk a b).f computes to its part
+    match (live(Str.concat([n, ".", f])), live(full_name(n, ctor))) {
+      (Some(q), Some(m)) if !prop => {
+        let np = List.len(all_); let nf = List.len(fs)
+        let j = List.index_of(fs, fn(g) fst(g) == f); q.narg = np + 1
+        q.eqs = [Eqn {
+          ep: List.append(List.repeat(np, PtV), [PtC(m, List.repeat(nf, PtV))]), en: np + nf,
+          er: V(nf - 1 - j)
+        }]
+      }
+      _ => ()
+    }
+  }
+  Dict.put(Elab.fields, n, List.map(fs, fn(f) Str.concat([n, ".", fst(f)]))); k
+}
+fn describe(k: Const) -> String {
+  let kind = match k.ck {
+    KAxiom => "axiom ", KDef => "def ", KThm => "theorem ", KInd(_) => "inductive "
+    KCon(_, _) => "constructor ", KRec(_) => "recursor "
+  }
+  Str.concat([kind, k.cn, " : ", Pretty.show([], k.cty)])
+}
+fn leaning(k: Const) -> String = match (k.ck, k.leans) {
+  (KAxiom, _) => "is an axiom"
+  (_, []) => "leans on no axioms"
+  (_, xs) => "leans on " ++ Str.join(xs, ", ")
+}
+fn run(c: Cmd) -> Note {
+  fn note(kind, text) = Note { from: c.cp, upto: c.ce, kind: kind, text: text }
+  fn done(k: Const, what: String) -> Note {
+    k.doc = c.doc; k.spos = c.cp
+    for a in c.attrs { if a == "simp" { Dict.put(Elab.simps, k.cn, 1) } }
+    let w = Tactic.sorry_used; Tactic.sorry_used = false
+    if w { note(3, k.cn ++ " still has a sorry in it") } else { note(1, what ++ k.cn) }
+  }
+  Tactic.sorry_used = false; steps = 0; limit = 8000000
+  match c.c {
+    DAxiom(n, bs0, t) => {
+      begin(); let bs = auto(bs0, [t]); let (cx, tel) = telescope(nowhere, bs)
+      let (tt, _) = sort(cx, t); finish(); done(Kernel.axiom(n, clean(pis(tel, tt))), "axiom ")
+    }
+    DInd(n, bs, ty, cs) => done(inductive(n, bs, ty, cs), "")
+    DRec(n, bs, ty, k, fs) => done(structure(c, n, bs, ty, k, fs), "")
+    DDef(n, bs, ty, b, thm) => done(define(c, n, bs, ty, b, thm), "")
+    DExample(bs, t, b) => {
+      let mark = Kernel.log; let k = define(c, "example✝", bs, Some(t), b, true)
+      let r = done(k, ""); Kernel.rollback(mark); Note { ..r, text: "holds" }
+    }
+    DCheck(e) => {
+      begin(); let (t, ty) = infer(nowhere, e); finish()
+      note(
+        0, Str.concat([Pretty.show([], clean(t)), " : ", Pretty.show([], clean(quote(0, ty)))])
+      )
+    }
+    DEval(e) => {
+      begin(); let (t, _) = infer(nowhere, e); finish()
+      note(0, Pretty.show([], normal(0, eval([], clean(t)))))
+    }
+    DPrint(n) => match Elab.global(n) {
+      Some(k) => note(0, Str.concat([describe(k), "\n", leaning(k)]))
+      None => Elab.unknown(c.cp, n)
+    }
+    DOpen(n) => { Elab.opens = [n, ..Elab.opens]; note(0, "") }
+  }
+}
+-- ------------------------------------------------------------------ pages
+-- A page is read command by command, and only from the first one that has changed. All
+-- positions kept here count from the beginning of their command, so that writing above it does
+-- not disturb them.
+-- told: the steps are known
+type Done = {
+  mut start: Int, src: String, before: List<String>, opened: List<String>, notes: List<Note>,
+  mut steps: List<Tactic.Snap>, names: List<String>, cost: Int, no: Int, mut told: Bool
+}
+-- done: the last first
+type Page = {
+  pname: String, mut text: String, mut done: List<Done>,
+  mut todo: List<(Int, String, Syn.Found)>, mut version: Int
+}
+-- in the order in which they build on each other
+let shelf: Vec.Vec<Page> = Vec.new()
+fn page(n: String) -> Option<Page> {
+  for i in 0..Vec.size(shelf) { let p = Vec.get(shelf, i); if p.pname == n { return Some(p) } }
+  None
+}
+
+fn forget(mark: List<String>) { -- all that was accepted after `mark`
+  var l = Kernel.log
+  while !same(l, mark) {
+    match l {
+      [n, ..r] => { if Dict.has(Elab.simps, n) { Dict.put(Elab.simps, n, 0) }; l = r }
+      [] => return ()
+    }
+  }
+  Kernel.rollback(mark)
+}
+fn pieces(text: String) -> List<(Int, String, Syn.Found)> {
+  var r = []; var e = len(text)
+  for (p, c) in List.rev(Syn.commands(text)) {
+    r = [(p, Str.sub(text, p, e - p), c), ..r]; e = p
+  }
+  r
+}
+-- the text of a page has changed
+fn update(p: Page, text: String) {
+  p.text = text; p.version = p.version + 1; let old = List.rev(p.done); var keep = []
+  var o = old; var n = pieces(text)
+  loop {
+    match (o, n) {
+      ([d, ..r], [(at_, s, _), ..q]) if d.src == s => {
+        d.start = at_; keep = [d, ..keep]; o = r; n = q
+      }
+      _ => break
+    }
+  }
+  p.todo = n; p.done = keep
+  match o {
+    [d, ..r] => { forget(d.before); Elab.opens = d.opened; ignore(r); later_pages(p) }, [] => ()
+  }
+  if !List.is_empty(n) { later_pages(p) }
+}
+-- what stands on this page has changed; the pages after it have to be read again before they
+-- are used
+fn later_pages(p: Page) {
+  var after = false
+  for i in 0..Vec.size(shelf) {
+    let q = Vec.get(shelf, i)
+    if after && !List.is_empty(q.done) {
+      forget((List.last(q.done)).before); Elab.opens = (List.last(q.done)).opened; q.done = []
+      q.todo = pieces(q.text); q.version = q.version + 1
+    }
+    if same(p, q) { after = true }
+  }
+}
+-- read one more command of page p or of a page before it; false if there is nothing left to do
+fn advance(p: Page) -> Bool {
+  for i in 0..Vec.size(shelf) {
+    let q = Vec.get(shelf, i)
+    match q.todo {
+      [c, ..r] => { q.todo = r; q.done = [one(c, q.pname), ..q.done]; return true }, [] => ()
+    }
+    if same(p, q) { return false }
+  }
+  false
+}
+fn one(c: (Int, String, Syn.Found), name: String) -> Done {
+  let (start, src, f) = c; let before = Kernel.log; let opened = Elab.opens
+  let no = Kernel.made; Tactic.snaps = []; Syn.at = start; steps = 0
+  let n = match f {
+    Syn.Bad(p, e) => Note { from: p, upto: p + 1, kind: 2, text: e }
+    Syn.Good(k) => match attempt(fn() run(k)) {
+      Ok(n) => n
+      Err(e) => {
+        by_lines = true; as_written = false
+        Note { from: Syn.at, upto: Syn.at + 1, kind: 2, text: e }
+      }
+    }
+  }
+  limit = 0; var names = []; var l = Kernel.log
+  while !same(l, before) {
+    match l {
+      [x, ..r] => {
+        names = [x, ..names]; (match live(x) { Some(k) => { k.src = name }, None => () }); l = r
+      }
+      [] => break
+    }
+  }
+  let sn = List.map(Tactic.snaps, fn(s) Tactic.Snap { ..s, s0: s.s0 - start, s1: s.s1 - start })
+  Tactic.snaps = []
+  Done {
+    start: start, src: src, before: before, opened: opened,
+    notes: [Note {
+      ..n, from: clamp(n.from - start, 0, len(src)), upto: clamp(n.upto - start, 0, len(src))
+    }],
+    steps: sn, names: names, cost: steps, no: no, told: true
+  }
+}
+-- The steps of a proof take much room. So the library forgets them, and whoever wants to see
+-- one lets it be told again, by an elaborator that knows no more than was known then.
+fn quiet(p: Page) {
+  for d in p.done {
+    if (match d.notes {
+      [n, .._] => n.kind != 2, [] => false
+    }) && !List.is_empty(d.steps) { d.steps = []; d.told = false }
+  }
+  Elab.made = []; Elab.posts = []; Elab.work = []; trail = []; Tactic.snaps = []
+  Tactic.goals = []
+}
+fn tell(d: Done) {
+  if d.told { return () }; d.told = true
+  match Syn.commands(d.src) {
+    [(_, Syn.Good(k)), .._] => {
+      let mark = Kernel.log; let o = Elab.opens; Elab.opens = d.opened; Elab.horizon = d.no
+      Tactic.snaps = []
+      ignore(attempt(fn() {
+        steps = 0; limit = 8000000
+        match k.c {
+          DDef(_, bs, ty, b, thm) => ignore(define(k, "example✝", bs, ty, b, thm))
+          DExample(bs, t, b) => ignore(define(k, "example✝", bs, Some(t), b, true))
+          _ => ()
+        }
+      }))
+      limit = 0; by_lines = true; as_written = false; Elab.horizon = 0; Elab.opens = o
+      Kernel.rollback(mark); d.steps = Tactic.snaps; Tactic.snaps = []
+    }
+    _ => ()
+  }
+}
+fn read_all(p: Page) { while advance(p) { () } }
+-- it will be read when somebody needs it
+fn promise(name: String, text: String) { ignore(new_page(name, text)) }
+fn new_page(name: String, text: String) -> Page {
+  let p = Page { pname: name, text: "", done: [], todo: [], version: 0 }; Vec.push(shelf, p)
+  update(p, text); p
+}
+-- all notes of a page, with positions in its text
+fn notes(p: Page) -> List<Note> = List.flat_map(List.rev(p.done), fn(d) List.map(d.notes, fn(n)
+  Note { ..n, from: n.from + d.start, upto: n.upto + d.start }
+))
+fn where_is(name: String) -> Option<(String, Int)> { -- page and position of a definition
+  for i in 0..Vec.size(shelf) {
+    let p = Vec.get(shelf, i)
+    for d in p.done { if List.contains(d.names, name) { return Some((p.pname, d.start)) } }
+  }
+  None
+}
+-- a text outside the library, read after all pages; what it defines stays until `forget`
+fn loose_text(src: String) -> List<Note> {
+  if Vec.size(shelf) > 0 { read_all(Vec.top(shelf)) }
+  List.map(pieces(src), fn(c) {
+    let (st, _, _) = c; let d = one(c, ""); let n = List.head(d.notes)
+    Note { ..n, from: n.from + st, upto: n.upto + st }
+  })
+}
+
+-- for the building of the library: every refusal is said aloud
+var refused = 0
+-- say every command when it is done, for measuring
+var aloud = false
+fn load(name: String, src: String) {
+  let p = match page(name) { Some(p) => { update(p, src); p }, None => new_page(name, src) }
+  var ok = 0
+  while advance(p) {
+    if aloud {
+      let d = List.head(p.done)
+      Boot.log(Str.concat(["DONE ", (List.head(d.notes)).text, " ", Str.of_int(d.cost)]))
+    }
+  }
+  for n in notes(p) {
+    if n.kind == 2 || n.kind == 3 {
+      refused += 1; let (l, c) = Ast.line_col(src, n.from)
+      Boot.log(
+        Str.concat(["REFUSED ", name, ":", Str.of_int(l), ":", Str.of_int(c), ": ", n.text])
+      )
+    }
+    else { ok += 1 }
+  }
+  for i in 0..Vec.size(shelf) { quiet(Vec.get(shelf, i)) }
+  Boot.log(Str.concat(["warp ", name, ": ", Str.of_int(ok), " accepted"]))
+}

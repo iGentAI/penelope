@@ -1,0 +1,63 @@
+# The Loom
+
+Between the law and this page lies a computer. It has 256 megabytes of memory and 94 instructions, and it is made of nothing but what you have [seen](law): mirrors, vanes, and one light that does everything.
+
+[Go and see it](lens:loom), or [follow the light](lens:light) through it. *Esc* brings you back.
+
+## Adding without forgetting
+
+A gate can only turn a bit over. That is a hard rule for an adder, which has to carry. Where is the carry kept, and what becomes of it?
+
+!adder | Lines with a one are thick. A gate turns the bit under its cross over if the bits under its dots are set.
+
+On the way up, to the left of the thin line, every place works out its carry and hides it in *a*. Nothing may be left lying around, so on the way down everything is taken back, step by step, and at the last moment, when the carry is just there and about to vanish, it is added to *b*. What remains is the sum, and *a* as if nobody had ever touched it. The Loom adds like this with sixty-four places.
+
+That this works for *every* number of places is a theorem:
+
+```warp run
+#print the_loom_can_add
+-- 1 + 6, the lowest bit first
+#eval value ((loom_add false [(true, false), (false, true), (false, true)]).2.map Prod.snd)
+```
+
+## One pick
+
+Weavers call one throw of the shuttle a pick. Here it is one instruction. The light fetches it from memory, finds out which of the ninety-four it is, does that one and no other, writes down the result, and weaves a row into the [Cloth](cloth). The Loom has 446,104 gates in 447,712 bands. (Whether they do what they should was asked [for all numbers at once](making#for-all-numbers-at-once).) In one pick the light passes through some fifteen thousand of these bands, and meets a hundred million mirrors and vanes. When the universe was young, it moved
+
+$$ 2 \cdot 10^{12} $$
+
+cells in one pick.^[If a cell were as large as an atom and the light as fast as ours, that would take about 0.7 millionths of a second.] Now it is more than ten times as many, although nothing about the Loom has changed. The row has to be woven at the far end of the Cloth, and the way there grows with every pick. This universe slows down as it gets older: its own past lies in the way.
+
+Then the light stands at the beginning again, and everything that was only an aid is back in its place.
+
+## A loom for your hands
+
+Nobody has drawn the Loom. A program wove it out of a list of gates, one band of lines for every gate, one ring for every bit.
+
+You can do that on a small one. [Set gates on the hand loom](world:Handloom), and beside them you see what becomes of them, every mirror and every vane, and send a light through. Swing a mirror to the wrong side, and see where it goes then. And if you want to be certain, let the kernel go with it: through every case, cell by cell. Then what you have woven is a theorem, and stands in the library with the others.
+
+(The kernel that does this runs on the large Loom. That one is woven in the same way.)
+
+## Where a bit lives
+
+Memory is a tree of forks, thirty-one deep, and an address is a way through it: every bit of it sets one fork to the left or to the right. The light sets them as it goes, comes to the one leaf it was looking for, asks it or turns it over, and closes every fork behind it on the way back. [Go to the root](lens:forks) and look down.
+
+The leaves lie side by side as you see them when you look [closely at a dot](lens:pixel) of this page: thirty-two bits to a dot, eight by four, one row for red, one for green, one for blue.
+
+## With your own hand
+
+None of this is a picture of memory. It is memory. You can find that out by touching it.
+
+Here is the colour of this paper: three numbers, twenty-four bits. Press one of them, and you are taken to its vane, wherever that stands. Press the vane, and it turns. Then come back.
+
+!vanes paper | Nobody in here has done it, and nobody in here can know. But it stands on the thread of time, and can be taken back there.
+
+Every other vane that holds a bit can be turned in the same way: a dot of this page (it lasts until the page is painted again), a letter in a text, an instruction in a program. Not all of them forgive it. If the machine stops, go back to before you touched it.
+
+## What you really see
+
+All of it is there. Every cell that the lens shows is worked out from the plan of the Loom and what is in memory at that moment, and the light you follow obeys the law and nothing else. But light that is followed cell by cell needs seconds for one instruction, and it took four million of them to draw this page.
+
+So most of the time another machine does the work, a quick one: a translator that turns the instructions into code for the computer in front of you. It has to leave exactly the same memory behind. Whenever you look closely enough, the light takes over where the quick machine stands.
+
+You need not believe that both do the same. Ask *why* a dot of this page has its colour, and choose *watch light do it*. Then press *to the next pick*. The light goes the whole way, a hundred million encounters, in a few seconds. Meanwhile you see what it has in its hands: all vanes of the Loom, register by register, and the forks that it wakes on its way through memory. And then what it has done is compared: every bit of the row in the Cloth, the registers, and memory. What else has been checked, and how, is told [at the end](making).

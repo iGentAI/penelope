@@ -1,0 +1,103 @@
+-- Linked lists.
+
+fn len(xs: List<a>) -> Int { var n = 0; for _ in xs { n += 1 }; n }
+fn is_empty(xs: List<a>) -> Bool = match xs { [] => true, _ => false }
+
+fn rev_onto(xs: List<a>, ys: List<a>) -> List<a> =
+  match xs { [] => ys, [x, ..r] => rev_onto(r, [x, ..ys]) }
+fn rev(xs: List<a>) -> List<a> = rev_onto(xs, [])
+fn append(xs: List<a>, ys: List<a>) -> List<a> =
+  match xs { [] => ys, _ => rev_onto(rev(xs), ys) }
+fn concat(xss: List<List<a>>) -> List<a> {
+  var r = []; for xs in rev(xss) { r = append(xs, r) }; r
+}
+
+fn map(xs: List<a>, f: fn(a) -> b) -> List<b> {
+  var r = []; for x in xs { r = [f(x), ..r] }; rev(r)
+}
+fn mapi(xs: List<a>, f: fn(Int, a) -> b) -> List<b> {
+  var r = []; var i = 0; for x in xs { r = [f(i, x), ..r]; i += 1 }; rev(r)
+}
+fn map2(xs: List<a>, ys: List<b>, f: fn(a, b) -> c) -> List<c> {
+  var r = []
+  var q = ys
+  for x in xs { match q { [y, ..t] => { r = [f(x, y), ..r]; q = t }, [] => return rev(r) } }
+  rev(r)
+}
+fn flat_map(xs: List<a>, f: fn(a) -> List<b>) -> List<b> {
+  var r = []; for x in xs { r = rev_onto(f(x), r) }; rev(r)
+}
+fn filter(xs: List<a>, p: fn(a) -> Bool) -> List<a> {
+  var r = []; for x in xs { if p(x) { r = [x, ..r] } }; rev(r)
+}
+fn filter_map(xs: List<a>, f: fn(a) -> Option<b>) -> List<b> {
+  var r = []; for x in xs { match f(x) { Some(y) => { r = [y, ..r] }, None => () } }; rev(r)
+}
+fn each(xs: List<a>, f: fn(a) -> b) { for x in xs { f(x) } }
+fn eachi(xs: List<a>, f: fn(Int, a) -> b) { var i = 0; for x in xs { f(i, x); i += 1 } }
+fn fold(xs: List<a>, z: b, f: fn(b, a) -> b) -> b {
+  var acc = z; for x in xs { acc = f(acc, x) }; acc
+}
+fn foldr(xs: List<a>, z: b, f: fn(a, b) -> b) -> b {
+  var acc = z; for x in rev(xs) { acc = f(x, acc) }; acc
+}
+fn any(xs: List<a>, p: fn(a) -> Bool) -> Bool { for x in xs { if p(x) { return true } }; false }
+fn all(xs: List<a>, p: fn(a) -> Bool) -> Bool {
+  for x in xs { if !p(x) { return false } }; true
+}
+fn find(xs: List<a>, p: fn(a) -> Bool) -> Option<a> {
+  for x in xs { if p(x) { return Some(x) } }; None
+}
+fn index_of(xs: List<a>, p: fn(a) -> Bool) -> Int {
+  var i = 0; for x in xs { if p(x) { return i }; i += 1 }; -1
+}
+fn contains(xs: List<a>, y: a) -> Bool { for x in xs { if x == y { return true } }; false }
+fn nth(xs: List<a>, n: Int) -> a =
+  match xs { [] => fail("List.nth"), [x, ..r] => if n == 0 then x else nth(r, n - 1) }
+fn head(xs: List<a>) -> a = match xs { [x, .._] => x, [] => fail("List.head of an empty list") }
+fn tail(xs: List<a>) -> List<a> =
+  match xs { [_, ..r] => r, [] => fail("List.tail of an empty list") }
+fn last(xs: List<a>) -> a =
+  match xs { [x] => x, [_, ..r] => last(r), [] => fail("List.last of an empty list") }
+fn take(xs: List<a>, n: Int) -> List<a> {
+  var r = []; var i = 0; for x in xs { if i >= n { break }; r = [x, ..r]; i += 1 }; rev(r)
+}
+fn drop(xs: List<a>, n: Int) -> List<a> =
+  if n <= 0 then xs else match xs { [] => [], [_, ..r] => drop(r, n - 1) }
+fn zip(xs: List<a>, ys: List<b>) -> List<(a, b)> = map2(xs, ys, fn(x, y) (x, y))
+fn partition(xs: List<a>, p: fn(a) -> Bool) -> (List<a>, List<a>) {
+  var a = []; var b = []
+  for x in xs { if p(x) { a = [x, ..a] } else { b = [x, ..b] } }
+  (rev(a), rev(b))
+}
+fn range(a: Int, b: Int) -> List<Int> {
+  var r = []; var i = b - 1; while i >= a { r = [i, ..r]; i -= 1 }; r
+}
+fn repeat(n: Int, x: a) -> List<a> { var r = []; for _ in 0..n { r = [x, ..r] }; r }
+fn sum(xs: List<Int>) -> Int { var s = 0; for x in xs { s += x }; s }
+
+fn merge(xs: List<a>, ys: List<a>, le: fn(a, a) -> Bool) -> List<a> {
+  var r = []; var p = xs; var q = ys
+  loop {
+    match (p, q) {
+      ([], _) => return rev_onto(r, q)
+      (_, []) => return rev_onto(r, p)
+      ([x, ..p2], [y, ..q2]) =>
+        if le(x, y) { r = [x, ..r]; p = p2 } else { r = [y, ..r]; q = q2 }
+    }
+  }
+}
+-- stable merge sort; le(x, y) means x may come before y
+fn sort(xs: List<a>, le: fn(a, a) -> Bool) -> List<a> {
+  fn go(ys, n) {
+    if n <= 1 { return take(ys, n) }
+    let h = n / 2
+    merge(go(ys, h), go(drop(ys, h), n - h), le)
+  }
+  go(xs, len(xs))
+}
+fn dedup(xs: List<a>) -> List<a> { -- remove adjacent equal elements
+  var r = []
+  for x in xs { match r { [y, .._] if x == y => (), _ => { r = [x, ..r] } } }
+  rev(r)
+}
