@@ -84,7 +84,7 @@ work of one author, and nobody outside has reviewed it yet. If you find a hole, 
 ## Keep it
 
 Penelope is meant to be kept. Download [`penelope.html`](penelope.html) (the download button is at the upper right of
-that page) and open it from your disk. It is the same file that the address above leads to.
+that page) and open it from your disk. The address above opens the same file, by way of a small page that only fetches it.
 
 A visit can be kept as a small file or sent to somebody as a link. And should there be no browsers one day: at the
 head of the file stands a letter that says how to build the machine, with a program of 233 lines in C that paints its
@@ -97,7 +97,7 @@ Node 22 or later is all that is needed.
 ```sh
 node --stack-size=30000 --max-old-space-size=4000 tools/build.mjs --test   # grows the universe from its seed: dist/image.bin, code.bin, atlas.json
 node --stack-size=30000 --max-old-space-size=5000 tools/visits.mjs         # records the three visits that come with it: dist/visits.json
-node tools/pack.mjs                                                        # joins everything: penelope.html
+node tools/pack.mjs                                                        # joins everything: penelope.html (and door.html)
 ```
 
 All of it takes about a minute. With the same version of Node it gives the same file, byte for byte; the one here was
@@ -109,6 +109,7 @@ made with 22.23.4. After a change in `host/` or `loom/` alone, the last step is 
 | | |
 |---|---|
 | `penelope.html` | the finished file |
+| `door.html` | the small page before it on the web, with the card for shared links |
 | `seed/` | a small translator from Weft to JavaScript. It runs the compiler once, to compile itself; nothing of it is in the file |
 | `weft/` | everything that lives inside: `std` (the base library, the collector), `compiler`, `warp` (the proof assistant), `sys` (letters, pages, desks), `worlds` |
 | `warp/` | the library of proofs |

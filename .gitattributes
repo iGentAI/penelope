@@ -1,4 +1,5 @@
 # Every file is kept exactly as it is, line ends too: the build has to give the same file everywhere.
 * -text
-# the finished file, made from everything else
+# the finished file, made from everything else, and the small page before it on the web
 penelope.html -diff linguist-generated
+door.html linguist-generated
