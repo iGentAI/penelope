@@ -1,5 +1,5 @@
 // Everything in one file: node tools/pack.mjs [output]. Reads dist/ (made by build.mjs and visits.mjs; DIST=folder says where that is, as
-// for them) and host/, loom/; writes penelope.html.
+// for them) and host/, loom/; writes penelope.html, and door.html, the small page that stands before it on the web.
 // The modules are joined by a very small bundler: each becomes a function whose result is the object of its exports.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -197,6 +197,41 @@ try {
 </script></body></html>
 `;
 fs.writeFileSync(out, html);
+// On the web a small page stands at the address. Whoever makes a preview of a link gives up on a page of more than a megabyte (X and Apple's
+// Messages do), and Penelope has fourteen. So the door carries the card, fetches Penelope and lets her take its place: the address stays as
+// it is, with whatever stands behind the #
+if (!process.argv[2])
+  fs.writeFileSync(
+    path.join(root, 'door.html'),
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Penelope</title>
+${shared.join('\n')}
+<meta name="twitter:title" content="Penelope: a universe that can be unwoven">
+<meta name="twitter:description" content="${says}">
+<meta name="twitter:image" content="${site}card.png">
+<link rel="canonical" href="${site}">
+<link rel="icon" href="data:image/svg+xml,${icon}">
+<!-- This is only the door. All of Penelope is in penelope.html, beside it: that is the file to keep. (Made by tools/pack.mjs) -->
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>html,body{margin:0;height:100%;background:#07080c}#wait{position:fixed;inset:0;display:grid;place-content:center;text-align:center;padding:1em;color:#a9a192;font:17px Georgia,serif;letter-spacing:.02em}a{color:#86a9e6}</style></head><body><div id="wait"><span>Penelope is waking.</span><noscript>She needs JavaScript for that.</noscript></div>
+<script>
+(async () => {
+  try {
+    const r = await fetch('penelope.html');
+    if (!r.ok) throw new Error('the answer was ' + r.status);
+    const all = await r.text();
+    document.open();
+    document.write(all);
+    document.close();
+  } catch (e) {
+    const wait = document.getElementById('wait'), a = document.createElement('a');
+    a.href = 'penelope.html' + location.hash;
+    a.textContent = 'Try it without the door.';
+    wait.replaceChildren('Penelope could not be fetched: ' + e.message + '. ', a);
+  }
+})();
+</script></body></html>
+`,
+  );
 console.log(
   `${out}: ${(html.length / 1048576).toFixed(2)} MB, of which program outside the universe ${(js.length / 1024).toFixed(0)} KB in ${order.length} modules`,
 );

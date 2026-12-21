@@ -1,4 +1,5 @@
-# Puts penelope.html on GitHub Pages, as it is. Nothing is built here.
+# Puts penelope.html on GitHub Pages, as it is, and before it the small door.html, which carries the card for shared
+# links (whoever makes those gives up on a page of 14 MB) and lets everybody in. Nothing is built here.
 #
 # The site of a private repository can be seen by everybody. So as long as this repository is private the site is
 # only laid out, to see that it can be, and not published. When the repository is made public, this runs by itself
@@ -26,7 +27,8 @@ jobs:
       - name: Lay out the site
         run: |
           mkdir site
-          cp penelope.html site/index.html
+          cp door.html site/index.html
+          cp penelope.html site/penelope.html
           cp pictures/card.png site/card.png
           sha256sum site/*
       - uses: actions/upload-pages-artifact@v5
