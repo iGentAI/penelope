@@ -14,7 +14,12 @@ const act = (p, s) =>
     }, s),
   // a memory without its screen, as a number (inside the page)
   hash = `(() => { const m = app.cosmos.m; let h = 0; for (const [a, z] of [[0, 0x1000000], [0x2800000, 0x10000000]]) for (let i = a >> 2; i < z >> 2; i++) h = Math.imul(h ^ m.i32[i], 0x01000193) + (h >>> 15) | 0; return h; })()`,
-  still = T => T.idle({ still: true });
+  still = T => T.idle({ still: true }),
+  // until a visit is offered, and until so many moments of it have been shown. (Not for so many seconds: the machine may have been busy with
+  // something else, and the whole visit takes only five of them)
+  offered = T =>
+    T.p.waitForFunction(() => app.hud.note && /sent you a visit/.test(app.hud.note.text[0]), null, { timeout: 30000 }),
+  shown = (T, n) => T.p.waitForFunction(n => app.hud.film && app.cosmos.at >= n, n, { timeout: 30000 });
 
 const A = await open({ width: 1180 }),
   { p } = A;
@@ -50,14 +55,14 @@ say(
 // somebody else, with a smaller window
 const B = await open({ to: made.got, width: 900, height: 640 }),
   q = B.p;
-await B.wait(1200);
+await offered(B);
 say(
   /sent you a visit/.test(await B.note()) && (await q.evaluate(() => location.hash === '')),
   `opened: ${await B.note()}`,
 );
 await B.shot('lk1');
 await act(q, 'watch it');
-await B.wait(1300);
+await shown(B, 15);
 await B.shot('lk2');
 const mid = await q.evaluate(() => [app.cosmos.at, app.cosmos.cur.events.length, app.live, !!app.hud.film]);
 say(mid[0] > 2 && mid[0] < mid[1] && !mid[2] && mid[3], `watching: moment ${mid[0]} of ${mid[1]}`);
@@ -83,9 +88,9 @@ say(await q.evaluate(() => app.cosmos.cur.id === 0 && app.live), 'back in the th
 // again, and into it
 const C = await open({ to: made.got, width: 1180 }),
   r = C.p;
-await C.wait(1000);
+await offered(C);
 await act(r, 'watch it');
-await C.wait(900);
+await shown(C, 12);
 await r.mouse.move(500, 400);
 await C.wait(200);
 say(await r.evaluate(() => !!app.hud.film), 'moving the pointer does not disturb');
