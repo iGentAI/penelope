@@ -112,12 +112,13 @@ for (const [name, a] of [
   say(!T.job && !app.past.searching && T.item('proofs').state === '', 'it can be given up in the middle');
   say(run('again').state === 'good', 'and nothing of it is left');
 }
-// a machine with little room: what does not fit is not called wrong, and not counted either
+// a machine with little room: what does not fit is not called wrong, and not counted either. (So little that some of it never fits, whatever
+// the dice say: with four times as much it happened once that everything did)
 {
   const own = globalThis.Int32Array;
   globalThis.Int32Array = new Proxy(own, {
     construct(f, a) {
-      if (a[0] > 3e6) throw new RangeError('Array buffer allocation failed');
+      if (a[0] > 7e5) throw new RangeError('Array buffer allocation failed');
       return new f(...a);
     },
   });
